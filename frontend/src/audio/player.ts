@@ -33,6 +33,8 @@ class Player {
   /** decoded buffers: only the roles the current source needs */
   buffers: Partial<Record<Role, AudioBuffer>> = {};
   bufferIds: Partial<Record<Role, string>> = {};
+  /** a value that changes when the server's playback of a role changes (instrumental: the 不参与分离 lines) */
+  versions: Partial<Record<Role, string>> = {};
   loading: Partial<Record<Role, string>> = {};
   source: Source = 'original';
   rate = 1;
@@ -80,12 +82,14 @@ class Player {
   async syncAssets(pid: string, pv: ProjectView) {
     const wanted: Partial<Record<Role, string>> = {};
     const durations: Partial<Record<Role, number>> = {};
+    const versions: Partial<Record<Role, string>> = {};
     for (const role of ROLES) {
       const a = pv.project.audio.find((x) => x.role === role);
       const v = pv.view.audio[role];
       if (a && v?.available && !v.outdated) {
         wanted[role] = a.id;
         durations[role] = v.duration_ms || a.duration_ms;
+        if (v.keep_vocal_hash) versions[role] = v.keep_vocal_hash;
       }
     }
     if (pid !== this.pid) {
@@ -101,14 +105,21 @@ class Player {
     }
     this.assets = wanted;
     this.assetDurations = durations;
+    this.versions = versions;
     for (const role of ROLES) {
-      if (this.bufferIds[role] && this.bufferIds[role] !== wanted[role]) this.dropBuffer(role);
+      if (this.bufferIds[role] && this.bufferIds[role] !== this.bufferKey(role)) this.dropBuffer(role);
     }
     const avail = this.availableSources();
     if (avail.length && !avail.includes(this.source)) this.source = avail[0];
     this.recomputeDuration();
     this.emit();
     await this.ensureLoaded();
+  }
+
+  /** The identity of a role's decoded buffer: its asset plus the server-side playback version. */
+  private bufferKey(role: Role): string | undefined {
+    const id = this.assets[role];
+    return id ? `${id}|${this.versions[role] ?? ''}` : undefined;
   }
 
   private dropBuffer(role: Role) {
@@ -136,20 +147,23 @@ class Player {
     const jobs: Promise<void>[] = [];
     for (const role of need) {
       const id = this.assets[role];
-      if (!id || this.bufferIds[role] === id || this.loading[role] === id) continue;
-      this.loading[role] = id;
+      const key = this.bufferKey(role);
+      if (!id || !key || this.bufferIds[role] === key || this.loading[role] === key) continue;
+      this.loading[role] = key;
       this.emit();
       const ctx = this.ensureCtx();
+      const version = this.versions[role];
       jobs.push((async () => {
         try {
-          const res = await fetch(`/api/projects/${pid}/audio/${id}/playback.wav`);
+          const suffix = version ? `?kv=${encodeURIComponent(version)}` : '';
+          const res = await fetch(`/api/projects/${pid}/audio/${id}/playback.wav${suffix}`);
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const buf = await ctx.decodeAudioData(await res.arrayBuffer());
-          // still wanted: same project, same asset, and the source still needs it
-          if (this.loading[role] === id && this.pid === pid && this.assets[role] === id
+          // still wanted: same project, same asset/version, and the source still needs it
+          if (this.loading[role] === key && this.pid === pid && this.bufferKey(role) === key
             && this.rolesFor(this.source).includes(role)) {
             this.buffers[role] = buf;
-            this.bufferIds[role] = id;
+            this.bufferIds[role] = key;
           }
         } catch (e: any) {
           if (this.pid === pid) {
@@ -157,7 +171,7 @@ class Player {
             this.pendingPlay = null;
           }
         } finally {
-          if (this.loading[role] === id) delete this.loading[role];
+          if (this.loading[role] === key) delete this.loading[role];
           this.recomputeDuration();
           this.emit();
         }
@@ -183,6 +197,7 @@ class Player {
     this.pid = null;
     this.assets = {};
     this.assetDurations = {};
+    this.versions = {};
     this.buffers = {};
     this.bufferIds = {};
     this.loading = {};

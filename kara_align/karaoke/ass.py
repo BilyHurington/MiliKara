@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ..models import AlignmentResult, KaraokeStyle, Line, Project, Segment
-from ..reading.japanese import is_kanji, to_hiragana, to_katakana
+from ..reading.japanese import has_latin, is_kana_text, is_kanji, to_hiragana, to_katakana
 from .fonts import (BUNDLED_JP, BUNDLED_SC, HAN_FAMILIES, Measurer, bundled, covering_family, default_family,
                     installed, lacking, system_han_fallback)
 
@@ -165,6 +165,41 @@ def _ruby_text(reading: str, script: str, romaji: Optional[str]) -> str:
     return to_hiragana(reading)
 
 
+def _has_kana_units(seg: Segment) -> bool:
+    return bool(seg.units) and all(is_kana_text(u.reading) for u in seg.units)
+
+
+def _has_kana(s: str) -> bool:
+    return any(0x3041 <= ord(c) <= 0x30FF for c in s)
+
+
+def _unit_ruby_text(u, script: str, romaji: Optional[str]) -> str:
+    if script == "as_written":
+        return u.ruby or u.reading
+    return _ruby_text(u.reading, script, romaji)
+
+
+def _effective_script(seg: Segment, units: list, style_script: str) -> str:
+    if seg.ruby_script is not None:
+        return seg.ruby_script
+    has_written = any(bool(u.ruby) for u in units)
+    if style_script == "mixed":
+        if has_written:
+            return "as_written"
+        if seg.katakana:
+            return "katakana"
+        if has_latin(seg.surface) and _has_kana_units(seg):
+            return "katakana"
+        return "hiragana"
+    if style_script == "hiragana":
+        if has_written:
+            return "as_written"
+        if seg.katakana:
+            return "katakana"
+        return "hiragana"
+    return style_script
+
+
 def _kana_split(runs: list[tuple[str, bool]], reading: str) -> Optional[list[int]]:
     """Reading lengths of each run: kana runs match literally, kanji runs take at least one kana.
 
@@ -265,11 +300,34 @@ def build_chunks(line: Line, times: dict[str, tuple[Optional[int], Optional[int]
 
         return range_singers(chars, pos, pos + n, line.text if len(line.text) == len(chars) else None)
 
+    targets = ruby_cfg.effective_targets()
+
+    def target_matches(surface: str, seg: Segment) -> bool:
+        if not (seg.lang == "ja" or _has_kana_units(seg)):
+            return False
+        if {"kanji", "digit", "latin", "kana"}.issubset(targets):
+            return True
+        if "kanji" in targets and has_kanji(surface):
+            return True
+        if "digit" in targets and any(c.isdigit() for c in surface):
+            return True
+        if "latin" in targets and has_latin(surface):
+            return True
+        if "kana" in targets and _has_kana(surface):
+            return True
+        return False
+
     def shows_ruby(seg: Segment) -> bool:
-        if not (ruby_cfg.enabled and seg.lang == "ja" and seg.units) or seg.show_ruby is False:
+        if not ruby_cfg.enabled or seg.show_ruby is False:
             return False  # (False: this word never, set in the reading editor)
-        return (seg.show_ruby is True or has_kanji(seg.surface) or ruby_cfg.target == "all"
-                or any(c.isdigit() for c in seg.surface))
+        custom = (seg.ruby_text or "").strip()
+        if custom:
+            return True
+        if not (seg.units and (seg.lang == "ja" or _has_kana_units(seg))):
+            return False
+        if seg.show_ruby is True:
+            return True
+        return target_matches(seg.surface, seg)
 
     ruby_before = False  # the word before shows its ruby
     for seg in line.segments:
@@ -277,12 +335,14 @@ def build_chunks(line: Line, times: dict[str, tuple[Optional[int], Optional[int]
             pos += len(seg.surface)
             continue
         ruby_before = shows_ruby(seg)
+        custom = (seg.ruby_text or "").strip()
         if not seg.units:  # (also hidden brackets when the ruby is off: the reading stays readable)
-            chunks.append(Chunk([Part(seg.surface, None, None)], wrap_before=seg.wrap_before,
+            ruby_parts = [Part(custom, None, None)] if (custom and ruby_before and custom != seg.surface) else []
+            chunks.append(Chunk([Part(seg.surface, None, None)], ruby_parts, wrap_before=seg.wrap_before,
                                 singers=sung_by(len(seg.surface))))
             pos += len(seg.surface)
             continue
-        pieces = _split_affixes(seg) if seg.lang == "ja" else [(seg.surface, seg.units)]
+        pieces = [(seg.surface, seg.units)] if (custom or seg.lang != "ja") else _split_affixes(seg)
         for n_piece, (surface, units) in enumerate(pieces):
             t = [times.get(u.id, (None, None)) for u in units]
             kanji = has_kanji(surface)
@@ -301,16 +361,19 @@ def build_chunks(line: Line, times: dict[str, tuple[Optional[int], Optional[int]
                 ends = [e for _, e in t if e is not None]
                 base = [Part(surface, min(starts) if starts else None, max(ends) if ends else None)]
             ruby: list[Part] = []
-            # "仅汉字" counts digits as kanji: how 24 is sung is not written either
-            wants = shows_ruby(seg) and (kanji or ruby_cfg.target == "all" or any(c.isdigit() for c in surface)
-                                         or seg.show_ruby is True)
-            if wants:
-                # a reading the lyrics write in katakana (宿敵 → ライバル) stays katakana over hiragana ruby
-                script = "katakana" if seg.katakana and ruby_cfg.script == "hiragana" else ruby_cfg.script
-                ruby = [Part(_ruby_text(u.reading, script, romaji.get(u.id)), s, e)
-                        for u, (s, e) in zip(units, t)]
-                if "".join(p.text for p in ruby) == surface:
-                    ruby = []  # e.g. hiragana ruby over hiragana
+            if custom:
+                if shows_ruby(seg) and custom != surface:
+                    starts = [s for s, _ in t if s is not None]
+                    ends = [e for _, e in t if e is not None]
+                    ruby = [Part(custom, min(starts) if starts else None, max(ends) if ends else None)]
+            else:
+                wants = shows_ruby(seg) and (seg.show_ruby is True or target_matches(surface, seg))
+                if wants:
+                    script = _effective_script(seg, units, ruby_cfg.script)
+                    ruby = [Part(_unit_ruby_text(u, script, romaji.get(u.id)), s, e)
+                            for u, (s, e) in zip(units, t)]
+                    if "".join(p.text for p in ruby) == surface:
+                        ruby = []  # e.g. hiragana ruby over hiragana
             chunks.append(Chunk(base, ruby, wrap_before=seg.wrap_before and n_piece == 0,
                                 singers=sung_by(len(surface))))
             pos += len(surface)
@@ -446,8 +509,14 @@ def plan_countdowns(lines: list[LaidLine], style: KaraokeStyle) -> None:
     seen: set[str] = set()
     sung_to: Optional[int] = None
     for ll in lines:
-        if ll.line.id not in seen:
-            seen.add(ll.line.id)
+        first = ll.line.id not in seen
+        seen.add(ll.line.id)
+        if ll.line.kind == "harmony":
+            # a 和声 line is sung at the same time as a lyric: no dots of its own, and it does not
+            # count as the line before a pause
+            ll.countdown_ms = 0
+            continue
+        if first:
             want = ll.line.countdown
             if want is None:
                 want = cd.intro if sung_to is None else (cd.interlude and ll.start - sung_to >= cd.min_gap_ms)
@@ -493,26 +562,44 @@ def schedule(lines: list[LaidLine], style: KaraokeStyle) -> int:
     row that frees first, and when every row is busy (lines sung at the same time: a duet, a backing
     vocal inside a long line) to an extra row beyond the block (above it at the bottom of the frame,
     below it at the top).  No line is ever dropped.
+
+    A 和声 line (``Line.kind == "harmony"``, with ``layout.harmony_center`` on) keeps to the first row
+    beyond the block and never takes a lyric row or a turn: the lyrics keep showing the next line
+    early, and the 和声 line appears ``lead_in_ms`` before it is sung without changing when they do.
+    A lyric that follows a 和声 may take the free lyric row as soon as it frees (as early as the line
+    before that 和声 appeared), so the two lyric rows do not empty while only 和声 is sung; a 和声
+    also does not make the gap to the next lyric look like an interlude.  That early fill goes on
+    until an interlude (or a line with countdown dots) starts a new section.
     """
+    lay = style.layout
     tm = style.timing
-    n = max(1, style.layout.lines)
+    n = max(1, lay.lines)
     lead, hold = max(0, tm.lead_in_ms), max(0, tm.hold_ms)
     least = min_hold_ms(style)
     interlude = style.countdown.min_gap_ms
-    step = -1 if style.layout.position == "bottom" else 1  # extra rows go away from the frame edge
+    step = -1 if lay.position == "bottom" else 1  # extra rows go away from the frame edge
+    dedicated = -1 if step < 0 else n  # the 和声 row, just outside the lyrics block
     last: dict[int, LaidLine] = {}
     turn = 0
     extra = 0
     before: Optional[LaidLine] = None  # the line sung just before
+    sung_end: Optional[int] = None  # end of the previous line, 和声 included (the interlude gap)
+    after_harmony = False  # a 和声 line was scheduled since the previous lyric
     for ll in lines:
         ll.show_to = ll.end + max(hold, least)
-        if ll.countdown_ms:
+        harmony = lay.harmony_center and ll.line.kind == "harmony"
+        if harmony:
+            want = ll.start - lead
+        elif ll.countdown_ms:
             # as its countdown begins (the first dot goes a second later): the dots never sit still waiting
+            after_harmony = False  # a new section starts here
             want = ll.start - ll.countdown_ms
-        elif not tm.early_show or before is None or ll.start - before.end >= interlude:
+        elif not tm.early_show or before is None or (sung_end is not None and ll.start - sung_end >= interlude):
+            after_harmony = False
             want = ll.start - lead  # the first line, after an interlude, or no early show
         else:
-            want = min(before.start, ll.start - lead)  # with the line before
+            anchor = before.show_from if after_harmony else before.start
+            want = min(anchor, ll.start - lead)  # with the line before (or the row a 和声 freed)
 
         def appear(slot: int) -> int:
             prev = last.get(slot)
@@ -524,7 +611,17 @@ def schedule(lines: list[LaidLine], style: KaraokeStyle) -> int:
 
         free = [s for s in range(n) if s not in last or last[s].end <= ll.start]
         natural = turn % n
-        if free:
+        if harmony:
+            # the 和声 row, else (another 和声 line still there) the nearest free row beyond the block
+            if dedicated not in last or last[dedicated].end <= ll.start:
+                slot = dedicated
+            else:
+                extra += 1
+                rows = sorted((s for s in last if not 0 <= s < n), key=abs)
+                slot = next((s for s in rows if last[s].end <= ll.start), None)
+                if slot is None:
+                    slot = dedicated + step * len(rows)
+        elif free:
             if ll.countdown_ms and 0 in free:
                 # a line with countdown dots takes the top row: its dots sit above it, where no other
                 # line is (in a lower row they would cover the line above); the next ones go on in turn
@@ -545,6 +642,10 @@ def schedule(lines: list[LaidLine], style: KaraokeStyle) -> int:
         if prev is not None:
             prev.show_to = min(prev.show_to, ll.show_from)
         last[slot] = ll
+        sung_end = ll.end if sung_end is None else max(sung_end, ll.end)
+        if harmony:
+            after_harmony = True
+            continue  # keeps out of the lyric rows' turn, and out of when the lyrics appear
         if 0 <= slot < n:
             turn = slot + 1
         before = ll
@@ -1006,7 +1107,11 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     m_trans = Measurer(trans_family, tr.bold, trans_size)
     m_ruby = Measurer(ruby_family, txt.bold, ruby_size) if rb.enabled else None
     times = _unit_times(result)
-    romaji = _romaji(project) if (rb.enabled and rb.script == "romaji") else {}
+    needs_romaji = rb.enabled and (
+        rb.script == "romaji"
+        or any(s.ruby_script == "romaji" for ln in project.lyrics.sung_lines() for s in ln.segments)
+    )
+    romaji = _romaji(project) if needs_romaji else {}
     # singers (多人演唱): each one's colours, by number; parts sung together are drawn in bands
     from .themes import singer_colors
 
@@ -1072,7 +1177,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     plan_countdowns(laid, style)
     extra = schedule(laid, style)
     if extra:
-        warnings.append(f"{extra} 行与其他行同时演唱（对唱 / 和声），已临时显示在歌词区外多出的一行")
+        warnings.append(f"{extra} 行与其他行同时演唱，已临时显示在歌词区外多出的一行")
 
     has_ruby = rb.enabled and any(c.ruby for ll in laid for c in ll.chunks)
     per_line_trans = tr.enabled and tr.position == "line"
@@ -1085,6 +1190,15 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     block_h = n * slot_h + (n - 1) * spacing
     block_top = max(0.0, H - margin_v - block_h) if lay.position == "bottom" else margin_v
     top_row = min((ll.slot for ll in laid), default=0)
+    # 和声 rows lie outside the block: a translation "beside the block" keeps clear of them too
+    ham_rows = {ll.slot for ll in laid
+                if lay.harmony_center and ll.line.kind == "harmony" and not 0 <= ll.slot < n}
+    group_top, group_h = block_top, block_h
+    if ham_rows:
+        ext = len(ham_rows) * (slot_h + spacing)
+        group_h += ext
+        if lay.position == "bottom":
+            group_top -= ext
 
     fade_in, fade_out = max(0, tm.fade_in_ms), max(0, tm.fade_out_ms)
     g_alpha = f"&H{int(round(255 * (1 - glow.strength / 100))):02X}&"
@@ -1489,7 +1603,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     if tr.enabled and not per_line_trans:
         fad = f"\\fad({fade_in},{fade_out})" if (fade_in or fade_out) else ""
         for t0, t1, pos, text, (bx0, by0, bx1, by1), ll in translation_placements(
-                laid, style, W, H, block_top, block_h, trans_size, m_trans, margin_h, margin_v):
+                laid, style, W, H, group_top, group_h, trans_size, m_trans, margin_h, margin_v):
             emit_trans(t0, t1, pos, text, fad, line_singers(ll), (bx0, bx1))
             boxes.append((t0 + time_offset_ms, t1 + time_offset_ms, bx0, by0, bx1, by1))
 

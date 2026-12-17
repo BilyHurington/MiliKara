@@ -65,6 +65,12 @@ def test_trim_without_energy_caps_duration():
     assert units[2].end_ms == 900 and units[2].tail.method == "trim:duration_cap"
 
 
+def test_tail_skips_lines_with_explicit_alignment_bounds():
+    units = [U("a", 0, 100), U("b", 100, 200), U("c", 200, 1500)]
+    apply_tail(units, TailConfig(strategy="trim", max_trim_ms=600), None, skip_line_ids={"L1"})
+    assert units[2].end_ms == 1500 and units[2].tail is None
+
+
 def _result(units):
     return AlignmentResult(
         mode="plain", backend=BackendInfo(name="t", model_id="m", profile="p", sample_rate=16000),

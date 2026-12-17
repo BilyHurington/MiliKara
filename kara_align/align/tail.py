@@ -82,15 +82,16 @@ def _energy_boundary(u: UnitTiming, next_start: Optional[int], env: np.ndarray, 
 
 
 def apply_tail(units: list[UnitTiming], cfg: TailConfig, envelope: Optional[tuple[np.ndarray, float]],
-               min_unit_ms: int = 40) -> list[Issue]:
+               min_unit_ms: int = 40, skip_line_ids: Optional[set[str]] = None) -> list[Issue]:
     """Mutates ``units`` (ordered per voice) in place, returns issues."""
     if cfg.strategy == "off":
         return []
+    skip_line_ids = skip_line_ids or set()
     issues: list[Issue] = []
     env, hop = (envelope if envelope is not None else (None, None))
     for i, next_start in _tail_candidates(units):
         u = units[i]
-        if u.locked:
+        if u.locked or u.line_id in skip_line_ids:
             continue
         orig = u.end_ms
         new: Optional[int] = None

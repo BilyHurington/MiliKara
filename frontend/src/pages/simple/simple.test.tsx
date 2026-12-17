@@ -17,7 +17,7 @@ const STYLE: KaraokeStyle = defaultStyle();
 
 const SETTINGS: AppSettings = {
   version: 1,
-  ai: { enabled: false, provider: 'manual', model: '', base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY', timeout_s: 600, has_api_key: false, env_key_present: false },
+  ai: { enabled: false, provider: 'manual', model: '', base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY', timeout_s: 600, lang_hint: '', has_api_key: false, env_key_present: false },
   simple: {
     default_mode: 'lrc', separate: true, separation_preset: 'melband-roformer', separation_device: 'auto', calibration: 'manual',
     karaoke: STYLE, auto_export: true, video_audio: ['original'],
@@ -131,6 +131,22 @@ describe('simple mode home', () => {
     // a saved style must be picked before starting
     await userEvent.click(screen.getByRole('radio', { name: '保存的预设' }));
     expect(await screen.findByRole('option', { name: '默认（内置）' })).toBeInTheDocument();
+  });
+
+  it('step 4 shows the ruby the chosen template will use, before its preview arrives', async () => {
+    const settings = structuredClone(SETTINGS);
+    settings.simple.task_style = { ...settings.simple.task_style, source: 'template', template: 'glow', ruby: 'style' };
+    seed(settings);
+    mockApi({
+      'GET /api/tasks': () => [],
+      'GET /api/karaoke/styles': () => [builtinSaved()],
+      'POST /api/karaoke/theme': () => { throw new Error('offline'); },
+    });
+    renderUI(<SimpleHome />);
+    // a template keeps the settings' readings (romaji here): it must not claim 平假名 while the
+    // palette request is still on its way (or after it failed)
+    expect(screen.getByRole('radio', { name: '罗马音' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: '平假名' })).not.toBeChecked();
   });
 
   it('shows the queue with progress and opens a finished task in the detailed mode', async () => {
@@ -399,6 +415,10 @@ describe('simple mode shell', () => {
     expect(await screen.findByText('做一首卡拉OK')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: '设置' }));
     expect(await screen.findByRole('heading', { level: 1, name: '设置' })).toBeInTheDocument();
+    // 工具箱 is a page too (not a modal), so other tabs such as the Log stay reachable
+    await userEvent.click(screen.getByRole('button', { name: '工具箱' }));
+    expect(await screen.findByRole('heading', { level: 1, name: '工具箱' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: /详细模式/ }));
     expect(useSimple.getState().ui).toBe('pro');
     expect(localStorage.getItem('kara.ui')).toBe('pro');

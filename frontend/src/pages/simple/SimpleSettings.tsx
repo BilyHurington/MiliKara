@@ -1,9 +1,11 @@
 // 设置页：极简模式的一键流程用到的全部选项。每项修改立即保存到本机。
 
-import { ArrowUpCircle, Bot, Crosshair, Film, HardDrive, Scissors, Subtitles } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { api } from '@/lib/api';
-import type { AppSettings, FontFamily, KaraokeStyle, StorageInfo } from '@/lib/types';
+import { ArrowUpCircle, Bot, Crosshair, Download, Film, HardDrive, Headphones, Loader2, Scissors, Subtitles } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, readableError } from '@/lib/api';
+import { isLiveJob, pollJobWithRetry } from '@/lib/jobPoll';
+import type { AppSettings, AsrDownloadSource, AsrPresetInfo, FontFamily, Job, KaraokeStyle, StorageInfo } from '@/lib/types';
+import { AsrModelSetupPanel } from '@/components/AsrModelSetupPanel';
 import { cn, fmtBytes } from '@/lib/format';
 import { loadProjects, run, toast, useApp } from '@/store/app';
 import { loadSettings, saveSettings, useSimple } from '@/store/simple';
@@ -11,12 +13,27 @@ import { loadUpdate, useUpdate } from '@/store/update';
 import { updateHowTo } from '@/components/shell/UpdateBadge';
 import { AiSettingsForm } from '@/components/AiSettingsForm';
 import { DiagnosticsButton } from '@/components/DiagnosticsButton';
+import { DirInput } from '@/components/DirInput';
 import { loadStorage, StorageDialog } from '@/components/StorageDialog';
 import { StylePanel } from '@/components/karaoke/StylePanel';
-import { arrowNav, Button, Callout, Card, CardBody, CardHeader, Field, Segmented, Select, Spinner, Switch } from '@/components/ui';
+import { arrowNav, Badge, Button, Callout, Card, CardBody, CardHeader, Field, Progress, Segmented, Select, Spinner, Switch } from '@/components/ui';
 import { HelpButton, resetTips } from '@/components/guide/Help';
 
 type Simple = AppSettings['simple'];
+
+/** 导出目录: a path box with a browse button; saved on blur and right after picking a folder. */
+function ExportDirInput({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+  const [v, setV] = useState(value);
+  const commit = (next: string) => {
+    const t = next.trim();
+    if (t !== value) onSave(t);
+  };
+  return (
+    <DirInput value={v} onChange={setV} onBlur={() => commit(v)}
+      onPicked={(p) => commit(p)}
+      placeholder="例如 C:\Users\me\Documents\My Workspace\karaoke\Video" ariaLabel="导出目录" />
+  );
+}
 
 // one category at a time (a menu on the left, tabs on a narrow screen): the page is never one long list
 const TABS = [
@@ -70,6 +87,12 @@ export function SimpleSettings() {
     const main = root.current?.closest('main');
     if (main) main.scrollTop = 0;
   };
+  const header = (
+    <div>
+      <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
+      <p className="mt-1 text-sm text-muted">“开始制作”会按这里的选项自动完成每一步。修改立即保存，只对之后添加的任务生效（已在队列里的任务按添加时的选项完成）。</p>
+    </div>
+  );
   if (!settings) {
     const retry = async () => {
       setRetrying(true);
@@ -77,7 +100,7 @@ export function SimpleSettings() {
     };
     return (
       <div className="space-y-6">
-        <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
+        {header}
         {settingsError ? (
           <Callout tone="danger" title="读取设置失败" actions={<Button size="sm" loading={retrying} onClick={() => void retry()}>重试</Button>}>
             {settingsError}
@@ -93,21 +116,21 @@ export function SimpleSettings() {
 
   return (
     <div ref={root} className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
-        <p className="mt-1 text-sm text-muted">“开始制作”会按这里的选项自动完成每一步。修改立即保存，只对之后添加的任务生效（已在队列里的任务按添加时的选项完成）。</p>
-      </div>
+      {header}
 
       <div className="grid items-start gap-6 md:grid-cols-[168px_minmax(0,1fr)]">
         <SettingsNav value={tab} onChange={setTab} />
         <div className="min-w-0 space-y-6">
           {tab === 'ai' && (
-            <Card>
-              <CardHeader icon={<Bot className="size-4" />} title="AI 注音" help={<HelpButton k="settings.ai" />} description="用 AI 检查每个字的读音（例如「今君」读 いま きみ，「真新」读 まっさら）。读音越准，对齐越准。" />
-              <CardBody className="space-y-4">
-                <AiSettingsForm />
-              </CardBody>
-            </Card>
+            <div className="space-y-6">
+              <Card>
+                <CardHeader icon={<Bot className="size-4" />} title="AI 注音" help={<HelpButton k="settings.ai" />} description="用 AI 检查每个字的读音（例如「今君」读 いま きみ，「真新」读 まっさら）。读音越准，对齐越准。" />
+                <CardBody className="space-y-4">
+                  <AiSettingsForm />
+                </CardBody>
+              </Card>
+              <AsrSettingsCard s={s} onSave={save} />
+            </div>
           )}
           {tab === 'separation' && (
             <Card>
@@ -118,21 +141,75 @@ export function SimpleSettings() {
                 )}
                 <Switch checked={s.separate} onChange={(v) => save({ separate: v })} label="分离人声" />
                 {s.separate && (
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <Field label="模型">
-                      <Select value={s.separation_preset} disabled={!info} onChange={(e) => save({ separation_preset: e.target.value })}>
-                        {/* the saved choice is always listed, also while the list loads or when it is no longer offered */}
-                        {!info?.separation_presets.some((p) => p.name === s.separation_preset) && (
-                          <option value={s.separation_preset}>{s.separation_preset}{info ? '（不可用）' : '（读取模型列表中…）'}</option>
-                        )}
-                        {(info?.separation_presets ?? []).map((p) => <option key={p.name} value={p.name}>{p.name}（{p.architecture}）</option>)}
-                      </Select>
-                    </Field>
-                    <Group label="运行设备">
-                      <Segmented<'auto' | 'cpu'> label="运行设备" value={s.separation_device} onChange={(v) => save({ separation_device: v })}
-                        options={[{ value: 'auto', label: '自动（GPU / MPS）' }, { value: 'cpu', label: '仅 CPU' }]} />
-                    </Group>
-                  </div>
+                  <>
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <Field label="模型">
+                        <Select value={s.separation_preset} disabled={!info} onChange={(e) => save({ separation_preset: e.target.value })}>
+                          {/* the saved choice is always listed, also while the list loads or when it is no longer offered */}
+                          {!info?.separation_presets.some((p) => p.name === s.separation_preset) && (
+                            <option value={s.separation_preset}>{s.separation_preset}{info ? '（不可用）' : '（读取模型列表中…）'}</option>
+                          )}
+                          {(info?.separation_presets ?? []).map((p) => <option key={p.name} value={p.name}>{p.name}（{p.architecture}）</option>)}
+                        </Select>
+                      </Field>
+                      <Group label="运行设备">
+                        <Segmented<'auto' | 'cpu'> label="运行设备" value={s.separation_device} onChange={(v) => save({ separation_device: v })}
+                          options={[{ value: 'auto', label: '自动（GPU / MPS）' }, { value: 'cpu', label: '仅 CPU' }]} />
+                      </Group>
+                    </div>
+                    <div className="overflow-hidden rounded-lg border border-line text-xs">
+                      <table className="w-full text-left">
+                        <thead>
+                          <tr className="bg-surface-2 text-fg">
+                            <th className="px-3 py-1.5 font-medium">模型</th>
+                            <th className="px-3 py-1.5 font-medium">什么时候用</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-line text-muted">
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">karaoke-roformer</td>
+                            <td className="px-3 py-1.5">默认：卡拉OK伴唱，只消主唱，和声留在伴奏里；有二胡、萨克斯等像人声的器乐时也不容易误伤</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">melband-roformer</td>
+                            <td className="px-3 py-1.5">要提取全部人声（含和声）时用；分离干净，速度与质量平衡</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">bs-roformer</td>
+                            <td className="px-3 py-1.5">极限人声提取质量，耗时约为 melband 的 1.5–2 倍</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">mdx-fast</td>
+                            <td className="px-3 py-1.5">最快，质量较低，适合快速试听</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">demucs-htdemucs</td>
+                            <td className="px-3 py-1.5">四分轨模型：鼓、贝斯、其他合并为伴奏</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">mdx23c-instvoc</td>
+                            <td className="px-3 py-1.5">高频时间分辨率好：女高音、演歌 / 岛呗式高音区、大颤音的残留明显更少</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">kim-vocal-2</td>
+                            <td className="px-3 py-1.5">高音域人声干净；注意会把和声也一并剥掉</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">instvoc-duality-v2</td>
+                            <td className="px-3 py-1.5">训练集偏日系 / anisong，日式高音女声更稳</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">melband-roformer-hi</td>
+                            <td className="px-3 py-1.5">高音增强：先降 3 个半音分离再还原，再用 MDX23C 二次清理残留高音；耗时约为 3 倍，清理会把和声也剥掉</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">karaoke-roformer-hi</td>
+                            <td className="px-3 py-1.5">保留和声 + 高音增强：降 3 个半音分离再还原，不做二次清理（和声不会被误剥）</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </CardBody>
             </Card>
@@ -178,6 +255,10 @@ export function SimpleSettings() {
                     label="使用显卡编码（更快）" />
                   <p className="mt-1 text-xs text-muted">有可用的显卡编码器（NVIDIA / Intel / AMD，Mac 上烧录进视频时）就用它，否则或失败时自动改用 CPU。对画质不满意可以关掉。详细模式导出的视频也使用这个设置。</p>
                 </div>
+                <Field label="导出目录" hint="留空 = 每个项目自己的 exports 文件夹（~/.kara_align/projects/<项目>/exports）。设置后所有项目的导出视频和混音都写进这个目录。">
+                  <ExportDirInput key={`e-${settings.export_dir}`} value={settings.export_dir ?? ''}
+                    onSave={(v) => void run(() => saveSettings({ export_dir: v }), '保存设置失败')} />
+                </Field>
               </CardBody>
             </Card>
           )}
@@ -250,6 +331,220 @@ function UpdateCard({ enabled }: { enabled: boolean }) {
 
 /** The complete default subtitle style of new tasks, with the few knobs people change most. */
 /** The complete subtitle style of new tasks (the same panel as the detailed mode). */
+function AsrSettingsCard({ s, onSave }: { s: Simple; onSave: (patch: Partial<Simple>) => void }) {
+  const [presets, setPresets] = useState<AsrPresetInfo[]>([]);
+  const [dlJob, setDlJob] = useState<Job | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [dlError, setDlError] = useState<string | null>(null);
+  const [downloadSource, setDownloadSource] = useState<AsrDownloadSource>(s.asr_download_source ?? 'auto');
+  const [customEndpoint, setCustomEndpoint] = useState<string>(s.asr_custom_endpoint ?? '');
+  const presetName = s.asr_preset ?? 'mms-dict';
+  const device = s.asr_device ?? 'auto';
+  const aliveRef = useRef(true);
+  const cancellingRef = useRef<string | null>(null);
+  const terminalJobsRef = useRef<Map<string, Job>>(new Map());
+  const pollingDlIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    setDownloadSource(s.asr_download_source ?? 'auto');
+    setCustomEndpoint(s.asr_custom_endpoint ?? '');
+  }, [s.asr_download_source, s.asr_custom_endpoint]);
+
+  const load = useCallback(async () => {
+    try {
+      const list = await api.get<AsrPresetInfo[]>('/api/asr/presets');
+      if (aliveRef.current) setPresets(list);
+    } catch { /* ignore */ }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const current = presets.find((p) => p.name === presetName) ?? null;
+  const downloading = !!dlJob && isLiveJob(dlJob);
+
+  const clearCancellingIf = useCallback((jobId: string) => {
+    if (cancellingRef.current === jobId) cancellingRef.current = null;
+    setCancellingId((id) => (id === jobId ? null : id));
+  }, []);
+
+  const updateDlJob = useCallback((j: Job) => {
+    if (terminalJobsRef.current.has(j.id) && isLiveJob(j)) return;
+    if (!isLiveJob(j)) {
+      terminalJobsRef.current.set(j.id, j);
+      clearCancellingIf(j.id);
+    }
+    setDlJob(j);
+  }, [clearCancellingIf]);
+
+  const followDownloadJob = useCallback(async (initial: Job, presetLabel: string) => {
+    if (pollingDlIdRef.current === initial.id) return;
+    pollingDlIdRef.current = initial.id;
+    let cur: Job | null = null;
+    try {
+      cur = await pollJobWithRetry(initial, {
+        aliveRef,
+        terminalJobsRef,
+        onUpdate: updateDlJob,
+        intervalMs: 450,
+        maxErrors: 3,
+      });
+    } catch (err) {
+      if (aliveRef.current) setDlJob(null);
+      throw err;
+    } finally {
+      if (pollingDlIdRef.current === initial.id) pollingDlIdRef.current = null;
+    }
+    if (!cur || !aliveRef.current) return;
+    if (cur.status === 'succeeded') {
+      toast('ok', '语音识别模型下载完成', presetLabel);
+      await load();
+    } else if (cur.status === 'failed') {
+      setDlError(readableError(cur.error || '下载失败'));
+    } else if (cur.status === 'cancelled') {
+      toast('info', '已取消模型下载');
+    }
+  }, [load, updateDlJob]);
+
+  useEffect(() => {
+    if (!current?.requires_download) return;
+    let cancelled = false;
+    void api.get<Job[]>('/api/asr/jobs')
+      .then((list) => {
+        if (cancelled || !aliveRef.current || !Array.isArray(list)) return;
+        const live = list.find(
+          (j) => j.kind === 'asr-download' && isLiveJob(j) && j.meta?.preset === presetName,
+        );
+        if (live) {
+          updateDlJob(live);
+          void followDownloadJob(live, current.label ?? presetName).catch((err: any) => {
+            if (aliveRef.current) setDlError(readableError(err?.message ?? '查询下载状态失败'));
+          });
+        }
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [presetName, current?.requires_download, current?.label, updateDlJob, followDownloadJob]);
+
+  const handleSourceChange = (src: AsrDownloadSource, ep: string) => {
+    setDownloadSource(src);
+    setCustomEndpoint(ep);
+    setDlError(null);
+    if (src !== 'custom') {
+      onSave({ asr_download_source: src });
+    }
+  };
+
+  const download = (sourceOverride?: AsrDownloadSource) => run(async () => {
+    setDlError(null);
+    cancellingRef.current = null;
+    setCancellingId(null);
+    const effectiveSource = sourceOverride ?? downloadSource;
+    if (sourceOverride) setDownloadSource(sourceOverride);
+    if (effectiveSource === 'custom' && customEndpoint.trim()) {
+      onSave({ asr_download_source: 'custom', asr_custom_endpoint: customEndpoint.trim() });
+    }
+    const body: Record<string, unknown> = { preset: presetName, source: effectiveSource };
+    if (effectiveSource === 'custom' && customEndpoint.trim()) {
+      body.custom_endpoint = customEndpoint.trim();
+    }
+    const initial = await api.post<Job>('/api/asr/download', body);
+    await followDownloadJob(initial, current?.label ?? presetName);
+  }, '下载模型失败');
+
+  const cancelDownload = async (job: Job) => {
+    if (cancellingRef.current === job.id || cancellingId === job.id) return;
+    cancellingRef.current = job.id;
+    setCancellingId(job.id);
+    try {
+      const j = await api.post<Job>(`/api/jobs/${job.id}/cancel`, {});
+      if (!aliveRef.current) return;
+      updateDlJob(j);
+    } catch (e: any) {
+      if (!aliveRef.current) return;
+      try {
+        const latest = await api.get<Job>(`/api/jobs/${job.id}`);
+        if (!aliveRef.current) return;
+        if (!isLiveJob(latest)) {
+          updateDlJob(latest);
+          return;
+        }
+      } catch { /* fall through */ }
+      clearCancellingIf(job.id);
+      toast('error', '取消失败', readableError(e?.message ?? e));
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader icon={<Headphones className="size-4" />} title="本地听音注音（日语 ASR）"
+        description="按歌曲人声实际发音识别读音（当て字、多音字），支持本地离线运行。可在“制作”页按需开启，或对已完成的任务点“听音重标”。" />
+      <CardBody className="space-y-4">
+        <Switch checked={s.audio_readings ?? false} onChange={(v) => onSave({ audio_readings: v })}
+          label="新任务默认开启“听音注音”（自动采用高置信度改动）" />
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="默认识别模型" hint={current?.notes}>
+            <div className="flex items-center gap-2">
+              <Select aria-label="默认识别模型" value={presetName} disabled={downloading}
+                onChange={(e) => { setDlError(null); onSave({ asr_preset: e.target.value }); }}>
+                {presets.length === 0 ? (
+                  <option value={presetName}>{presetName}</option>
+                ) : presets.map((p) => (
+                  <option key={p.name} value={p.name}>{p.label}（{p.size_hint}）</option>
+                ))}
+              </Select>
+              {current && (
+                <Badge tone={current.downloaded ? 'ok' : 'warn'}>
+                  {current.requires_download ? (current.downloaded ? '已就绪' : '未下载') : '免下载'}
+                </Badge>
+              )}
+            </div>
+          </Field>
+          <Group label="推理设备">
+            <Segmented<'auto' | 'cpu'> label="推理设备" value={device} onChange={(v) => onSave({ asr_device: v })}
+              options={[{ value: 'auto', label: '自动（GPU / MPS）' }, { value: 'cpu', label: '仅 CPU' }]} />
+          </Group>
+        </div>
+        {current && current.requires_download && !current.downloaded && (
+          <div className="flex flex-wrap items-center gap-3">
+            <Button size="sm" variant="soft" icon={<Download className="size-4" />} loading={downloading} onClick={() => void download()}>
+              预先下载 {current.label}
+            </Button>
+            {downloading && dlJob && (
+              <div className="flex min-w-48 flex-1 items-center gap-2">
+                <Loader2 className="size-4 animate-spin text-accent" />
+                <Progress value={dlJob.progress} className="flex-1" label="下载进度" />
+                <span className="text-xs text-muted">
+                  {cancellingId === dlJob.id ? '正在取消…' : dlJob.message}
+                </span>
+                <Button size="xs" variant="ghost" disabled={cancellingId === dlJob.id}
+                  onClick={() => void cancelDownload(dlJob)}>
+                  {cancellingId === dlJob.id ? '正在取消…' : '取消'}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+        {current && current.requires_download && (
+          <AsrModelSetupPanel
+            preset={current}
+            downloading={downloading}
+            downloadSource={downloadSource}
+            customEndpoint={customEndpoint}
+            onSourceChange={handleSourceChange}
+            onDownload={(src) => void download(src)}
+            downloadError={dlError}
+            onPresetsChanged={load}
+          />
+        )}
+      </CardBody>
+    </Card>
+  );
+}
+
 function DefaultStyleCard({ style }: { style: KaraokeStyle }) {
   const projects = useApp((s) => s.projects);
   const [draft, setDraft] = useState(style);

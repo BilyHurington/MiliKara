@@ -168,15 +168,102 @@ def test_retime_units_moves_a_selection_across_lines(tmp_path):
         edits.retime_units(r, ["nope"], 0, None)
 
 
+def test_align_line_sequence_saves_non_overlapping_units_and_clears_overlap_issue(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from kara_align.web.server import create_app
+
+    h = _project(tmp_path, "plain")
+    result = S.run_align(h)
+    line_id = h.project.lyrics.sung_lines()[1].id
+    units = [u for u in result.units if u.line_id == line_id]
+    edited = [(3500, 3700), (3650, 3850), (3900, 4100), (4080, 4380)]
+    from kara_align.project import edits
+
+    for u, (start, end) in zip(units, edited):
+        edits.set_manual(result, u.unit_id, start, end)
+    h.save()
+
+    pid = h.project.id
+    root = tmp_path / "root"
+    root.mkdir()
+    import shutil
+
+    shutil.move(str(h.dir), str(root / pid))
+    client = TestClient(create_app(root))
+    response = client.post(
+        f"/api/projects/{pid}/results/{result.id}/lines/{line_id}/align-sequence",
+        json={"start_ms": 3600},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [(u["start_ms"], u["end_ms"]) for u in body["units"]] == [
+        (3600, 3800), (3800, 4000), (4050, 4250), (4250, 4550),
+    ]
+    assert all(u["manual"]["note"] == "一键对齐" for u in body["units"])
+    assert not any(i["code"] == "unit_overlap" for i in body["issues"])
+
+    saved = S.open_dir(root / pid).project.result(result.id)
+    assert saved is not None
+    assert not any(i.code == "unit_overlap" for i in saved.issues)
+
+
 def test_local_rerun_is_partial_and_adoptable(tmp_path):
+    from kara_align.project import edits
+
     h = _project(tmp_path, "plain")
     full = S.run_align(h)
     second = h.project.lyrics.sung_lines()[1].id
+    locked = next(u for u in full.units if u.line_id == second)
+    locked_times = (locked.start_ms, locked.end_ms)
+    edits.set_manual(full, locked.unit_id, *locked_times)
+    h.save()
     part = S.run_align(h, line_ids=[second])
     assert not part.coverage.full and part.parent_result_id == full.id
     assert h.project.active_result_id == full.id  # never overwrites
+    rerun_locked = next(u for u in part.units if u.unit_id == locked.unit_id)
+    assert rerun_locked.locked and (rerun_locked.start_ms, rerun_locked.end_ms) == locked_times
     S.adopt_lines(h, full.id, [second], from_result_id=part.id)
-    assert "adopted" in next(u for u in full.units if u.line_id == second).flags
+    adopted_locked = next(u for u in full.units if u.unit_id == locked.unit_id)
+    assert adopted_locked.locked and (adopted_locked.start_ms, adopted_locked.end_ms) == locked_times
+    assert "adopted" not in adopted_locked.flags
+    adopted_unlocked = next(u for u in full.units if u.line_id == second and u.unit_id != locked.unit_id)
+    assert "adopted" in adopted_unlocked.flags
+
+
+def test_bounded_rerun_reassigns_and_replaces_locked_units(tmp_path):
+    from kara_align.project import edits
+
+    h = _project(tmp_path, "plain")
+    full = S.run_align(h)
+    line_id = h.project.lyrics.sung_lines()[1].id
+    line_units = [u for u in full.units if u.line_id == line_id]
+    original = {u.unit_id: (u.start_ms, u.end_ms) for u in line_units}
+    for u in line_units:
+        edits.set_manual(full, u.unit_id, u.start_ms, u.end_ms)
+    # Make the second unit overlap the first so the rerun must actually replace it.
+    edits.set_manual(full, line_units[1].unit_id,
+                     line_units[0].start_ms + 50, line_units[0].end_ms + 50)
+    h.save()
+
+    part = S.run_align(
+        h,
+        line_ids=[line_id],
+        line_bounds={line_id: (2950, 3950)},
+        force_line_ids=[line_id],
+    )
+    assert part.stats["force_realign_line_ids"] == [line_id]
+    rerun_units = [u for u in part.units if u.line_id == line_id]
+    assert all(u.manual is None for u in rerun_units)
+    assert all(u.status == "ok" for u in rerun_units)
+    assert all(a.end_ms <= b.start_ms for a, b in zip(rerun_units, rerun_units[1:]))
+    assert {u.unit_id: (u.start_ms, u.end_ms) for u in rerun_units} == original
+
+    S.adopt_lines(h, full.id, [line_id], from_result_id=part.id, override_locked=True)
+    adopted = [u for u in full.units if u.line_id == line_id]
+    assert all(u.manual is None for u in adopted)
+    assert all(u.manual_history for u in adopted)
+    assert {u.unit_id: (u.start_ms, u.end_ms) for u in adopted} == original
 
 
 def test_ai_roundtrip(tmp_path):

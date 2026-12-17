@@ -5,6 +5,7 @@ import { ArrowRight, Check, FileJson, X } from 'lucide-react';
 import { api } from '@/lib/api';
 import { fmtMs } from '@/lib/format';
 import type { ProjectView } from '@/lib/types';
+import { isSung } from '@/lib/types';
 import { loadProjects, openProject, ppath, run, setPV, setStep, toast, useProject } from '@/store/app';
 import { Badge, Button, Callout, Stat, Table, Td, Th } from '@/components/ui';
 import type { PendingPreview } from './LyricsInputCard';
@@ -21,6 +22,7 @@ const FORMAT_LABEL: Record<string, string> = {
 
 export const KIND_LABEL: Record<string, string> = {
   lyric: '歌词',
+  harmony: '和声',
   translation: '翻译',
   romanization: '音译',
   meta: '作者信息',
@@ -34,7 +36,7 @@ export function PreviewPanel({ pending, busy, onApply, onDiscard, onReparse, onE
   const { preview } = pending;
   const doc = preview.doc;
   const lines = doc?.lines ?? [];
-  const sung = lines.filter((l) => l.sing && l.kind === 'lyric');
+  const sung = lines.filter(isSung);
   const timed = lines.filter((l) => l.imported_start_ms !== null);
   const modeError = !!preview.error && !preview.route && project.mode === 'lrc';
 
@@ -134,11 +136,11 @@ export function PreviewPanel({ pending, busy, onApply, onDiscard, onReparse, onE
             </thead>
             <tbody>
               {lines.map((l, i) => (
-                <tr key={l.id} className={l.sing && l.kind === 'lyric' ? '' : 'text-muted'}>
+                <tr key={l.id} className={isSung(l) ? '' : 'text-muted'}>
                   <Td className="tabular text-subtle">{i + 1}</Td>
                   <Td className="tabular font-mono text-xs">{l.imported_start_ms !== null ? fmtMs(l.imported_start_ms) : '—'}</Td>
-                  <Td><Badge tone={l.kind === 'lyric' ? 'neutral' : 'warn'}>{KIND_LABEL[l.kind] ?? l.kind}</Badge></Td>
-                  <Td>{l.sing && l.kind === 'lyric' ? <Check className="size-4 text-ok" /> : <span className="text-xs text-subtle">否</span>}</Td>
+                  <Td><Badge tone={l.kind === 'lyric' || l.kind === 'harmony' ? 'neutral' : 'warn'}>{KIND_LABEL[l.kind] ?? l.kind}</Badge></Td>
+                  <Td>{isSung(l) ? <Check className="size-4 text-ok" /> : <span className="text-xs text-subtle">否</span>}</Td>
                   <Td className="max-w-0 truncate" title={l.text}>{l.text || <span className="text-subtle">（空）</span>}</Td>
                 </tr>
               ))}

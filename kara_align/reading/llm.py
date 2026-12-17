@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -238,13 +239,18 @@ def _openai(cfg: AiSettings, prompt: str, cancel, on_wait) -> LlmReply:
     key = api_key(cfg)
     if not cfg.model:
         raise LlmError("使用 API 需要填写模型名称")
-    if not key:
+    parsed = urlsplit(cfg.base_url)
+    host = (parsed.hostname or "").lower()
+    is_local_noauth = host in ("127.0.0.1", "localhost", "::1") and parsed.port in (11434, 1234)
+    if not key and not is_local_noauth:
         raise LlmError(f"没有 API Key：请在设置中填写，或设置环境变量 {cfg.api_key_env}")
     url = cfg.base_url.rstrip("/") + "/chat/completions"
     body = json.dumps({"model": cfg.model, "messages": [{"role": "user", "content": prompt}],
                        "temperature": 0}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, method="POST", headers={
-        "Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     out: dict = {}
 
     def call() -> None:

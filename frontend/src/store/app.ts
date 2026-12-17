@@ -9,6 +9,8 @@ import type { AlignmentResult, Info, Job, ManualEdit, ProjectListItem, ProjectVi
 import type { LineSingers } from '@/lib/singers';
 
 export type Step = 'mode' | 'input' | 'enhance' | 'calibrate' | 'align' | 'review' | 'singers' | 'karaoke' | 'export';
+/** Pages in the detailed mode that do not belong to the workflow of the open project. */
+export type AuxPage = 'tools' | 'settings';
 
 export const STEPS: { id: Step; label: string; hint: string; optional?: boolean; lrcOnly?: boolean }[] = [
   { id: 'mode', label: '选择模式', hint: '普通 / LRC 增强' },
@@ -40,6 +42,8 @@ interface State {
   pv: ProjectView | null;
   resultId: string | null;
   step: Step;
+  /** 详细模式 shows one of these pages instead of the workflow step (the current step is kept) */
+  auxPage: AuxPage | null;
   selLineId: string | null;
   selUnitId: string | null;
   /** more units selected together with selUnitId (Shift / ⌘ click); only counts while it contains selUnitId */
@@ -90,6 +94,7 @@ export const useApp = create<State>(() => ({
   pv: null,
   resultId: null,
   step: 'mode',
+  auxPage: null,
   selLineId: null,
   selUnitId: null,
   selUnitIds: [],
@@ -250,7 +255,7 @@ export function setPV(pv: ProjectView | null | undefined) {
 
 /** Start working on a project: fresh selection and undo history, then show it. */
 export function adoptProject(pv: ProjectView, step?: Step) {
-  set({ ...PROJECT_RESET, pid: pv.project.id, pv: null });
+  set({ ...PROJECT_RESET, pid: pv.project.id, pv: null, auxPage: null });
   setPV(pv);
   const hasLyrics = pv.project.lyrics.lines.length > 0;
   set({ step: step ?? (pv.project.results.length ? 'review' : hasLyrics ? 'input' : 'mode') });
@@ -267,7 +272,7 @@ export async function openProject(pid: string) {
 
 export function closeProject() {
   openSeq += 1;
-  set({ ...PROJECT_RESET, pid: null, pv: null, step: 'mode' });
+  set({ ...PROJECT_RESET, pid: null, pv: null, step: 'mode', auxPage: null });
   try { localStorage.removeItem('kara.pid'); } catch { /* ignore */ }
 }
 
@@ -315,7 +320,11 @@ export function selectResult(rid: string): boolean {
 }
 
 export function setStep(step: Step) {
-  set({ step });
+  set({ step, auxPage: null });
+}
+
+export function setAuxPage(page: AuxPage | null) {
+  set({ auxPage: page });
 }
 
 export function setTheme(theme: 'light' | 'dark') {
@@ -393,7 +402,11 @@ export function projectName(pid: string | null | undefined): string | null {
 }
 
 export const JOB_LABELS: Record<string, string> = {
-  align: '对齐', separate: '人声分离', mix: '混音导出', video: '视频导出', burn: '生成视频（烧录字幕）', ai: 'AI 注音', calibrate: '自动匹配偏移',
+  align: '对齐', separate: '人声分离', 'separation-range-preview': '区间二次分离',
+  'separation-range-apply': '应用区间分离', mix: '混音导出', video: '视频导出',
+  burn: '生成视频（烧录字幕）', ai: 'AI 注音', 'audio-readings': '听音注音',
+  'asr-download': '下载语音识别模型', 'asr-import': '导入本地模型', calibrate: '自动匹配偏移',
+  'line-reseparate': '按行二次分离',
 };
 const DONE_TEXT: Record<string, string> = { ai: 'AI 注音已返回结果：请在“注音与分离 → AI 注音”第 3 步预览并应用' };
 

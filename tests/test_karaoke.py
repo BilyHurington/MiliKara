@@ -330,6 +330,26 @@ def test_preview_and_burn(tmp_path):
     assert '"video"' in info.stdout and '"audio"' in info.stdout and '"width": 1920' in info.stdout
 
 
+def test_burn_decodes_av3a_original_audio_for_ffmpeg(tmp_path, monkeypatch):
+    from kara_align.audio import io as audio_io
+    from kara_align.karaoke import render
+
+    h = _project(tmp_path)
+    monkeypatch.setattr(audio_io, "is_av3a", lambda *_args, **_kwargs: True)
+    seen = {}
+
+    def fake_burn(_ass_text, _out_path, _size, _duration_ms, **kwargs):
+        decoded, sample_rate = audio_io.load_audio(kwargs["audio"])
+        seen.update(audio=kwargs["audio"], shape=decoded.shape, sample_rate=sample_rate)
+
+    monkeypatch.setattr(render, "burn", fake_burn)
+    S.karaoke_burn(h, background="black", audio="original")
+
+    assert str(seen["audio"]).endswith("original-audio.wav")
+    assert seen["shape"] == (2, 22050 * 7)
+    assert seen["sample_rate"] == 22050
+
+
 class _FixedMeasurer:
     """1 lyric char = 100 px, 1 ruby char = 45 px."""
 
@@ -480,6 +500,108 @@ def test_several_videos_with_different_sound(tmp_path, monkeypatch):
     assert len(S.karaoke_burn_versions(h, ["instrumental", "mix"], background="black", vocal_keep_pct=0)["videos"]) == 1
     with pytest.raises(S.ServiceError):
         S.karaoke_burn_versions(h, [], background="black")
+
+
+def test_pitch_overlay_uses_current_vocals_once_and_warns_on_stale_stem(tmp_path, monkeypatch):
+    import kara_align.audio.io as audio_io
+    import kara_align.karaoke.render as R
+
+    h = _project(tmp_path)
+    sample_rate = 22050
+    t = np.arange(sample_rate // 2, dtype=np.float64) / sample_rate
+    vocal_path = tmp_path / "vocals.wav"
+    sf.write(vocal_path, 0.25 * np.sin(2 * np.pi * 1318.510 * t), sample_rate)
+    S.add_audio(h, vocal_path, "vocals")
+    h.project.asset("vocals").origin_offset_samples = sample_rate // 10
+    h.save()
+
+    loaded, burned = [], []
+
+    def fake_load(path, **kwargs):
+        loaded.append(str(path))
+        return (0.25 * np.sin(2 * np.pi * 1318.510 * t).astype(np.float32)[None, :], sample_rate)
+
+    def fake_burn(text, out, size, duration_ms, **kwargs):
+        burned.append(text)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"x")
+
+    monkeypatch.setattr(audio_io, "load_audio", fake_load)
+    monkeypatch.setattr(R, "burn", fake_burn)
+
+    out = S.karaoke_burn_versions(h, ["original", "none"], background="black", pitch_overlay=True)
+    assert len(loaded) == 1
+    assert loaded[0] == str(S.asset_path(h, h.project.asset("vocals")))
+    assert len(burned) == 2 and all("E6 · ~1319 Hz" in text for text in burned)
+    assert any("Dialogue: 20,0:00:00.10," in line and "E6 · ~1319 Hz" in line
+               for line in burned[0].splitlines())
+    assert not any("改用原曲" in warning for warning in out["warnings"])
+
+    loaded.clear()
+    burned.clear()
+    vocal = h.project.asset("vocals")
+    vocal.source.parent_sha256 = "0" * 64
+    h.save()
+    out = S.karaoke_burn_versions(h, ["original"], background="black", pitch_overlay=True)
+    assert loaded == [str(S.asset_path(h, h.project.asset("original")))]
+    assert "没有可用的当前人声分轨" in out["warnings"][0]
+    assert "原曲（可能误判）" in burned[0]
+
+
+def test_pitch_overlay_ass_events_follow_video_audio_offset():
+    from kara_align.karaoke.pitch import append_pitch_overlay
+
+    base = "[Script Info]\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    times = np.arange(0, 400, 20, dtype=np.float32)
+    frequencies = np.full(times.shape, 1318.510, dtype=np.float32)
+    text = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=1000,
+                                offset_ms=500)
+    assert "Dialogue: 20,0:00:00.50," in text
+    assert "E6 · ~1319 Hz" in text
+    assert "\\move(" in text
+
+
+def test_pitch_overlay_style_options():
+    from kara_align.karaoke.pitch import append_pitch_overlay
+    from kara_align.models import KaraokePitch
+
+    base = "[Script Info]\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    times = np.arange(0, 400, 20, dtype=np.float32)
+    frequencies = np.full(times.shape, 440.0, dtype=np.float32)
+    style = KaraokePitch(position="bottom", curve_color="#FF0000", curve_width=6.0, note_size_pct=150,
+                         show_grid=False, show_hz=False, opacity=90)
+    text = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=1000, style=style)
+    assert "A4" in text and "~440 Hz" not in text  # Hz left out
+    assert "\\1c&H000000FF&" in text  # red curve (BGR)
+    assert "\\bord6\\" in text  # the thicker curve
+    assert "C4" not in text  # grid labels hidden
+    assert "\\1c&H1A000000&" in text  # 90 % opaque panel
+    # bottom: the note label sits in the lower half of the frame
+    import re
+
+    y = re.search(r"\\pos\(\d+,(\d+)\)[^\n]*A4", text)
+    assert y is not None and int(y.group(1)) > 540
+
+
+@needs_ffmpeg
+def test_pitch_overlay_renders_above_the_lyrics(tmp_path):
+    from PIL import Image
+
+    from kara_align.audio.pitch import estimate_pitch_track
+    from kara_align.karaoke.pitch import append_pitch_overlay
+    from kara_align.karaoke.render import preview_png
+
+    h = _project(tmp_path)
+    text, _ = S.karaoke_ass(h)
+    sample_rate = 22050
+    t = np.arange(sample_rate // 2, dtype=np.float64) / sample_rate
+    track = estimate_pitch_track(0.25 * np.sin(2 * np.pi * 1318.510 * t), sample_rate)
+    text = append_pitch_overlay(text, track.times_ms, track.frequencies_hz, size=(1920, 1080),
+                                duration_ms=7000)
+    image = Image.open(io.BytesIO(preview_png(text, 300, (1920, 1080)))).convert("RGB")
+    top = np.asarray(image)[:300]
+    curve_pixels = ((top[..., 0] < 160) & (top[..., 1] > 170) & (top[..., 2] > 150)).sum()
+    assert int(curve_pixels) > 10
 
 
 def _dialogue_times(text, style_name="KMain"):
@@ -949,6 +1071,9 @@ def test_several_videos_over_the_api(tmp_path, monkeypatch):
     assert [v["label"] for v in out["videos"]] == ["原唱", "无声"] and out["filename"] == out["videos"][0]["filename"]
     assert all(v["url"].endswith(v["filename"]) for v in out["videos"])
     assert [v["label"] for v in done({"audio": "none"})["videos"]] == ["无声"]  # one, as before v1.2.0
+    pitched = done({"audios": ["none"], "pitch_overlay": True})
+    assert any("没有可用的当前人声分轨" in warning for warning in pitched["warnings"])
+    assert c.post(url, json={"pitch_overlay": "true"}).status_code == 400
 
 
 def test_a_word_can_always_or_never_show_its_ruby():

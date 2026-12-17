@@ -67,8 +67,10 @@ def test_lrc_mode_doc():
     assert doc.meta.duration_ms == 201_500
     kinds = [(ln.text, ln.kind, ln.sing, ln.imported_start_ms) for ln in doc.lines]
     assert kinds[0] == ("作词 : 誰か", "meta", False, 1000)
-    blank = [ln for ln in doc.lines if ln.kind == "blank"]
-    assert len(blank) == 1 and not blank[0].sing and blank[0].imported_start_ms == 30_500
+    # the timed blank line is folded into the previous sung line's end, not kept as a line
+    assert not any(ln.kind == "blank" for ln in doc.lines)
+    sabi = [ln for ln in doc.lines if ln.text == "サビの歌詞" and ln.imported_start_ms == 20_000]
+    assert sabi[0].imported_end_ms == 30_500
     assert [ln.id for ln in doc.lines] == [f"L{i:04d}" for i in range(1, len(doc.lines) + 1)]
     assert doc.language == "ja"
     chorus = [ln for ln in doc.lines if ln.text == "サビの歌詞"]
@@ -92,10 +94,35 @@ def test_lrc_mode_requires_times():
         parse_lyrics_text("[ti:x]\n[00:01.00]\n[00:02.00]", mode="lrc")
 
 
-def test_untimed_line_in_lrc_kept_in_raw_position():
+def test_untimed_line_in_lrc_dropped_with_warning():
     res = parse_lyrics_text("[00:01.00]a\nb\n[00:03.00]c", mode="lrc")
-    assert [(ln.text, ln.imported_start_ms) for ln in res.doc.lines] == [("a", 1000), ("b", None), ("c", 3000)]
-    assert any("没有时间标签" in w for w in res.warnings)
+    assert [(ln.text, ln.imported_start_ms) for ln in res.doc.lines] == [("a", 1000), ("c", 3000)]
+    assert any("没有时间标签" in w and "忽略" in w for w in res.warnings)
+
+
+def test_junk_undefined_line_folds_as_end_marker():
+    # a NetEase data bug written literally into the lyric: "[05:19.54]undefined"
+    res = parse_lyrics_text("[00:01.00]a\n[00:05.00]undefined\n[00:10.00]b", mode="lrc")
+    assert [(ln.text, ln.imported_start_ms, ln.imported_end_ms) for ln in res.doc.lines] == [
+        ("a", 1000, 5000), ("b", 10000, None)]
+
+
+def test_netease_json_credit_lines_normalized_on_paste():
+    res = parse_lyrics_text('{"t":0,"c":[{"tx":"作词: "},{"tx":"島みやえい子"}]}\n[00:50.66]ひのき',
+                            mode="lrc")
+    ln = res.doc.lines[0]
+    assert ln.text == "作词: 島みやえい子" and ln.kind == "meta" and ln.imported_start_ms == 0
+
+
+def test_project_json_not_touched_by_platform_normalization():
+    with pytest.raises(LyricsFormatError):
+        parse_lyrics_text('{"format": "kara-align/project", "version": 1}', mode="plain")
+
+
+def test_title_repeat_at_top_is_meta():
+    res = parse_lyrics_text("[ti:あすなろの木]\n[00:03.60]あすなろの木\n[00:50.66]ひのき", mode="lrc")
+    assert res.doc.lines[0].kind == "meta" and res.doc.lines[0].text == "あすなろの木"
+    assert res.doc.sung_lines()[0].text == "ひのき"
 
 
 def test_plain_text_and_credits():

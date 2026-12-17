@@ -24,7 +24,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 SCHEMA_VERSION = 1
 
@@ -65,9 +65,16 @@ class _Base(BaseModel):
 # ---------------------------------------------------------------------------
 
 Lang = Literal["ja", "zh", "en", "other"]
-ReadingSource = Literal["rule", "manual", "ai", "import", "none"]
-LineKind = Literal["lyric", "translation", "romanization", "meta", "blank"]
+ReadingSource = Literal["rule", "manual", "ai", "asr", "import", "none"]
+LineKind = Literal["lyric", "harmony", "translation", "romanization", "meta", "blank"]
+# kinds that are sung and drawn as lyrics; a 和声 line is sung like a lyric and can be laid out on a
+# row of its own (KaraokeLayout.harmony_center) so it never takes one of the lyric rows
+SUNG_KINDS: tuple[str, ...] = ("lyric", "harmony")
 SourceOrigin = Literal["paste", "upload", "netease", "qq", "project", "manual"]
+RubyScript = Literal["mixed", "hiragana", "katakana", "romaji"]
+SegmentRubyScript = Literal["as_written", "hiragana", "katakana", "romaji"]
+RubyTargetKind = Literal["kanji", "digit", "latin", "kana"]
+SegmentAlignMode = Literal["auto", "kana", "latin"]
 
 
 class Unit(_Base):
@@ -82,6 +89,9 @@ class Unit(_Base):
     id: str = Field(default_factory=lambda: new_id("u"))
     reading: str  # kana for ja, pinyin for zh, word for en
     surface: str = ""
+    # display only: exact kana written for this mora (e.g. katakana in mixed/ateji readings);
+    # empty derives from ``reading``.  Never part of reading_revision().
+    ruby: str = ""
     # extra phonetic flags kept from the reading: sokuon / hatsuon / long vowel
     flags: list[str] = Field(default_factory=list)
 
@@ -103,9 +113,16 @@ class Segment(_Base):
     # display only, in no revision either: the ruby is shown in katakana, as the lyrics book writes a
     # reading of its own (宿敵 → ライバル); the reading itself stays hiragana for the aligner
     katakana: bool = False
-    # display only, in no revision: this word's ruby — None as the style says (仅汉字 / 全部), True always
-    # (a kana or English word, a number), False never
+    # display only, in no revision: per-word ruby script override (None = follow style)
+    ruby_script: Optional[SegmentRubyScript] = None
+    # display only, in no revision: custom display ruby text overriding units (Option B; None/"" = use units)
+    ruby_text: Optional[str] = None
+    # display only, in no revision: this word's ruby — None as the style says (仅汉字 / 全部 / 多选对象),
+    # True always (a kana or Western word, a number), False never
     show_ruby: Optional[bool] = None
+    # alignment mode for Western words with kana readings: auto = manually entered katakana aligns by
+    # Japanese kana morae while AI/rule English words keep English-letter alignment; kana / latin force
+    align_mode: SegmentAlignMode = "auto"
     # a reading written in brackets after its word (宿敵(ライバル)): neither sung nor shown, the word
     # before it carries it as ruby.  Set by the AI readings only (brackets often hold a chorus line)
     hidden: bool = False
@@ -202,6 +219,12 @@ class Line(_Base):
     # countdown dots before this line in the karaoke subtitles: None = as the style's rules say
     # (KaraokeCountdown), True / False = always / never for this line
     countdown: Optional[bool] = None
+    # 不参与分离: keep the original sound over this line in the instrumental, so the vocal the
+    # separation model removed there stays in the accompaniment (output only; never affects alignment)
+    keep_vocal: bool = False
+    # the id of the line in the project this one was imported from (Project.lyrics_link): a re-sync
+    # matches by it, so lines inserted or reordered in the source still land in the same line here
+    linked_from: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -220,6 +243,11 @@ class Line(_Base):
             spans = data["singer_spans"]
             data = {**data, "singer_spans": [x for x in spans if ok(x)] if isinstance(spans, list) else []}
         return data
+
+    @property
+    def is_sung(self) -> bool:
+        """Aligned and drawn like a lyric (a 和声 line too; ``sing`` still has the last word)."""
+        return self.sing and self.kind in SUNG_KINDS
 
     def units(self) -> list[Unit]:
         return [u for s in self.segments for u in s.units]
@@ -253,7 +281,7 @@ class LyricsDoc(_Base):
         raise KeyError(line_id)
 
     def sung_lines(self) -> list[Line]:
-        return [ln for ln in self.lines if ln.sing and ln.kind == "lyric"]
+        return [ln for ln in self.lines if ln.is_sung]
 
     def text_revision(self) -> str:
         """Identity of the lyrics *text* (ids + texts + sing flags)."""
@@ -275,9 +303,22 @@ class LyricsDoc(_Base):
         model spelling), and in LRC mode the anchors' hardness / tolerance and the end marks
         (``imported_end_ms``, times of blank lines).  Kept apart from the two revisions so
         results made before it existed are not all marked outdated."""
-        sung = [ln for ln in self.lines if ln.sing and ln.kind == "lyric"]
+        sung = [ln for ln in self.lines if ln.is_sung]
         data: list[Any] = [
             [(ln.id, ln.voice, [(s.lang, [u.flags for u in s.units]) for s in ln.segments]) for ln in sung]]
+        align_overrides = [
+            (ln.id, s.id, s.align_mode,
+             s.reading_source == "manual" and (bool(s.katakana) or any(bool(u.ruby) for u in s.units)))
+            for ln in sung for s in ln.segments
+            if s.align_mode != "auto" or (
+                s.reading_source == "manual"
+                and (bool(s.katakana) or any(bool(u.ruby) for u in s.units))
+                and any(("A" <= c <= "Z") or ("a" <= c <= "z") or ("\u00c0" <= c <= "\u024f") or ("\u1e00" <= c <= "\u1eff")
+                        for c in s.surface)
+            )
+        ]
+        if align_overrides:
+            data.append(align_overrides)
         if mode == "lrc":
             data.append([(ln.id, ln.imported_end_ms,
                           (ln.anchor.hard, ln.anchor.tolerance_ms) if ln.anchor is not None else None)
@@ -345,6 +386,9 @@ class AudioAsset(_Base):
     origin_offset_samples: int = 0
     sync_checked: bool = False
     sync_report: Optional[dict[str, Any]] = None
+    # stems from earlier separations / imports stay on disk, inactive: only the active stem of a
+    # role is played, aligned with and exported (Project.asset returns it)
+    active: bool = True
     source: AudioSource = Field(default_factory=AudioSource)
 
 
@@ -771,8 +815,9 @@ class KaraokeText(_KaraokeBase):
 
 class KaraokeRuby(_KaraokeBase):
     enabled: bool = True
-    script: Literal["hiragana", "katakana", "romaji"] = "hiragana"
+    script: RubyScript = "hiragana"
     target: Literal["kanji", "all"] = "kanji"
+    targets: Optional[list[RubyTargetKind]] = None
     size_pct: int = Field(default=45, ge=20, le=80)  # of the lyric size
     gap: int = Field(default=2, ge=-20, le=60)  # px between ruby and lyric
     fit: Literal["widen", "overflow"] = "widen"
@@ -787,6 +832,16 @@ class KaraokeRuby(_KaraokeBase):
     # the outline once sung ("" = the same); shown when the ruby sweeps with the lyric (sweep "base")
     outline_color_sung: str = _color("", follow=True)
     outline: float = Field(default=3.0, ge=0, le=12)
+
+    @field_validator("targets")
+    @classmethod
+    def _dedup_targets(cls, v: Optional[list[RubyTargetKind]]) -> Optional[list[RubyTargetKind]]:
+        return None if v is None else list(dict.fromkeys(v))
+
+    def effective_targets(self) -> set[str]:
+        if self.targets is not None:
+            return set(self.targets)
+        return {"kanji", "digit", "latin", "kana"} if self.target == "all" else {"kanji", "digit"}
 
 
 class KaraokeTranslation(_KaraokeBase):
@@ -825,6 +880,9 @@ class KaraokeLayout(_KaraokeBase):
     position: Literal["bottom", "top"] = "bottom"
     lines: int = Field(default=2, ge=1, le=3)
     arrangement: Literal["alternate", "center"] = "alternate"
+    # 和声 lines (Line.kind == "harmony") get a row of their own outside the lyric block, centred, so
+    # they never take a lyric row and the next lyric keeps showing early; off: drawn like a lyric
+    harmony_center: bool = True
     margin_v: int = Field(default=70, ge=0, le=400)  # px from the top / bottom edge
     line_spacing: int = Field(default=26, ge=0, le=200)  # px between stacked lines
     margin_h: int = Field(default=140, ge=0, le=600)  # px left and right (the widest a line may get)
@@ -894,6 +952,21 @@ class KaraokeOutput(_KaraokeBase):
     # "reduced vocals" audio for burn-in: vocals at this %, instrumental at 100 %
     # (independent of the Export page's mix, which comes later in the flow)
     vocal_keep_pct: float = Field(default=20.0, ge=0.0, le=100.0)
+
+
+class KaraokePitch(_KaraokeBase):
+    """Pitch curve / note-name overlay (karaoke.pitch), drawn in the preview and burned videos."""
+
+    enabled: bool = False
+    position: Literal["top", "bottom"] = "top"  # panel along the top or bottom edge
+    height_pct: int = Field(default=100, ge=50, le=200)  # % of the default graph height
+    curve_color: str = _color("#70FFD8")
+    curve_width: float = Field(default=3.0, ge=1.0, le=12.0)  # px at 1920 wide
+    note_color: str = _color("#80D8FF")
+    note_size_pct: int = Field(default=100, ge=50, le=200)  # % of the default note-label size
+    show_grid: bool = True  # octave lines with their C labels
+    show_hz: bool = True  # "~440 Hz" beside the note name
+    opacity: int = Field(default=62, ge=0, le=100)  # panel background opacity %
 
 
 SongInfoField = Literal["title", "artist", "album", "lyricist", "composer", "arranger"]
@@ -1100,6 +1173,7 @@ class KaraokeStyle(_KaraokeBase):
     singers: KaraokeSingers = Field(default_factory=KaraokeSingers)
     countdown: KaraokeCountdown = Field(default_factory=KaraokeCountdown)
     decor: KaraokeDecor = Field(default_factory=KaraokeDecor)
+    pitch: KaraokePitch = Field(default_factory=KaraokePitch)
 
     @model_validator(mode="before")
     @classmethod
@@ -1139,6 +1213,27 @@ class KaraokeStyle(_KaraokeBase):
         return data
 
 
+class LyricsLink(_Base):
+    """This project's lyrics come from another project (the same song, another arrangement).
+
+    Everything that is shared is copied: the lines' text / kind / 读音与发音单元 / 翻译 / 音译 / 声部 /
+    演唱者 / 对齐开关 / 倒计时 / 不参与分离, plus the lyrics language and the LRC offset.  Times
+    (``imported_*_ms``, anchors) stay this project's own, because the audio is the project's."""
+
+    project_id: str
+    name: str = ""  # the source project's name, for showing it without opening it
+    revision: str = ""  # LyricsLink revision of the source at the last sync (see service.link_revision)
+    synced_at: str = Field(default_factory=utcnow)
+    auto: bool = True  # sync again when the source's lyrics change
+    # the line times (imported_*_ms) and anchors come along too: the same song on the same timeline.
+    # False = this project timed its own audio; only the words / readings / settings are shared.
+    with_times: bool = True
+    lines: int = 0  # source line count at the last sync
+    readings: int = 0  # lines with readings at the last sync
+    translations: int = 0  # lines with a translation at the last sync
+    timed: int = 0  # lines with a time at the last sync
+
+
 class Project(_Base):
     format: str = FMT_PROJECT
     version: int = SCHEMA_VERSION
@@ -1148,6 +1243,8 @@ class Project(_Base):
     updated: str = Field(default_factory=utcnow)
     mode: AlignMode = "plain"
     lyrics: LyricsDoc = Field(default_factory=LyricsDoc)
+    # this project's lyrics came from another project and stay in sync with it (a shared song)
+    lyrics_link: Optional[LyricsLink] = None
     sources: list[SourceSnapshot] = Field(default_factory=list)
     calibration: Calibration = Field(default_factory=Calibration)
     ai_roundtrips: list[AiRoundtrip] = Field(default_factory=list)
@@ -1164,10 +1261,15 @@ class Project(_Base):
     song_info_text: Optional[str] = None
 
     def asset(self, role: str) -> Optional[AudioAsset]:
+        """The asset in use for a role.  Stems keep earlier versions (inactive); the original is
+        always replaced, so several originals never coexist."""
+        fallback = None
         for a in self.audio:
             if a.role == role:
-                return a
-        return None
+                if a.active:
+                    return a
+                fallback = fallback or a
+        return fallback if role == "original" else None
 
     def result(self, result_id: Optional[str] = None) -> Optional[AlignmentResult]:
         rid = result_id or self.active_result_id

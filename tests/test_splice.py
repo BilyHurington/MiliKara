@@ -1,0 +1,192 @@
+import numpy as np
+import pytest
+
+from kara_align.audio.io import load_audio, write_wav
+from kara_align.audio.splice import LEVEL_MATCH_TRIM_DB, fmt_gap, normalize_ranges, parse_timepoint, splice_instrumental, vocal_free_gaps
+
+
+class _Line:
+    def __init__(self, start_ms, end_ms, anchor_ms=None):
+        self.start_ms = start_ms
+        self.end_ms = end_ms
+        self.anchor_ms = anchor_ms
+
+
+def test_vocal_free_gaps_basic():
+    lines = [_Line(50_000, 60_000), _Line(90_000, 100_000)]
+    gaps = vocal_free_gaps(lines, 130.0)
+    assert gaps == [(0.0, 49.0), (61.2, 89.0), (101.2, 130.0)]
+
+
+def test_vocal_free_gaps_anchor_wins_over_late_start():
+    # the aligned start sits late (52.9 s) where the acoustic anchor hears the onset (50.5 s)
+    lines = [_Line(52_940, 69_400, anchor_ms=50_552)]
+    gaps = vocal_free_gaps(lines, 100.0)
+    assert gaps[0][0] == 0.0 and abs(gaps[0][1] - 49.552) < 1e-6
+    assert abs(gaps[1][0] - 70.6) < 1e-6 and gaps[1][1] == 100.0
+
+
+def test_vocal_free_gaps_short_pauses_ignored_and_overlap_merged():
+    lines = [_Line(10_000, 12_000), _Line(14_000, 16_000), _Line(15_000, 18_000)]
+    # 2 s pauses are below min_gap; overlapping lines keep one span
+    gaps = vocal_free_gaps(lines, 100.0)
+    assert len(gaps) == 2
+    assert gaps[0][0] == 0.0 and abs(gaps[0][1] - 9.0) < 1e-6
+    assert abs(gaps[1][0] - 19.2) < 1e-6 and gaps[1][1] == 100.0
+
+
+def test_splice_instrumental_keeps_original_in_gaps(tmp_path):
+    sr = 8000
+    rng = np.random.default_rng(0)
+    orig = rng.standard_normal(sr).astype(np.float32)[None, :] * 0.15  # PCM16-safe (max < 1)
+    inst = rng.standard_normal(sr).astype(np.float32)[None, :] * 0.15
+    op, ip, out = tmp_path / "o.wav", tmp_path / "i.wav", tmp_path / "out.wav"
+    write_wav(op, orig, sr)
+    write_wav(ip, inst, sr)
+    rep = splice_instrumental(op, ip, out, [(0.2, 0.4)], fade=0.05)
+    assert rep["num_samples"] == sr
+    got, _ = load_audio(out)
+    mid = slice(int(0.25 * sr), int(0.35 * sr))  # well inside the gap, away from the fades
+    np.testing.assert_allclose(got[:, mid], orig[:, mid], atol=0.01)
+    far = slice(int(0.6 * sr), int(0.9 * sr))  # outside the gap: the separated instrumental
+    np.testing.assert_allclose(got[:, far], inst[:, far], atol=0.01)
+
+
+def test_splice_downmixes_multichannel_original_to_stem_channels(tmp_path):
+    sr = 8000
+    original = np.zeros((12, sr), dtype=np.float32)
+    original[0] = 0.2
+    original[1] = 0.1
+    instrumental = np.full((2, sr), 0.05, dtype=np.float32)
+    original_path, instrumental_path = tmp_path / "original.wav", tmp_path / "inst.wav"
+    output_path = tmp_path / "spliced.wav"
+    write_wav(original_path, original, sr)
+    write_wav(instrumental_path, instrumental, sr)
+
+    report = splice_instrumental(original_path, instrumental_path, output_path, [(0.2, 0.4)], fade=0.05)
+
+    result, output_sr = load_audio(output_path)
+    assert output_sr == sr and result.shape == (2, sr)
+    assert report["num_samples"] == sr
+    assert result[0, sr // 4] > result[1, sr // 4]
+    span = slice(int(0.6 * sr), int(0.9 * sr))
+    np.testing.assert_allclose(result[:, span], instrumental[:, span], atol=0.01)
+
+
+def test_splice_crossfade_fades_the_right_way(tmp_path):
+    sr = 8000
+    t = np.arange(sr) / sr
+    orig = (np.sin(2 * np.pi * 440 * t) * 0.3).astype(np.float32)[None, :]
+    inst = (np.sin(2 * np.pi * 55 * t) * 0.3).astype(np.float32)[None, :]
+    op, ip, out = tmp_path / "o.wav", tmp_path / "i.wav", tmp_path / "out.wav"
+    write_wav(op, orig, sr)
+    write_wav(ip, inst, sr)
+    splice_instrumental(op, ip, out, [(0.4, 0.8)], fade=0.1)
+    got, _ = load_audio(out)
+    # deep into the fade-in (0.398 s) the original already dominates; before the fade (0.29 s) it does not
+    def closer_to_orig(ts: float) -> bool:
+        i = int(ts * sr)
+        return abs(got[0, i] - orig[0, i]) < abs(got[0, i] - inst[0, i])
+    assert closer_to_orig(0.398) and closer_to_orig(0.802)
+    assert not closer_to_orig(0.295) and not closer_to_orig(0.905)
+    # no click at the boundaries: per-sample steps stay in the material's own range (440 Hz at 8 kHz ≤ ~0.24)
+    for edge in (0.4, 0.8):
+        seg = got[0, int((edge - 0.11) * sr):int((edge + 0.11) * sr)]
+        assert np.max(np.abs(np.diff(seg))) < 0.25
+
+
+def test_splice_level_match_matches_surrounding_instrumental(tmp_path):
+    sr = 8000
+    t = np.arange(sr) / sr
+    inst = (0.05 * np.sin(2 * np.pi * 110 * t)).astype(np.float32)[None, :]
+    orig = inst + (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)[None, :]
+    op, ip = tmp_path / "o.wav", tmp_path / "i.wav"
+    write_wav(op, orig, sr)
+    write_wav(ip, inst, sr)
+
+    def rms(x):
+        x = x.astype(np.float64)
+        return float(np.sqrt((x * x).mean()))
+
+    mid = slice(int(0.5 * sr), int(0.7 * sr))
+    out_matched, out_plain = tmp_path / "m.wav", tmp_path / "p.wav"
+    splice_instrumental(op, ip, out_matched, [(0.4, 0.8)], fade=0.05, match_level=True)
+    splice_instrumental(op, ip, out_plain, [(0.4, 0.8)], fade=0.05)
+    matched, _ = load_audio(out_matched)
+    plain, _ = load_audio(out_plain)
+    # content is the original (440 Hz vocal), but its level is the instrumental's (slightly below),
+    # not the original's
+    assert np.corrcoef(matched[0, mid], orig[0, mid])[0, 1] > 0.99
+    expected = rms(inst[:, mid]) * 10 ** (LEVEL_MATCH_TRIM_DB / 20)
+    assert abs(rms(matched[:, mid]) - expected) < 0.12 * expected
+    assert abs(rms(plain[:, mid]) - rms(orig[:, mid])) < 0.05 * rms(orig[:, mid])
+
+
+def test_fmt_gap():
+    assert fmt_gap(0.0, 49.552) == "0:00–0:49"
+    assert fmt_gap(70.6, 95.1) == "1:10–1:35"
+
+
+def test_parse_timepoint():
+    assert parse_timepoint(95.1) == 95.1
+    assert parse_timepoint("1:35") == 95.0
+    assert parse_timepoint("1:10.5") == 70.5
+    assert parse_timepoint("1:10.500") == 70.5  # mm:ss.000
+    assert parse_timepoint("0:00.001") == 0.001
+    assert parse_timepoint("49.500") == 49.5
+    assert parse_timepoint("1:02:03") == 3723.0
+    with pytest.raises(ValueError):
+        parse_timepoint("abc")
+    with pytest.raises(ValueError):
+        parse_timepoint(True)
+
+
+def test_normalize_ranges_clamps_sorts_and_merges():
+    # out of order, overlap, past the end, empty, m:ss strings
+    got = normalize_ranges([[100, 200], ("1:10", "1:35"), (190, 400), (5, 5), (-3, 10)], 300.0)
+    assert got == [(0.0, 10.0), (70.0, 95.0), (100.0, 300.0)]
+
+
+def test_normalize_ranges_empty_and_bad():
+    assert normalize_ranges([], 300.0) == []
+    with pytest.raises(ValueError):
+        normalize_ranges([("x", 10)], 300.0)
+
+
+def test_trim_audible_gaps_trims_around_singing():
+    from kara_align.audio.splice import trim_audible_gaps
+
+    sr = 8000
+    rng = np.random.default_rng(1)
+    # 0–40 s sung at a steady level; 40–60 s is a candidate gap with a sung burst at 45–47 s
+    x = np.zeros(60 * sr, dtype=np.float32)
+    x[: 40 * sr] = 0.08 * rng.standard_normal(40 * sr)
+    x[45 * sr: 47 * sr] = 0.08 * rng.standard_normal(2 * sr)
+    kept, rejected = trim_audible_gaps([(40.0, 60.0)], x, sr)
+    assert kept == [(40.0, 45.0), (47.0, 60.0)]
+    assert rejected == [(45.0, 47.0)]
+
+
+def test_trim_audible_gaps_rejects_fully_sung_gap():
+    from kara_align.audio.splice import trim_audible_gaps
+
+    sr = 8000
+    rng = np.random.default_rng(2)
+    x = 0.08 * rng.standard_normal(60 * sr).astype(np.float32)  # the whole song sings (misdetected gap)
+    kept, rejected = trim_audible_gaps([(40.0, 60.0)], x, sr)
+    assert kept == []
+    assert rejected == [(40.0, 60.0)]
+
+
+def test_trim_audible_gaps_quiet_gap_passes_and_silent_vocals_disable():
+    from kara_align.audio.splice import trim_audible_gaps
+
+    sr = 8000
+    rng = np.random.default_rng(3)
+    x = np.zeros(60 * sr, dtype=np.float32)
+    x[: 40 * sr] = 0.08 * rng.standard_normal(40 * sr)
+    x[41 * sr: 42 * sr] = 0.004 * rng.standard_normal(sr)  # reverb-level residue stays
+    kept, rejected = trim_audible_gaps([(40.0, 60.0)], x, sr)
+    assert kept == [(40.0, 60.0)] and rejected == []
+    kept, rejected = trim_audible_gaps([(40.0, 60.0)], np.zeros(60 * sr, dtype=np.float32), sr)
+    assert kept == [(40.0, 60.0)] and rejected == []

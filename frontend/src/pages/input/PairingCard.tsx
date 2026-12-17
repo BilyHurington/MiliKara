@@ -41,7 +41,8 @@ export function PairingCard({ extraTracks }: { extraTracks: Record<string, strin
     }
   }, [extraTracks]);
 
-  const lyricLines = useMemo(() => project.lyrics.lines.filter((l) => l.kind === 'lyric'), [project.lyrics.lines]);
+  const lyricLines = useMemo(() => project.lyrics.lines.filter((l) => l.kind === 'lyric' || l.kind === 'harmony'),
+    [project.lyrics.lines]);
   const existing = lyricLines.filter((l) => (kind === 'translation' ? l.translation : l.romanization)).length;
 
   const doPreview = (body = text, filename?: string) => run(async () => {

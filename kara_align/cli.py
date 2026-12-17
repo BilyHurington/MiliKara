@@ -174,6 +174,54 @@ def cmd_ai_apply(a) -> None:
     _print(S.ai_apply(h, val["report_id"], a.lines))
 
 
+def cmd_asr_download(a) -> None:
+    from .reading import asr
+
+    out = asr.download_preset(
+        a.preset,
+        progress=_progress,
+        source=getattr(a, "source", None),
+        custom_endpoint=getattr(a, "custom_endpoint", None),
+    )
+    print(file=sys.stderr)
+    _print(out)
+
+
+def cmd_audio_readings(a) -> None:
+    h = S.open_dir(Path(a.project))
+    out = S.run_audio_readings(
+        h,
+        line_ids=a.lines,
+        scope=a.scope,
+        preset=a.preset,
+        device=a.device,
+        audio_role=a.role,
+        progress=_progress,
+    )
+    print(file=sys.stderr)
+    rep = out["report"]
+    meta_lines = (out.get("audio_meta") or {}).get("lines") or {}
+    for ln in rep.get("lines", []):
+        lid = ln["line_id"]
+        m = meta_lines.get(lid) or {}
+        segs = m.get("segments") or []
+        if segs:
+            desc = ", ".join(f"{s['surface']}:{s['old_reading']}->{s['new_reading']}({s['confidence']})" for s in segs)
+            print(f"{lid} [{m.get('confidence')}]: {desc}  | heard={m.get('heard_kana')}", file=sys.stderr)
+    if a.apply:
+        ids = [
+            ln["line_id"]
+            for ln in rep.get("lines", [])
+            if ln["status"] == "ok" and (
+                not a.high_only or (meta_lines.get(ln["line_id"]) or {}).get("confidence") == "high"
+            )
+        ]
+        summary = S.apply_audio_readings(h, out["report_id"], ids)
+        _print({"applied_summary": summary, "audio_meta": out["audio_meta"]})
+    else:
+        _print(out)
+
+
 def cmd_audio(a) -> None:
     h = S.open_dir(Path(a.project))
     asset = S.add_media(h, Path(a.file), a.role, filename=Path(a.file).name,
@@ -317,7 +365,7 @@ def cmd_export(a) -> None:
     out = S.export(h, a.format, a.result)
     for w in out.warnings:
         print(f"注意: {w}", file=sys.stderr)
-    path = Path(a.out) if a.out else h.dir / "exports" / out.filename
+    path = Path(a.out) if a.out else S.exports_dir(h) / out.filename
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(out.content, encoding="utf-8")
     print(f"已写入 {path}", file=sys.stderr)
@@ -333,15 +381,23 @@ def cmd_mix(a) -> None:
 def cmd_video(a) -> None:
     h = S.open_dir(Path(a.project))
     out = S.export_video(h, {"vocal_keep_pct": a.vocal, "instrumental_pct": a.inst, "master": a.master})
-    _print({"file": str(h.dir / "exports" / out["filename"]), "report": out["report"]})
+    _print({"file": str(S.exports_dir(h) / out["filename"]), "report": out["report"]})
 
 
 def cmd_burn(a) -> None:
     h = S.open_dir(Path(a.project))
+    ranges = None
+    if a.splice_range:
+        ranges = []
+        for s in a.splice_range:
+            parts = s.split("-")
+            if len(parts) != 2:
+                raise SystemExit(f"--splice-range 格式应为 开始-结束（如 1:10-1:35.500）：{s}")
+            ranges.append((parts[0], parts[1]))
     out = S.karaoke_burn(h, background=a.background, audio=a.audio, quality=a.quality, vocal_keep_pct=a.vocal,
-                         progress=_progress)
+                         splice=a.splice or ranges is not None, splice_ranges=ranges, progress=_progress)
     print(file=sys.stderr)
-    _print({"file": str(h.dir / "exports" / out["filename"]), "warnings": out["warnings"]})
+    _print({"file": str(S.exports_dir(h) / out["filename"]), "warnings": out["warnings"]})
 
 
 def cmd_package(a) -> None:
@@ -399,7 +455,10 @@ def cmd_serve(a) -> None:
 
     import uvicorn
 
+    from .diagnostics import install_console_capture, setup_logging
     from .web.server import create_app
+
+    install_console_capture()  # the WebUI's “Log → 终端日志” shows the same text as this terminal
 
     extra = set(a.allow_host or [])
     if a.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
@@ -411,8 +470,6 @@ def cmd_serve(a) -> None:
     print(f"MiliKara WebUI: {url}", file=sys.stderr)
     if a.open:
         _open_when_ready(url)
-    from .diagnostics import setup_logging
-
     setup_logging()  # failures and server errors also go to <home>/logs/milikara.log
     server = uvicorn.Server(uvicorn.Config(app, host=a.host, port=port, log_level="warning"))
 
@@ -536,6 +593,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lines", nargs="*")
     p.add_argument("--dry-run", action="store_true")
 
+    from .reading.asr import ASR_PRESET_NAMES, DEFAULT_ASR_PRESET
+
+    p = sub.add_parser("asr-download", help="下载本地日语听音注音模型到 models/asr")
+    p.add_argument("--preset", default="kana-whisper", choices=list(ASR_PRESET_NAMES))
+    p.add_argument("--source", choices=["auto", "hf-mirror", "huggingface", "custom"], default=None)
+    p.add_argument("--custom-endpoint", default=None)
+    p.set_defaults(fn=cmd_asr_download)
+
+    p = add("audio-readings", cmd_audio_readings, "按歌曲实际演唱发音自动标注日语读音")
+    p.add_argument("--preset", default=DEFAULT_ASR_PRESET, choices=list(ASR_PRESET_NAMES))
+    p.add_argument("--scope", choices=["all", "uncertain", "issues"], default="all")
+    p.add_argument("--device", choices=["auto", "cpu"], default="auto")
+    p.add_argument("--role", choices=["original", "vocals"])
+    p.add_argument("--lines", nargs="*")
+    p.add_argument("--apply", action="store_true", help="直接将识别结果应用到项目")
+    p.add_argument("--high-only", action="store_true", help="配合 --apply 时只应用高置信度改动")
+
     p = add("audio", cmd_audio, "添加原曲或已有分轨（也可以是视频，会提取音轨）")
     p.add_argument("file")
     p.add_argument("--role", choices=["original", "vocals", "instrumental"], default="original")
@@ -617,6 +691,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="mix：降低人声（需要分轨），保留比例见 --vocal，默认用字幕样式中的设置；none：无声")
     p.add_argument("--vocal", type=float, help="--audio mix 时的人声保留 p%%（0–100）")
     p.add_argument("--quality", choices=["standard", "high"], default="standard")
+    p.add_argument("--splice", action="store_true",
+                   help="--audio mix 时，无人声段（前奏/间奏/尾奏）保留原曲：被分离模型一并削掉的二胡等乐器得以保留")
+    p.add_argument("--splice-range", action="append", metavar="开始-结束",
+                   help="手动指定 --splice 保留原曲的时间段（秒数或 m:ss.000，如 1:10-1:35.500），可重复；"
+                        "给出后不再按歌词自动检测")
 
     p = add("package", cmd_package, "导出便携项目包")
     p.add_argument("out")

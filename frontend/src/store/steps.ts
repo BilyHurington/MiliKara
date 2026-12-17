@@ -1,6 +1,7 @@
 // Per-step status shown in the sidebar navigator.
 
 import type { ProjectView } from '@/lib/types';
+import { isSung } from '@/lib/types';
 import type { Step } from './app';
 
 export type StepState = 'done' | 'todo' | 'optional' | 'skipped' | 'attention' | 'running';
@@ -10,7 +11,7 @@ export interface StepStatus { state: StepState; note?: string }
 export function stepStatus(step: Step, pv: ProjectView | null, running: Set<string>): StepStatus {
   if (!pv) return { state: step === 'mode' ? 'todo' : 'todo' };
   const p = pv.project;
-  const hasLyrics = p.lyrics.lines.some((l) => l.kind === 'lyric');
+  const hasLyrics = p.lyrics.lines.some((l) => l.kind === 'lyric' || l.kind === 'harmony');
   const hasAudio = p.audio.some((a) => a.role === 'original');
   const active = p.results.find((r) => r.id === p.active_result_id);
   const activeSum = pv.view.results.find((r) => r.id === p.active_result_id);
@@ -18,7 +19,7 @@ export function stepStatus(step: Step, pv: ProjectView | null, running: Set<stri
     case 'mode':
       return { state: 'done', note: p.mode === 'lrc' ? 'LRC 增强' : '普通模式' };
     case 'input':
-      if (hasLyrics && hasAudio) return { state: 'done', note: `${p.lyrics.lines.filter((l) => l.sing && l.kind === 'lyric').length} 行` };
+      if (hasLyrics && hasAudio) return { state: 'done', note: `${p.lyrics.lines.filter(isSung).length} 行` };
       return { state: 'todo', note: !hasLyrics && !hasAudio ? '需要歌词和音频' : !hasLyrics ? '需要歌词' : '需要音频' };
     case 'enhance': {
       if (running.has('separate')) return { state: 'running', note: '分离中' };
@@ -50,7 +51,7 @@ export function stepStatus(step: Step, pv: ProjectView | null, running: Set<stri
     }
     case 'singers': {
       const n = p.karaoke?.singers?.members.length ?? 0;
-      const lines = p.lyrics.lines.filter((l) => l.kind === 'lyric' && l.sing && ((l.singers?.length ?? 0) || (l.singer_spans?.length ?? 0))).length;
+      const lines = p.lyrics.lines.filter((l) => isSung(l) && ((l.singers?.length ?? 0) || (l.singer_spans?.length ?? 0))).length;
       if (!n && pv.view.singer_markers) return { state: 'optional', note: `${pv.view.singer_markers} 行写着演唱者，可自动识别` };
       if (!n) return { state: 'optional', note: '可选 · 多人演唱时分色' };
       return { state: lines ? 'done' : 'optional', note: `${n} 位演唱者 · ${lines} 行` };

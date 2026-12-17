@@ -43,7 +43,7 @@ from . import checks as chk
 from .activity import VocalActivity, detect_activity
 from .calibration import calibration_hash, check_issues, validate_anchors
 from .decoding import Prepared, TaskOutcome, decode_task, prepare, unit_timings_for_line
-from .planning import Task, merge_tasks, plan_lrc, plan_plain, plan_plain_local
+from .planning import Task, merge_tasks, plan_bounded_lines, plan_lrc, plan_plain, plan_plain_local
 from .retry import RetryContext, retry_lines
 from .tail import apply_tail
 
@@ -75,6 +75,8 @@ class AlignInputs:
     energy_for: Optional[Callable[[str], tuple[np.ndarray, float]]] = None
     previous: Optional[AlignmentResult] = None
     line_ids: Optional[list[str]] = None
+    line_bounds: dict[str, tuple[int, int]] = field(default_factory=dict)
+    force_line_ids: set[str] = field(default_factory=set)
     # LRC lines starting after the end of the audio (a shortened video): left out of this run
     skip_line_ids: list[str] = field(default_factory=list)
     supports_language: Optional[Callable[[str], bool]] = None
@@ -222,6 +224,8 @@ def run_alignment(inp: AlignInputs, cancel: Optional[CancelToken] = None,
                        if lt.start_ms is not None and lt.end_ms is not None}
 
     def plan(decode_cfg=None, extra_context: int = 0, line_ids=None, force_joint=None) -> list[Task]:
+        if line_ids is not None and inp.force_line_ids:
+            return plan_bounded_lines(doc, line_ids, inp.line_bounds, fm, nf, skip)
         if inp.mode == "plain":
             if line_ids is not None and previous_ranges:
                 # a local rerun decodes the stretch between its neighbours, not the whole song
@@ -308,7 +312,7 @@ def run_alignment(inp: AlignInputs, cancel: Optional[CancelToken] = None,
                 extra.append(Issue(code="decode_failed", severity="error", line_id=lid,
                                    message=f"未得到对齐：{lt.reason}"))
             lines.append(lt)
-        manual = _carry_manual(units, inp.previous, same_timeline, set(selected))
+        manual = _carry_manual(units, inp.previous, same_timeline, set(selected), inp.force_line_ids)
         _follow_units(lines, units)
         return units, lines, extra, manual
 
@@ -341,7 +345,8 @@ def run_alignment(inp: AlignInputs, cancel: Optional[CancelToken] = None,
     for lid in selected:
         codes = {i.code for i in check_issues_ + stab_issues + dec_issues if i.line_id == lid and counts(i)}
         line_units = prep.line_units.get(lid, [])
-        if codes & chk.RETRYABLE and not (line_units and all(u in locked_now for u in line_units)):
+        if lid not in inp.force_line_ids and codes & chk.RETRYABLE \
+                and not (line_units and all(u in locked_now for u in line_units)):
             flagged.append(lid)
     retry_report = None
     if flagged and cfg.retry.enabled:
@@ -426,7 +431,7 @@ def run_alignment(inp: AlignInputs, cancel: Optional[CancelToken] = None,
         for u in units:
             by_voice_units.setdefault(voices[u.line_id], []).append(u)
         for vu in by_voice_units.values():
-            tail_issues += apply_tail(vu, cfg.tail, env, cfg.checks.min_unit_ms)
+            tail_issues += apply_tail(vu, cfg.tail, env, cfg.checks.min_unit_ms, inp.force_line_ids)
 
     # final line ranges follow final unit times
     _follow_units(lines, units)
@@ -549,7 +554,8 @@ def _fmt_ms(v: Optional[int]) -> str:
 
 
 def _carry_manual(units: list[UnitTiming], prev: Optional[AlignmentResult], same_timeline: bool = True,
-                  line_ids: Optional[set[str]] = None) -> list[Issue]:
+                  line_ids: Optional[set[str]] = None,
+                  force_realign_line_ids: Optional[set[str]] = None) -> list[Issue]:
     """Manual edits of ``prev`` onto the new ``units`` (in place); returns issues.
 
     A unit keeps its edits by id; a unit whose id changed because its segment's reading was
@@ -578,6 +584,7 @@ def _carry_manual(units: list[UnitTiming], prev: Optional[AlignmentResult], same
     seen: dict[str, int] = {}
     placed: set[str] = set()
     not_applied: list[UnitTiming] = []
+    force_realign = force_realign_line_ids or set()
     for u in units:
         k = seen.get(u.segment_id, 0)
         seen[u.segment_id] = k + 1
@@ -595,6 +602,9 @@ def _carry_manual(units: list[UnitTiming], prev: Optional[AlignmentResult], same
                 if not any(m == p.manual for m in u.manual_history):
                     u.manual_history.append(p.manual.model_copy())
                 not_applied.append(u)
+            continue
+        if u.line_id in force_realign:
+            u.manual = None
             continue
         u.manual = p.manual.model_copy() if p.manual else None
         if p.reading != u.reading and u.manual is not None:

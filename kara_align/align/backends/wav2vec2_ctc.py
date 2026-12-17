@@ -30,6 +30,8 @@ Design decisions
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import shutil
 import threading
@@ -39,7 +41,7 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 from ...gpu import cuda_device, is_rocm
-from ...interfaces import Emission, TokenizedUnit
+from ...interfaces import Cancelled, Emission, TokenizedUnit
 from ...models import BackendInfo
 from ...timebase import FrameMap
 from .chunking import chunked_forward, conv_output_length, receptive_field
@@ -51,6 +53,7 @@ DEFAULT_REVISION = "2ab2b5f46539ee284703c281f286b01d2410ee12"
 DEFAULT_LICENSE = "cc-by-nc-sa-4.0"
 ML_HINT = "CTC 对齐后端需要 torch 和 transformers：pip install 'milikara[ml]'"
 
+_log = logging.getLogger(__name__)
 _MODEL_CACHE: dict[tuple[str, Optional[str], str], dict[str, Any]] = {}
 _LOCK = threading.Lock()
 
@@ -103,6 +106,157 @@ def model_cache_dir(model_id: str) -> Optional[str]:
     return str(d)
 
 
+def _is_safe_shard_name(shard: str) -> bool:
+    if not isinstance(shard, str) or not shard or "\x00" in shard:
+        return False
+    if "/" in shard or "\\" in shard or ":" in shard or shard in (".", ".."):
+        return False
+    p = Path(shard)
+    return p.name == shard and not p.is_absolute() and ".." not in p.parts
+
+
+def _allowed_snapshot_roots(snap: Path) -> tuple[Path, ...]:
+    res = snap.resolve()
+    if res.parent.name == "snapshots" and (res.parent.parent / "blobs").is_dir():
+        return (res, (res.parent.parent / "blobs").resolve())
+    return (res,)
+
+
+def _is_contained_file(path: Path, allowed_roots: tuple[Path, ...]) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        real = path.resolve(strict=True)
+        return any(real.is_relative_to(root) for root in allowed_roots)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _local_snapshot_path(model_id: str, revision: Optional[str], cache_dir: Optional[str]) -> Optional[str]:
+    """Return a complete local snapshot directory so an already-downloaded model never waits on the Hub."""
+    local = Path(model_id).expanduser()
+    if local.is_absolute():
+        try:
+            if local.is_dir():
+                return str(local)
+        except OSError:
+            return None
+    snap: Optional[Path] = None
+    if cache_dir and revision:
+        direct = Path(cache_dir) / ("models--" + model_id.replace("/", "--")) / "snapshots" / revision
+        if direct.is_dir():
+            snap = direct
+    if snap is None:
+        try:
+            from huggingface_hub import snapshot_download
+
+            snap = Path(snapshot_download(model_id, revision=revision, cache_dir=cache_dir, local_files_only=True))
+        except Exception:
+            return None
+    if not (snap / "config.json").is_file():
+        return None
+    if not ((snap / "vocab.json").is_file() or (snap / "tokenizer.json").is_file()):
+        return None
+    allowed = _allowed_snapshot_roots(snap)
+    for single in ("model.safetensors", "pytorch_model.bin"):
+        wf = snap / single
+        if wf.is_file():
+            return str(snap) if _is_contained_file(wf, allowed) else None
+    for index_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+        index = snap / index_name
+        if not index.is_file():
+            continue
+        try:
+            weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map")
+        except (OSError, ValueError):
+            continue
+        if not isinstance(weight_map, dict) or not weight_map:
+            continue
+        shards = [str(v) for v in weight_map.values() if v]
+        if not shards:
+            continue
+        if any(not _is_safe_shard_name(shard) for shard in shards):
+            return None
+        if all(_is_contained_file(snap / shard, allowed) for shard in shards):
+            return str(snap)
+    return None
+
+
+def _download_hub_snapshot(model_id: str, revision: Optional[str], cache_dir: str) -> Optional[str]:
+    """Fetch an uncached Hub model via the configured fast/mirror endpoint so it never hangs 4 minutes."""
+    from ... import settings as app_settings
+    from ...reading import asr_download, hf_sources
+
+    source, custom_ep = "auto", ""
+    env_ep = (os.environ.get("HF_ENDPOINT") or "").strip()
+    if env_ep:
+        try:
+            custom_ep = hf_sources.validate_custom_endpoint(env_ep)
+            if custom_ep:
+                source = "custom"
+        except ValueError as exc:
+            _log.warning("Invalid HF_ENDPOINT %r ignored (%s); falling back to saved download source", env_ep, exc)
+            source, custom_ep = "auto", ""
+
+    if source != "custom":
+        try:
+            s = app_settings.load().simple
+            source = s.asr_download_source
+            custom_ep = s.asr_custom_endpoint
+        except Exception:
+            pass
+    if source == "custom" and not (custom_ep or "").strip():
+        source, custom_ep = "auto", ""
+
+    candidates, failures = hf_sources.resolve_endpoints(source, model_id, custom_endpoint=custom_ep, timeout=4.5)
+    if not candidates:
+        raise RuntimeError(hf_sources.format_download_error(model_id, failures))
+
+    with hf_sources.mirror_xet_disabled(not hf_sources.is_official_endpoint(candidates[0][1])):
+        from huggingface_hub import snapshot_download
+
+    repo_cache = Path(cache_dir) / ("models--" + model_id.replace("/", "--"))
+    asr_download._prewarm_symlink_support(repo_cache)
+
+    def _run_snap(ep: str) -> None:
+        official = hf_sources.is_official_endpoint(ep)
+        with hf_sources.mirror_xet_disabled(not official):
+            snapshot_download(
+                repo_id=model_id,
+                revision=revision,
+                cache_dir=cache_dir,
+                local_files_only=False,
+                endpoint=ep,
+                etag_timeout=5,
+                token=None if official else False,
+            )
+
+    for idx, (src_key, ep) in enumerate(candidates):
+        if idx > 0:
+            ok, _dt, reason = hf_sources.probe_endpoint_bounded(
+                ep, model_id, timeout=4.5, probe_fn=hf_sources.probe_endpoint
+            )
+            if not ok:
+                failures.append((hf_sources.SOURCE_LABELS.get(src_key, src_key), reason))
+                continue
+        try:
+            try:
+                _run_snap(ep)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                asr_download._prewarm_symlink_support(repo_cache)
+                _run_snap(ep)
+            return _local_snapshot_path(model_id, revision, cache_dir)
+        except Exception as exc:
+            if hf_sources.is_disk_full_error(exc):
+                raise RuntimeError("磁盘空间不足，无法下载对齐模型，请清理磁盘空间后重试") from exc
+            failures.append((hf_sources.SOURCE_LABELS.get(src_key, src_key), f"{type(exc).__name__}: {exc}"))
+            if not hf_sources.is_retryable_download_error(exc):
+                break
+    raise RuntimeError(hf_sources.format_download_error(model_id, failures))
+
+
 def load_model(model_id: str, revision: Optional[str], device: str) -> dict[str, Any]:
     """Load (once per process) model + vocab; reused across calls."""
     key = (model_id, revision, device)
@@ -110,15 +264,32 @@ def load_model(model_id: str, revision: Optional[str], device: str) -> dict[str,
         if key in _MODEL_CACHE:
             return _MODEL_CACHE[key]
         torch, transformers = _import_ml()
-        where = {"cache_dir": cache} if (cache := model_cache_dir(model_id)) else {}
-        model = transformers.Wav2Vec2ForCTC.from_pretrained(model_id, revision=revision, **where)
+        cache = model_cache_dir(model_id)
+        snapshot = _local_snapshot_path(model_id, revision, cache)
+        if (
+            snapshot is None
+            and cache is not None
+            and os.environ.get("HF_HUB_OFFLINE") != "1"
+            and os.environ.get("TRANSFORMERS_OFFLINE") != "1"
+        ):
+            snapshot = _download_hub_snapshot(model_id, revision, cache)
+        if snapshot is not None:
+            source = snapshot
+            where: dict[str, Any] = {"local_files_only": True}
+        else:
+            source = model_id
+            where = {"revision": revision}
+            if cache:
+                where["cache_dir"] = cache
+        model = transformers.Wav2Vec2ForCTC.from_pretrained(source, **where)
         model.eval().to(device)
-        tok = transformers.AutoTokenizer.from_pretrained(model_id, revision=revision, **where)
+        tok = transformers.AutoTokenizer.from_pretrained(source, **where)
         try:
-            fe = transformers.AutoFeatureExtractor.from_pretrained(model_id, revision=revision, **where)
+            fe = transformers.AutoFeatureExtractor.from_pretrained(source, **where)
             sr = int(fe.sampling_rate)
             do_norm = bool(getattr(fe, "do_normalize", True))
-        except Exception:
+        except Exception as exc:
+            _log.warning("AutoFeatureExtractor load failed for %s (%s); defaulting to 16000 Hz normalized", model_id, exc)
             sr, do_norm = 16000, True
         vocab = dict(tok.get_vocab())
         entry = {
@@ -226,11 +397,15 @@ class Wav2Vec2CTCBackend:
                 inp = torch.from_numpy(np.ascontiguousarray(seg)).unsqueeze(0)
                 try:
                     logits = model[0](inp.to(self.device)).logits
+                except Cancelled:
+                    raise
                 except (RuntimeError, NotImplementedError) as exc:
                     # ROCm too: its torch has kernels for the GPU families chosen at install only
                     rocm = self.device.startswith("cuda") and is_rocm(torch)
                     if self.device != "mps" and not rocm:
                         raise
+                    if cancel is not None:
+                        cancel.check()
                     self.notes.append(f"{'AMD 显卡（ROCm）' if rocm else 'MPS '}运行失败（{type(exc).__name__}），已改用 CPU")
                     self.device = "cpu"
                     # the CPU model has its own cache entry; the shared GPU entry is left as it was

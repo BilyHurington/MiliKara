@@ -1,10 +1,8 @@
 """Background pictures for karaoke videos made from audio.
 
 A project whose original is an audio file (or one that should not show its own
-video) can have a background: a still picture, or a video that loops for the
-whole song.  Burning then plays the audio over that picture, which gives the
-same video as first making "audio + picture" into a video and then adding the
-subtitles.
+video) can have a background: a still picture, or a video. Burning plays the
+audio over that picture or video, then adds the subtitles.
 
 The frame keeps the background's aspect ratio with its longer side at
 ``LONG_SIDE`` px (a 4000×3000 photo gives 1920×1440, a phone video 1080×1920);
@@ -82,12 +80,16 @@ def cover_filter(w: int, h: int) -> str:
     return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
 
 
-def input_args(path: Path, kind: Kind, *, at_s: Optional[float] = None, duration_ms: Optional[int] = None) -> list[str]:
-    """ffmpeg input options for a background: a picture repeated at 30 fps, or a video looped.
-    ``at_s``: one frame at that song time (preview), taken from the loop position."""
+def input_args(path: Path, kind: Kind, *, at_s: Optional[float] = None, duration_ms: Optional[int] = None,
+               offset_s: float = 0.0, stretch: float = 1.0) -> list[str]:
+    """ffmpeg input options for a background picture or video.
+    ``at_s``: one frame at that song time (preview); ``offset_s`` shifts the video
+    on the audio timeline; ``stretch`` plays the video that many times slower than
+    the song (its own tempo differs: one second of song shows ``1 / stretch`` of
+    video).  Videos are not looped; callers pad uncovered time with black."""
     if kind == "image":
         return ["-loop", "1", "-framerate", "30", "-i", str(path)]
     if at_s is not None:
-        pos = at_s % (duration_ms / 1000.0) if duration_ms else 0.0
-        return ["-ss", f"{pos:.3f}", "-i", str(path)]
-    return ["-stream_loop", "-1", "-i", str(path)]
+        pos = at_s / stretch + offset_s
+        return ["-ss", f"{max(0.0, pos):.3f}", "-i", str(path)]
+    return ["-ss", f"{offset_s:.3f}", "-i", str(path)] if offset_s > 0 else ["-i", str(path)]

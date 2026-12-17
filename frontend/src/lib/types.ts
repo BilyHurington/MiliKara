@@ -1,11 +1,16 @@
 // Types mirroring kara_align/models.py and the view payloads in docs/api.md.
 // Times are integer ms on the original audio timeline, intervals [start, end).
 
-export type Mode = 'plain' | 'lrc';
+export type Mode = 'plain' | 'lrc' | 'separate';
 export type Role = 'original' | 'vocals' | 'instrumental';
 export type Source = Role | 'mix';
 
-export interface Unit { id: string; reading: string; surface: string; flags: string[] }
+export type RubyScript = 'mixed' | 'hiragana' | 'katakana' | 'romaji';
+export type SegmentRubyScript = 'as_written' | 'hiragana' | 'katakana' | 'romaji';
+export type RubyTargetKind = 'kanji' | 'digit' | 'latin' | 'kana';
+export type AlignMode = 'auto' | 'kana' | 'latin';
+
+export interface Unit { id: string; reading: string; surface: string; ruby?: string; flags: string[] }
 
 export interface Segment {
   id: string;
@@ -13,13 +18,19 @@ export interface Segment {
   reading: string | null;
   lang: 'ja' | 'zh' | 'en' | 'other';
   units: Unit[];
-  reading_source: 'rule' | 'manual' | 'ai' | 'import' | 'none';
+  reading_source: 'rule' | 'manual' | 'ai' | 'asr' | 'import' | 'none';
   confirmed: boolean;
   uncertain: boolean;
   candidates: string[];
   note: string;
   /** the ruby is shown in katakana, as the lyrics book writes this reading (宿敵 → ライバル) */
   katakana?: boolean;
+  /** per-word ruby script override (null/undefined = follow style) */
+  ruby_script?: SegmentRubyScript | null;
+  /** custom display ruby text overriding units (Option B; null/'' = normal units) */
+  ruby_text?: string | null;
+  /** alignment mode for Western words with kana readings */
+  align_mode?: AlignMode;
   /** brackets holding the reading of the word before them (宿敵(ライバル)): not shown, not sung */
   hidden?: boolean;
   /** this word's ruby: null as the style says (仅汉字 / 全部), true always, false never */
@@ -28,10 +39,15 @@ export interface Segment {
 
 export interface LineAnchor { abs_ms: number; hard: boolean; tolerance_ms: number; note: string }
 
+/** Kinds that are sung (aligned) and drawn as lyrics; a 和声 line can get a row of its own. */
+export function isSung(l: Pick<Line, 'kind' | 'sing'>): boolean {
+  return l.sing && (l.kind === 'lyric' || l.kind === 'harmony');
+}
+
 export interface Line {
   id: string;
   text: string;
-  kind: 'lyric' | 'translation' | 'romanization' | 'meta' | 'blank';
+  kind: 'lyric' | 'harmony' | 'translation' | 'romanization' | 'meta' | 'blank';
   sing: boolean;
   segments: Segment[];
   imported_start_ms: number | null;
@@ -48,6 +64,10 @@ export interface Line {
   singer_spans?: SingerSpan[];
   /** countdown dots before this line: null = as the style's rules say, true / false = always / never */
   countdown?: boolean | null;
+  /** 不参与分离: the original sound over this line is kept in the instrumental (its vocal is not removed) */
+  keep_vocal?: boolean;
+  /** the line this one was imported from in another project (see Project.lyrics_link) */
+  linked_from?: string | null;
 }
 
 export interface SingerSpan { start: number; end: number; singers: number[] }
@@ -102,6 +122,24 @@ export interface LyricsDoc {
   embedded_offset_note: string;
 }
 
+/** The song's lyrics came from another project and stay in sync with it (view.lyrics_link). */
+export interface LyricsLink {
+  project_id: string;
+  name: string;
+  /** sync again by itself when the source project's lyrics change */
+  auto: boolean;
+  /** the line times (and anchors, and the LRC offset measured for them) come along too */
+  with_times: boolean;
+  synced_at: string;
+  /** the source's line / reading / translation / timed counts at the last sync */
+  lines: number; readings: number; translations: number; timed: number;
+  /** the source project was deleted: the lyrics stay here, nothing can be synced */
+  missing?: boolean;
+  /** the source changed since the last sync */
+  stale: boolean;
+  source_lines?: number; source_timed?: number;
+}
+
 export interface CalibrationCheck { line_id: string; marked_ms: number; residual_ms: number }
 export interface Calibration {
   user_shift_ms: number;
@@ -124,7 +162,9 @@ export interface AudioAsset {
   origin_offset_samples: number;
   sync_checked: boolean;
   sync_report: Record<string, any> | null;
-  source: { kind: string; filename: string | null; model: string | null; model_version: string | null; notes: string[]; config: Record<string, any> };
+  /** stems of earlier separations / imports are kept but inactive: only the active one plays and exports */
+  active: boolean;
+  source: { kind: string; filename: string | null; model: string | null; model_version: string | null; notes: string[]; config: Record<string, any>; parent_sha256: string | null };
 }
 
 export interface DecodeConfig {
@@ -252,6 +292,8 @@ export interface KaraokeStyle {
     wrap?: 'off' | 'auto' | 'ai';
     /** a line still too wide may reach this close to the frame's edges before it shrinks */
     edge_margin?: number;
+    /** 和声 lines get their own centred row outside the lyric block, so the next lyric still shows early */
+    harmony_center?: boolean;
   };
   text: {
     font: string; size: number; bold: boolean; color_unsung: string; color_sung: string; outline_color: string;
@@ -260,7 +302,7 @@ export interface KaraokeStyle {
     outline: number; shadow: number; shadow_color: string; shadow_opacity: number;
   };
   ruby: {
-    enabled: boolean; script: 'hiragana' | 'katakana' | 'romaji'; target: 'kanji' | 'all'; size_pct: number; gap: number;
+    enabled: boolean; script: RubyScript; target: 'kanji' | 'all'; targets?: RubyTargetKind[] | null; size_pct: number; gap: number;
     fit: 'widen' | 'overflow'; sweep: 'own' | 'base'; follow_colors: boolean; font: string; color_unsung: string; color_sung: string;
     outline_color: string; outline: number;
     /** the outline once sung ('' = the same); shown when the ruby sweeps with the lyric */
@@ -297,7 +339,27 @@ export interface KaraokeStyle {
   /** text or symbols (colour emoji in their own colours) and a picture at the start / end of every line;
    *  '' colour = the lyrics' unsung colour */
   decor?: { start: string; end: string; color: string; size_pct: number; start_picture?: string; end_picture?: string };
+  /** pitch curve / note-name overlay (preview + burned videos) */
+  pitch?: KaraokePitch;
 }
+
+export interface KaraokePitch {
+  enabled: boolean;
+  position: 'top' | 'bottom';
+  height_pct: number;
+  curve_color: string;
+  curve_width: number;
+  note_color: string;
+  note_size_pct: number;
+  show_grid: boolean;
+  show_hz: boolean;
+  opacity: number;
+}
+
+export const PITCH_DEFAULTS: KaraokePitch = {
+  enabled: false, position: 'top', height_pct: 100, curve_color: '#70FFD8', curve_width: 3,
+  note_color: '#80D8FF', note_size_pct: 100, show_grid: true, show_hz: true, opacity: 62,
+};
 
 export interface KaraokeCountdown { intro: boolean; interlude: boolean; min_gap_ms: number; dots: number }
 
@@ -319,6 +381,8 @@ export interface Project {
   updated: string;
   mode: Mode;
   lyrics: LyricsDoc;
+  /** the lyrics came from another project and stay in sync with it */
+  lyrics_link?: LyricsLink | null;
   sources: { id: string; origin: string; kind: string; filename: string | null; url: string | null; platform_song_id?: string | null; created: string }[];
   calibration: Calibration;
   ai_roundtrips: AiRoundtrip[];
@@ -359,12 +423,14 @@ export interface ProjectView {
     results: ResultSummary[];
     capability_warnings: string[];
     /** ``outdated``: a stem separated from a replaced original (not usable) */
-    audio: Partial<Record<Role, { asset_id: string; available: boolean; outdated?: boolean; duration_ms: number; sample_rate: number }>>;
+    audio: Partial<Record<Role, { asset_id: string; available: boolean; outdated?: boolean; duration_ms: number; sample_rate: number; keep_vocal_hash?: string }>>;
     picture?: PictureInfo;
     /** the lyrics came from a music link: its cover can become the picture (POST …/background/cover) */
     cover?: boolean;
     /** lines starting with singer names ("A：…"), which the 演唱者 page can assign and take out */
     singer_markers?: number;
+    /** this project's lyrics come from another project (null / absent: they are its own) */
+    lyrics_link?: LyricsLink | null;
   };
   [extra: string]: any;
 }
@@ -404,7 +470,76 @@ export interface Job {
   created: string;
   finished: string | null;
   output: any;
+  meta?: Record<string, any> | null;
   label?: string;
+}
+
+export type AsrDownloadSource = 'auto' | 'hf-mirror' | 'huggingface' | 'custom';
+
+export interface AsrPresetInfo {
+  name: string;
+  model_id: string;
+  label: string;
+  size_hint: string;
+  license: string;
+  output_script: 'mms_dict' | 'kana' | 'mixed' | 'ctc';
+  engine?: string;
+  requires_download: boolean;
+  downloaded: boolean;
+  local_path: string | null;
+  models_dir?: string;
+  manual_dir?: string;
+  linked_path?: string | null;
+  source_kind?: 'bundled' | 'local' | 'linked' | 'linked_missing' | 'hf_cache' | 'modelscope_cache' | null;
+  notes: string;
+}
+
+export interface AsrLocalInspectResult {
+  valid: boolean;
+  preset: string;
+  detected_preset: string | null;
+  resolved_path: string | null;
+  file_count: number;
+  total_bytes: number;
+  warnings: string[];
+  error: string | null;
+}
+
+export interface AudioSegmentMeta {
+  seg_index: number;
+  surface: string;
+  old_reading: string | null;
+  new_reading: string;
+  heard_reading: string;
+  match_kind: 'mms_dict' | 'dict' | 'open_asr' | 'kept';
+  confidence: 'high' | 'medium' | 'rejected';
+  old_score: number | null;
+  new_score: number | null;
+  delta_score: number | null;
+  katakana: boolean;
+}
+
+export interface AudioLineMeta {
+  start_ms: number;
+  end_ms: number;
+  heard_kana: string;
+  anchor_quality: number;
+  confidence: 'high' | 'medium' | 'unchanged';
+  segments: AudioSegmentMeta[];
+}
+
+export interface AudioReadingOutput {
+  report_id: string;
+  report: PatchReport;
+  audio_meta: {
+    audio_asset_id: string;
+    audio_role: 'original' | 'vocals';
+    preset: string;
+    device: string;
+    elapsed_s: number;
+    warnings: string[];
+    lines: Record<string, AudioLineMeta>;
+  };
 }
 
 export interface Info {
@@ -412,6 +547,7 @@ export interface Info {
   backends: { name: string; description: string; languages: string[]; available: boolean; default_model: string | null; license: string; missing?: string[] }[];
   separation_presets: { name: string; model_filename: string; architecture: string; notes: string; license_note: string }[];
   separation_available: boolean;
+  asr_presets?: AsrPresetInfo[];
   export_formats: Record<string, { filename: string; description: string }>;
   /** another server process on the same workspace runs the task queue (this one only shows it) */
   tasks_elsewhere?: boolean;
@@ -474,16 +610,23 @@ export interface AppSettings {
   check_updates?: boolean;
   /** burn videos with the graphics card's encoder where one works (falls back to the CPU) */
   hardware_encoding?: boolean;
+  /** custom folder for exported files; '' = each project's own exports folder */
+  export_dir?: string;
   ai: {
     /** AI readings on / off (tasks and the one-click button) */
     enabled: boolean;
     provider: AiProviderId; model: string; base_url: string; api_key_env: string; timeout_s: number;
+    /** free-text language / dialect note appended to the readings prompt (e.g. 琉球语), honoured first */
+    lang_hint: string;
     claude_cli?: CliChoice; codex_cli?: CliChoice;
     has_api_key: boolean; env_key_present: boolean;
   };
   simple: {
     default_mode: Mode; separate: boolean; separation_preset: string;
-    separation_device: 'auto' | 'cpu'; karaoke: KaraokeStyle; auto_export: boolean;
+    separation_device: 'auto' | 'cpu';
+    audio_readings?: boolean; asr_preset?: string; asr_device?: 'auto' | 'cpu';
+    asr_download_source?: AsrDownloadSource; asr_custom_endpoint?: string; asr_local_paths?: Record<string, string>;
+    karaoke: KaraokeStyle; auto_export: boolean;
     /** LRC offset of new tasks: mark the first line by hand, or detect it after separation */
     calibration: 'manual' | 'auto';
     /** the sound of the videos, one video each */
@@ -504,9 +647,10 @@ export interface TaskStyleOptions {
   /** null: as the chosen style says */
   translation: boolean | null;
   song_info: boolean | null;
-  ruby: 'style' | 'hiragana' | 'katakana' | 'romaji' | 'off';
+  ruby: 'style' | 'mixed' | 'hiragana' | 'katakana' | 'romaji' | 'off';
   /** null: as the chosen style says */
   ruby_target?: 'kanji' | 'all' | null;
+  ruby_targets?: RubyTargetKind[] | null;
   /** the effect as each syllable is sung; null: as the chosen style says */
   effects?: EffectKind | null;
   /** countdown dots before the first line / after a long pause; null: as the chosen style says */
@@ -527,6 +671,7 @@ export interface SettingsPatch {
   simple?: Partial<AppSettings['simple']> & { reset_karaoke?: boolean };
   check_updates?: boolean;
   hardware_encoding?: boolean;
+  export_dir?: string;
 }
 
 /** Where a CLI was found: on PATH, a desktop app's own copy, inside a WSL distribution, or a typed path */
@@ -558,17 +703,20 @@ export interface CalibrationRequest {
 
 export interface PipelineTask {
   id: string; created: string; finished: string | null; name: string; mode: Mode; media_filename: string;
-  /** a picture / looped video shown behind the subtitles ('' = none) */
+  /** a picture / video shown behind the subtitles ('' = none) */
   background_filename?: string;
+  /** 只分离人声模式：可选的独立分离音源（'' = 用视频内嵌音轨） */
+  audio_filename?: string;
   lyrics_kind: 'link' | 'text'; lyrics_input: string; status: TaskStatus; project_id: string | null;
   stages: PipelineStage[]; progress: number; message: string; error: string | null; detail: string | null;
   warnings: string[];
-  /** video: the first one (all a task made before several versions); videos: one per sound */
-  outputs: { video?: { filename: string; url: string }; videos?: BurnedVideo[] };
+  /** video: the first one (all a task made before several versions); videos: one per sound;
+   *  audio: 只分离人声模式、输入没有视频时的伴奏音频 */
+  outputs: { video?: { filename: string; url: string; label?: string }; videos?: BurnedVideo[]; audio?: { filename: string; url: string; label?: string } };
   calibration?: CalibrationRequest | null; calibration_confirmed?: boolean;
   /** AI readings by hand: waiting for the web chat's reply (the prompt: GET /api/tasks/{id}/readings/prompt) */
   readings_request?: { roundtrip_id: string; snapshot_id: string; lines: number; chars: number } | null;
-  processing?: { ai_provider: string | null; ai_readings: boolean; separate: boolean } | null;
+  processing?: { ai_provider: string | null; ai_readings: boolean; separate: boolean; audio_readings?: boolean } | null;
   /** the project was deleted in the detailed mode: no links to it any more */
   project_deleted?: boolean;
   /** the subtitle style and video settings bound to this task */

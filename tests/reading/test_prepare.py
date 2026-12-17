@@ -92,3 +92,19 @@ def test_the_ruby_of_one_word_is_set_with_its_reading():
     import pytest
     with pytest.raises(ValueError):
         set_segment_reading(ln, seg.id, "きみ", ruby="sometimes")
+
+
+def test_set_same_surface_readings():
+    from kara_align.reading.prepare import set_same_surface_readings
+
+    doc = LyricsDoc(lines=[Line(text="君と"), Line(text="君を"), Line(text="作詞：君", kind="meta", sing=False)])
+    prepare_doc(doc)
+    first = doc.lines[0].segments[0]
+    assert first.surface == "君"
+    n = set_same_surface_readings(doc, surface="君", lang="ja", reading="きみ", skip_id=first.id)
+    assert n == 1  # 另一行歌词里的「君」；meta 行不动
+    other = doc.lines[1].segments[0]
+    assert other.reading == "きみ" and other.reading_source == "manual" and other.confirmed
+    assert [u.reading for u in other.units] == ["き", "み"]
+    # 不存在的表记：0 处
+    assert set_same_surface_readings(doc, surface="彼", lang="ja", reading="かれ") == 0

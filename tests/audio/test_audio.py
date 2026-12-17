@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,6 +18,29 @@ def test_to_mono_shapes():
     assert resample.to_mono(x).shape == (10,)
     assert np.allclose(resample.to_mono(x), 0.5)
     assert resample.to_mono(np.ones(5)).shape == (5,)
+
+
+def test_to_stereo_channels():
+    mono = np.arange(5, dtype=np.float32)
+    assert np.array_equal(resample.to_stereo(mono), np.stack([mono, mono]))
+    stereo = np.stack([mono, -mono])
+    assert np.array_equal(resample.to_stereo(stereo), stereo)
+
+    surround = np.zeros((12, 4), dtype=np.float32)
+    surround[0, 0] = 1.0  # front left
+    surround[1, 1] = 1.0  # front right
+    surround[2, 2] = 1.0  # center
+    surround[5, 3] = 1.0  # back right
+    downmixed = resample.to_stereo(surround)
+    assert downmixed.shape == (2, 4)
+    assert downmixed[0, 0] > 0 and downmixed[1, 0] == 0
+    assert downmixed[0, 1] == 0 and downmixed[1, 1] > 0
+    assert downmixed[0, 2] == downmixed[1, 2] > 0
+    assert downmixed[0, 3] == 0 and downmixed[1, 3] > 0
+
+    unknown = np.arange(3 * 5, dtype=np.float32).reshape(3, 5)
+    expected_mono = unknown.mean(axis=0)
+    assert np.array_equal(resample.to_stereo(unknown), np.stack([expected_mono, expected_mono]))
 
 
 @pytest.mark.parametrize("sr_from,sr_to,n", [(44100, 16000, 44101), (48000, 16000, 12345), (22050, 44100, 1001)])
@@ -70,6 +94,111 @@ def test_mp3_decode_trims_priming(tmp_path):
     assert abs(y.shape[1] - x.shape[1]) < sr * 0.03  # duration within 30 ms
     onset = int(np.argmax(np.abs(y[0]) > 0.3))
     assert abs(onset - click_s * sr) < sr * 0.002  # priming delay trimmed (<2 ms)
+
+
+def test_av3a_without_decoder_reports_the_missing_codec(monkeypatch):
+    monkeypatch.delenv("KARA_ALIGN_AV3A_DECODER", raising=False)
+    monkeypatch.setattr(io, "_av3a_decoder_candidates", lambda: [])
+    monkeypatch.setattr(io.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(io, "_ffprobe_stream", lambda *_args, **_kwargs: {
+        "codec_name": None, "codec_tag_string": "av3a", "sample_rate": 44100, "channels": 12,
+    })
+
+    with pytest.raises(io.AudioError, match="Audio Vivid.*当前 FFmpeg 没有对应解码器"):
+        io._ffmpeg_decode("song.m4a")
+
+
+def test_av3a_decoder_auto_discovered_from_default_folder(monkeypatch, tmp_path):
+    import soundfile as sf
+
+    monkeypatch.delenv("KARA_ALIGN_AV3A_DECODER", raising=False)
+    decoder = tmp_path / "decoders" / "MOLAN-AV3A" / "molan-av3a.exe"
+    decoder.parent.mkdir(parents=True)
+    decoder.write_bytes(b"")
+    monkeypatch.setattr(io, "_av3a_decoder_candidates", lambda: [decoder])
+    monkeypatch.setattr(io, "_ffprobe_stream", lambda *_args, **_kwargs: {
+        "codec_name": None, "codec_tag_string": "av3a", "sample_rate": 44100, "channels": 12,
+    })
+
+    def fake_run_tool(cmd, **kwargs):
+        assert kwargs["what"] == "MOLAN-AV3A 解码器"  # molan-av3a: `decode <in> <out>`, no packet extraction
+        assert cmd[:2] == [str(decoder), "decode"]
+        sf.write(cmd[3], np.zeros((128, 12), dtype=np.float32), 44100)
+        return 0, b"", ""
+
+    monkeypatch.setattr(io, "run_tool", fake_run_tool)
+    audio, sample_rate = io._ffmpeg_decode("song.m4a")
+    assert sample_rate == 44100 and audio.shape == (12, 128)
+
+
+def test_is_av3a_checks_codec_tag_and_decoder_availability(monkeypatch):
+    monkeypatch.setattr(io, "_ffprobe_stream", lambda *_args, **_kwargs: {
+        "codec_name": None, "codec_tag_string": "av3a", "sample_rate": 44100, "channels": 12,
+    })
+    assert io.is_av3a("song.m4a")
+    monkeypatch.setattr(io, "_ffprobe_stream", lambda *_args, **_kwargs: {
+        "codec_name": "av3a", "codec_tag_string": "av3a", "sample_rate": 44100, "channels": 2,
+    })
+    assert not io.is_av3a("song.m4a")
+
+
+def test_av3a_uses_configured_decoder_and_reads_multichannel_wav(monkeypatch, tmp_path):
+    import soundfile as sf
+
+    monkeypatch.setattr(io, "_ffprobe_stream", lambda *_args, **_kwargs: {
+        "codec_name": None, "codec_tag_string": "av3a", "sample_rate": 44100, "channels": 12,
+    })
+    decoder = tmp_path / "av3a_decoder.py"
+    decoder.write_text("# configured decoder placeholder", encoding="utf-8")
+    monkeypatch.setenv("KARA_ALIGN_AV3A_DECODER", str(decoder))
+    extracted = []
+
+    def fake_run_tool(cmd, **kwargs):
+        if kwargs["what"] == "FFmpeg AV3A 音频包提取":
+            Path(cmd[-1]).write_bytes(b"av3a packets")
+            return 0, b"", ""
+        assert cmd[0] == sys.executable
+        assert Path(cmd[1]).name == decoder.name
+        assert Path(cmd[2]).suffix == ".av3a"
+        sf.write(cmd[3], np.zeros((128, 12), dtype=np.float32), 44100)
+        extracted.append(Path(cmd[2]).read_bytes())
+        return 0, b"", ""
+
+    monkeypatch.setattr(io, "run_tool", fake_run_tool)
+    audio, sample_rate = io._ffmpeg_decode("song.m4a")
+
+    assert sample_rate == 44100
+    assert audio.shape == (12, 128)
+    assert np.all(audio == 0)
+    assert extracted == [b"av3a packets"]
+
+
+def test_av3a_uses_molan_cli_on_original_container(monkeypatch, tmp_path):
+    import soundfile as sf
+
+    monkeypatch.setattr(io, "_ffprobe_stream", lambda *_args, **_kwargs: {
+        "codec_name": None, "codec_tag_string": "av3a", "sample_rate": 44100, "channels": 12,
+    })
+    decoder = tmp_path / "molan-av3a.exe"
+    decoder.touch()
+    monkeypatch.setenv("KARA_ALIGN_AV3A_DECODER", str(decoder))
+    commands = []
+
+    def fake_run_tool(cmd, **kwargs):
+        assert kwargs["what"] == "MOLAN-AV3A 解码器"
+        sf.write(cmd[-1], np.ones((128, 12), dtype=np.float32) * 0.25, 44100)
+        commands.append(cmd)
+        return 0, b"", ""
+
+    monkeypatch.setattr(io, "run_tool", fake_run_tool)
+    audio, sample_rate = io._ffmpeg_decode("song.m4a")
+
+    assert sample_rate == 44100
+    assert audio.shape == (12, 128)
+    assert np.allclose(audio, 0.25, atol=1e-4)
+    assert len(commands) == 1
+    assert commands[0][:3] == [str(decoder), "decode", "song.m4a"]
+    assert Path(commands[0][3]).suffix == ".wav"
 
 
 def test_validate_upload():
@@ -239,14 +368,116 @@ def test_fix_stem_length():
 def test_classify_outputs(tmp_path):
     v, i, o = separation._classify_outputs(["s_(Vocals)_m.wav", "s_(Instrumental)_m.wav"], tmp_path)
     assert v.name.startswith("s_(Vocals)") and i.name.startswith("s_(Instrumental)")
+    # multi-stem model: no (Instrumental) – caller merges the other stems instead
+    v, i, o = separation._classify_outputs(
+        ["s_(Vocals)_m.wav", "s_(Drums)_m.wav", "s_(Bass)_m.wav", "s_(Other)_m.wav"], tmp_path)
+    assert i is None and [p.name for p in o] == ["s_(Drums)_m.wav", "s_(Bass)_m.wav", "s_(Other)_m.wav"]
     with pytest.raises(separation.SeparationError):
-        separation._classify_outputs(["s_(Vocals)_m.wav", "s_(Drums)_m.wav"], tmp_path)
+        separation._classify_outputs(["s_(Drums)_m.wav"], tmp_path)
+
+
+def test_separate_merges_multi_stem_outputs(tmp_path, monkeypatch):
+    """A multi-stem model (Demucs) outputs no (Instrumental): its non-vocal stems are summed."""
+    import soundfile as sf
+
+    from kara_align.audio import separation as S
+
+    sr, samples = 8000, 4000
+    rng = np.random.default_rng(0)
+    src = tmp_path / "song.wav"
+    sf.write(src, rng.standard_normal((samples, 2)).astype(np.float32) * 0.1, sr)
+    monkeypatch.setattr(S, "ensure_available", lambda: "test")
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", """
+import json, sys
+from pathlib import Path
+import soundfile as sf
+args = json.loads(sys.argv[1])
+audio, sr = sf.read(args["input"], always_2d=True)
+out = Path(args["out_dir"])
+name = Path(args["input"]).stem
+files = []
+for stem, gain in (("Vocals", 0.5), ("Drums", 0.1), ("Bass", 0.2), ("Other", 0.3)):
+    p = out / f"{name}_({stem})_htdemucs_ft.wav"
+    sf.write(p, audio * gain, sr)
+    files.append(str(p))
+print("@@RESULT@@" + json.dumps({"files": files}), flush=True)
+""")
+
+    result = S.separate(src, tmp_path / "separation", "demucs-htdemucs")
+
+    original, osr = io.load_audio(src)
+    instrumental, isr = io.load_audio(result.instrumental_path)
+    vocals, vsr = io.load_audio(result.vocals_path)
+    assert osr == isr == vsr == sr
+    assert np.allclose(instrumental, 0.6 * original, atol=1e-4)
+    assert np.allclose(vocals, 0.5 * original, atol=1e-4)
+    assert result.report["instrumental_merged_from"] == [
+        "input_(Drums)_htdemucs_ft.wav", "input_(Bass)_htdemucs_ft.wav", "input_(Other)_htdemucs_ft.wav"]
 
 
 def test_presets():
     names = {p.name for p in separation.PRESETS}
     assert {"bs-roformer", "melband-roformer"} <= names
+    assert {"mdx23c-instvoc", "kim-vocal-2", "instvoc-duality-v2",
+            "melband-roformer-hi", "karaoke-roformer-hi"} <= names
     assert separation.get_preset("model_bs_roformer_ep_317_sdr_12.9755.ckpt").name == "bs-roformer"
+    hi = separation.get_preset("melband-roformer-hi")
+    assert hi.pitch_down_semitones == 3 and hi.cleanup_model_filename
+
+
+def test_pitch_shift_round_trip_preserves_origin_and_length():
+    sr = 44100
+    x = np.zeros((2, sr), np.float32)
+    x[:, int(0.5 * sr)] = 1.0
+    lowered, shifted_sr = separation._pitch_down(x, sr, 3)
+    assert shifted_sr > sr
+    assert abs(lowered.shape[1] - round(sr * 2 ** 0.25)) <= 1
+    restored = resample.resample(lowered, shifted_sr, sr)
+    assert restored.shape == (2, sr)
+    assert int(np.argmax(np.abs(restored[0]))) == int(0.5 * sr)
+
+
+def test_separate_pitch_shift_and_cleanup_two_pass(tmp_path, monkeypatch):
+    """-hi presets: input shifted down before pass 1, stems shifted back, then the instrumental
+    is separated once more (cleanup) and what it catches joins the vocals stem."""
+    import soundfile as sf
+
+    from kara_align.audio import separation as S
+
+    sr, samples = 44100, 352800
+    rng = np.random.default_rng(0)
+    source = rng.standard_normal((samples, 2)).astype(np.float32) * 0.1
+    src = tmp_path / "song.wav"
+    sf.write(src, source, sr, subtype="FLOAT")
+    monkeypatch.setattr(S, "ensure_available", lambda: "test")
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", """
+import json, sys
+from pathlib import Path
+import soundfile as sf
+args = json.loads(sys.argv[1])
+audio, sr = sf.read(args["input"], always_2d=True)
+out = Path(args["out_dir"])
+name = Path(args["input"]).stem
+cleanup = name == "cleanup_input"
+v, i = out / f"{name}_(Vocals).wav", out / f"{name}_(Instrumental).wav"
+sf.write(v, audio * (0.1 if cleanup else 0.5), sr)
+sf.write(i, audio * (0.9 if cleanup else 0.5), sr)
+print("@@RESULT@@" + json.dumps({"files": [str(v), str(i)]}), flush=True)
+""")
+
+    result = S.separate(src, tmp_path / "separation", "melband-roformer-hi")
+
+    vocals, vsr = io.load_audio(result.vocals_path)
+    instrumental, isr = io.load_audio(result.instrumental_path)
+    assert vsr == isr == sr
+    assert vocals.shape == instrumental.shape == (2, samples)
+    shifted_sr = round(sr * 2 ** 0.25)
+    roundtrip = resample.resample(resample.resample(np.moveaxis(source, -1, 0), sr, shifted_sr), shifted_sr, sr)
+    pass1_inst = 0.5 * roundtrip
+    assert np.allclose(instrumental, 0.9 * pass1_inst, atol=1e-4)
+    assert np.allclose(vocals, 0.5 * roundtrip + 0.1 * pass1_inst, atol=1e-4)
+    assert result.report["config"]["pitch_down_semitones"] == 3
+    assert result.report["cleanup_pass"]["model_filename"] == "MDX23C-8KFFT-InstVoc_HQ.ckpt"
 
 
 def test_separator_reads_our_decoded_wav(tmp_path, monkeypatch):
@@ -285,6 +516,78 @@ def test_separator_reads_our_decoded_wav(tmp_path, monkeypatch):
     assert seen["args"]["input"].endswith("input.wav")
     data, sr = _sf.read(seen["args"]["input"])
     assert sr == 44100 and data.shape == (4410, 2)
+
+
+def test_short_melband_input_is_padded_to_model_window_and_cropped(tmp_path, monkeypatch):
+    import soundfile as sf
+
+    from kara_align.audio import separation as S
+
+    sr, samples = 44100, 140238
+    src = tmp_path / "short.wav"
+    sf.write(src, np.zeros((samples, 2), dtype=np.float32), sr, subtype="FLOAT")
+    monkeypatch.setattr(S, "ensure_available", lambda: "test")
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", """
+import json, sys
+from pathlib import Path
+import soundfile as sf
+args = json.loads(sys.argv[1])
+audio, sr = sf.read(args["input"], always_2d=True)
+assert audio.shape == (352800, 2), audio.shape
+out = Path(args["out_dir"])
+v, i = out / "short_(Vocals).wav", out / "short_(Instrumental).wav"
+sf.write(v, audio, sr)
+sf.write(i, audio, sr)
+print("@@RESULT@@" + json.dumps({"files": [str(v), str(i)]}), flush=True)
+""")
+
+    result = S.separate(src, tmp_path / "separation", "melband-roformer")
+
+    padded_input, _ = io.load_audio(tmp_path / "separation" / "input.wav")
+    vocals, _ = io.load_audio(result.vocals_path)
+    instrumental, _ = io.load_audio(result.instrumental_path)
+    assert padded_input.shape == (2, 352800)
+    assert vocals.shape == instrumental.shape == (2, samples)
+    assert result.report["config"]["minimum_window_padding_samples"] == 352800 - samples
+
+
+def test_separator_downmixes_av3a_input_and_reports_conversion(tmp_path, monkeypatch):
+    import soundfile as sf
+
+    from kara_align.audio import separation as S
+
+    sr = 8000
+    source = np.zeros((sr, 12), dtype=np.float32)
+    source[:, 0] = 0.1
+    source[:, 1] = 0.2
+    source[:, 2] = 0.05
+    src = tmp_path / "av3a.wav"
+    sf.write(src, source, sr)
+    child = """
+import json, sys
+from pathlib import Path
+import numpy as np
+import soundfile as sf
+args = json.loads(sys.argv[1])
+audio, sr = sf.read(args["input"], always_2d=True)
+assert audio.shape[1] == 2, audio.shape
+out = Path(args["out_dir"])
+v, i = out / "song_(Vocals).wav", out / "song_(Instrumental).wav"
+sf.write(v, audio * 0.5, sr)
+sf.write(i, audio * 0.5, sr)
+print("@@RESULT@@" + json.dumps({"files": [str(v), str(i)]}), flush=True)
+"""
+    monkeypatch.setattr(S, "ensure_available", lambda: "test")
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", child)
+
+    result = S.separate(src, tmp_path / "separation", "melband-roformer")
+
+    assert result.report["config"]["input_channels"] == 12
+    assert result.report["config"]["separator_channels"] == 2
+    assert result.report["config"]["channel_conversion"] == "12-channel AV3A speaker downmix"
+    vocals, _ = io.load_audio(result.vocals_path)
+    instrumental, _ = io.load_audio(result.instrumental_path)
+    assert vocals.shape == instrumental.shape == (2, sr)
 
 
 def test_separator_pipes_are_drained_and_progress_parsed(tmp_path, monkeypatch):

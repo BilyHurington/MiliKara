@@ -3,6 +3,7 @@ import { WifiOff } from 'lucide-react';
 import { player } from '@/audio/player';
 import { useConnection } from '@/lib/api';
 import { ignoreShortcut } from '@/lib/keys';
+import { cn } from '@/lib/format';
 import { loadInfo, loadProjects, openProject, refreshProject, run, toast, useApp } from '@/store/app';
 import { redo, undo } from '@/store/edits';
 import { loadUpdate } from '@/store/update';
@@ -23,7 +24,9 @@ import { ReviewPage } from '@/pages/Review';
 import { KaraokePage } from '@/pages/Karaoke';
 import { SingersPage } from '@/pages/Singers';
 import { ExportPage } from '@/pages/Export';
+import { ToolsPanel } from '@/components/ToolsPanel';
 import { SimpleApp } from '@/pages/simple/SimpleApp';
+import { SimpleSettings } from '@/pages/simple/SimpleSettings';
 import { loadSettings, loadTasks, setUi, startTaskPolling, taskOnProject, useSimple } from '@/store/simple';
 import { Button, Callout } from '@/components/ui';
 
@@ -50,7 +53,15 @@ async function startup() {
 export default function App() {
   const pid = useApp((s) => s.pid);
   const step = useApp((s) => s.step);
+  const auxPage = useApp((s) => s.auxPage);
   const ui = useSimple((s) => s.ui);
+  const settings = useSimple((s) => s.settings);
+  const settingsError = useSimple((s) => s.settingsError);
+
+  // the detailed mode's 设置 page has no SimpleApp above it to load the settings
+  useEffect(() => {
+    if (auxPage === 'settings' && !settings && !settingsError) void run(() => loadSettings(), '读取设置失败');
+  }, [auxPage, settings, settingsError]);
 
   // the simple mode's queue is watched in both modes (notifications, open project refresh)
   useEffect(() => { startTaskPolling(); }, []);
@@ -87,7 +98,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const Page = pid ? PAGES[step] : HomePage;
+  const Page = auxPage === 'tools' ? ToolsPanel : auxPage === 'settings' ? SimpleSettings : pid ? PAGES[step] : HomePage;
 
   if (ui === 'simple') {
     return (
@@ -110,9 +121,9 @@ export default function App() {
           <div className="flex min-w-0 flex-1 flex-col">
             <Topbar />
             {/* keyed: another step / project starts at the top of the page, not where the last one was scrolled to */}
-            <main key={`${pid}-${step}`} className="min-h-0 flex-1 overflow-y-auto">
-              <div className="mx-auto max-w-6xl animate-slide-up px-6 py-8 xl:px-10">
-                <ErrorBoundary resetKey={`${pid}-${step}`}>
+            <main key={`${pid}-${auxPage ?? step}`} className="min-h-0 flex-1 overflow-y-auto">
+              <div className={cn('mx-auto animate-slide-up px-6 py-8 xl:px-10', auxPage ? 'max-w-4xl' : 'max-w-6xl')}>
+                <ErrorBoundary resetKey={`${pid}-${auxPage ?? step}`}>
                   <TaskBusyBanner />
                   <Page />
                 </ErrorBoundary>

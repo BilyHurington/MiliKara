@@ -11,15 +11,16 @@ import logging
 import os
 import re
 import threading
+from pathlib import Path
 from typing import Any, Literal, Optional
 from urllib.parse import urlsplit
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import Field, ValidationError, ValidationInfo, field_validator, model_validator
 
 from . import audio_versions
 from .audio_versions import AudioVersion
 from .karaoke.styles import warm_style as simple_default_style
-from .models import KaraokeStyle, _Base
+from .models import KaraokeStyle, RubyTargetKind, _Base
 from .project.store import atomic_write_text, home_dir, timestamped
 
 log = logging.getLogger(__name__)
@@ -57,6 +58,9 @@ class AiSettings(_Base):
     api_key: str = ""  # stored locally only; GET returns has_api_key instead
     api_key_env: str = "OPENAI_API_KEY"  # used when no key is stored
     timeout_s: int = Field(default=600, ge=30, le=3600)
+    # free-text language / dialect note appended to the readings prompt (e.g. "这首歌是琉球语
+    # （うちなーぐち），请按琉球语发音注音") — honoured ahead of the built-in language rules
+    lang_hint: str = Field(default="", max_length=500)
     # where Claude Code / Codex run from (found automatically, or chosen / typed by hand)
     claude_cli: CliChoice = Field(default_factory=CliChoice)
     codex_cli: CliChoice = Field(default_factory=CliChoice)
@@ -103,8 +107,9 @@ class TaskStyleOptions(_Base):
     saved_id: str = ""  # a saved style (source == "saved")
     translation: Optional[bool] = True  # shown when the lyrics have one; None = as the style says
     song_info: Optional[bool] = True  # title card at the start; None = as the style says
-    ruby: Literal["style", "hiragana", "katakana", "romaji", "off"] = "hiragana"
+    ruby: Literal["style", "mixed", "hiragana", "katakana", "romaji", "off"] = "hiragana"
     ruby_target: Optional[Literal["kanji", "all"]] = "kanji"  # None = as the style says
+    ruby_targets: Optional[list[RubyTargetKind]] = None
     # the effect as each syllable is sung, chosen on its own (the glow template's sparkles can be turned
     # off without leaving the template); None = as the style says
     effects: Optional[Literal["none", "pulse", "ring", "shine", "sparkle", "petals", "hearts", "ball"]] = None
@@ -122,13 +127,71 @@ class TaskStyleOptions(_Base):
 
 
 class SimpleSettings(_Base):
-    default_mode: Literal["plain", "lrc"] = "lrc"
+    default_mode: Literal["plain", "lrc", "separate"] = "lrc"
     separate: bool = True
-    separation_preset: str = "melband-roformer"
+    separation_preset: str = "karaoke-roformer"
     separation_device: Literal["auto", "cpu"] = "auto"
+    audio_readings: bool = False
+    asr_preset: str = "mms-dict"
+    asr_device: Literal["auto", "cpu"] = "auto"
+    asr_download_source: Literal["auto", "hf-mirror", "huggingface", "custom"] = "auto"
+    asr_custom_endpoint: str = Field(default="", max_length=1000)
+    asr_local_paths: dict[str, str] = Field(default_factory=dict)
     # LRC offset of new tasks: "manual" = mark the first line when adding; "auto" = detected after
     # separation, asked only when unsure (pipeline.stage_calibrate)
     calibration: Literal["manual", "auto"] = "manual"
+
+    @field_validator("asr_custom_endpoint")
+    @classmethod
+    def _validate_asr_custom_endpoint(cls, v: str, info: ValidationInfo) -> str:
+        from .reading.hf_sources import validate_custom_endpoint
+
+        lenient = bool(info.context and info.context.get("lenient"))
+        try:
+            return validate_custom_endpoint(v)
+        except ValueError as exc:
+            if lenient:
+                log.warning("settings.json: ignoring invalid asr_custom_endpoint (%s)", exc)
+                return ""
+            raise
+
+    @field_validator("asr_local_paths")
+    @classmethod
+    def _validate_asr_local_paths(cls, v: Any, info: ValidationInfo) -> dict[str, str]:
+        from .reading.asr import ASR_PRESET_NAMES, get_preset, is_known_preset, normalize_preset_name, validate_local_dir_path
+
+        lenient = bool(info.context and info.context.get("lenient"))
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            if lenient:
+                log.warning("settings.json: ignoring non-dict asr_local_paths")
+                return {}
+            raise ValueError("asr_local_paths 必须是映射对象")
+
+        out: dict[str, str] = {}
+        for k, raw in v.items():
+            canon = normalize_preset_name(str(k))
+            if not is_known_preset(canon) or not get_preset(canon).requires_download:
+                if lenient:
+                    log.warning("settings.json: dropping unknown/non-downloadable asr_local_paths key %r", k)
+                    continue
+                raise ValueError(f"未知或无需导入的可选 ASR 预设 {k}（可选 {', '.join(ASR_PRESET_NAMES)}）")
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                continue
+            if not isinstance(raw, str):
+                if lenient:
+                    log.warning("settings.json: dropping non-string path for %s", canon)
+                    continue
+                raise ValueError(f"本地模型路径（{canon}）必须是字符串")
+            p, err = validate_local_dir_path(raw)
+            if err or p is None:
+                if lenient:
+                    log.warning("settings.json: dropping invalid local path for %s (%s)", canon, err)
+                    continue
+                raise ValueError(err or "本地模型目录无效")
+            out[canon] = str(p)
+        return out
 
     @field_validator("separation_preset")
     @classmethod
@@ -138,6 +201,16 @@ class SimpleSettings(_Base):
         if v not in PRESET_NAMES:
             raise ValueError(f"未知的分离预设 {v}（可选 {', '.join(PRESET_NAMES)}）")
         return v
+
+    @field_validator("asr_preset")
+    @classmethod
+    def _known_asr_preset(cls, v: str) -> str:
+        from .reading.asr import ASR_PRESET_NAMES, is_known_preset, normalize_preset_name
+
+        canon = normalize_preset_name(v)
+        if not is_known_preset(canon):
+            raise ValueError(f"未知的语音识别预设 {v}（可选 {', '.join(ASR_PRESET_NAMES)}）")
+        return canon
 
     # the complete subtitle style of new tasks (layout, colours, ruby, timing);
     # output.vocal_keep_pct is taken from vocal_keep_pct below
@@ -163,6 +236,19 @@ class AppSettings(_Base):
     check_updates: bool = True
     # burn videos with the graphics card's encoder where one works (karaoke/render.py)
     hardware_encoding: bool = True
+    # custom folder for exported files (videos, mixes); empty = each project's own exports folder
+    export_dir: str = Field(default="", max_length=1000)
+
+    @field_validator("export_dir")
+    @classmethod
+    def _export_dir_abs(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v:
+            return ""
+        p = Path(v).expanduser()
+        if not p.is_absolute():
+            raise ValueError("导出目录必须是绝对路径（如 D:\\Karaoke 或 C:\\Users\\…\\Video）")
+        return str(p)
 
     @model_validator(mode="before")
     @classmethod
@@ -210,7 +296,7 @@ def _validate_leniently(data: dict) -> AppSettings:
     everything else — the API key above all — is kept."""
     for _ in range(100):
         try:
-            return AppSettings.model_validate(data)
+            return AppSettings.model_validate(data, context={"lenient": True})
         except ValidationError as e:
             dropped = False
             for err in e.errors():
@@ -270,6 +356,8 @@ def update(patch: dict) -> AppSettings:
         for key in ("check_updates", "hardware_encoding"):
             if key in patch:
                 cur[key] = bool(patch[key])
+        if "export_dir" in patch:
+            cur["export_dir"] = patch["export_dir"] if isinstance(patch["export_dir"], str) else ""
         if clear:
             cur["ai"]["api_key"] = ""
         s = AppSettings.model_validate(cur)

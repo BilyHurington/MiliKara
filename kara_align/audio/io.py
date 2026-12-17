@@ -21,6 +21,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional, Union
 
@@ -144,14 +145,18 @@ def _ffprobe_stream(path: PathLike, cancel=None) -> dict:
     import json
 
     code, out, err = run_tool([probe, "-v", "error", "-select_streams", "a:0", "-show_entries",
-                               "stream=sample_rate,channels", "-of", "json", str(path)],
+                               "stream=codec_name,codec_tag_string,sample_rate,channels", "-of", "json", str(path)],
                               timeout=PROBE_TIMEOUT_S, cancel=cancel, what="ffprobe")
     if code != 0:
         raise AudioError(f"无法读取音频信息：{err.strip()[:300]}")
     try:
         streams = json.loads(out.decode("utf-8", errors="replace") or "{}").get("streams") or []
-        info = {"sample_rate": int(streams[0]["sample_rate"]), "channels": int(streams[0]["channels"])} \
-            if streams else None
+        info = {
+            "codec_name": streams[0].get("codec_name"),
+            "codec_tag_string": streams[0].get("codec_tag_string"),
+            "sample_rate": int(streams[0]["sample_rate"]),
+            "channels": int(streams[0]["channels"]),
+        } if streams else None
     except (ValueError, KeyError, TypeError, AttributeError):
         raise AudioError("无法读取音频信息：ffprobe 的输出无法识别") from None
     if not info:
@@ -161,17 +166,115 @@ def _ffprobe_stream(path: PathLike, cancel=None) -> dict:
     return info
 
 
+def is_av3a(path: PathLike, cancel=None) -> bool:
+    """Whether the first audio stream is AV3A without an FFmpeg decoder."""
+    info = _ffprobe_stream(path, cancel)
+    return (info.get("codec_tag_string") or "").lower() == "av3a" and not info.get("codec_name")
+
+
+def _av3a_decoder_candidates() -> list[Path]:
+    """Default places a MOLAN-AV3A CLI is picked up from without any setting."""
+    exe = "molan-av3a.exe" if sys.platform.startswith("win") else "molan-av3a"
+    home = Path(os.environ.get("KARA_ALIGN_HOME") or Path.home() / ".kara_align")
+    cands = [home / "decoders" / "MOLAN-AV3A" / exe]
+    local = os.environ.get("LOCALAPPDATA")  # Windows per-user app data
+    if local:
+        cands.append(Path(local) / "MiliKara" / "decoders" / "MOLAN-AV3A" / exe)
+    if sys.platform == "darwin":
+        cands.append(Path.home() / "Library" / "Application Support" / "MiliKara" / "decoders" / "MOLAN-AV3A" / exe)
+    else:
+        cands.append(Path.home() / ".local" / "share" / "MiliKara" / "decoders" / "MOLAN-AV3A" / exe)
+    return cands
+
+
+def _av3a_decoder_path() -> Optional[Path]:
+    configured = os.environ.get("KARA_ALIGN_AV3A_DECODER", "").strip().strip('"')
+    if configured:
+        path = Path(configured).expanduser()
+        if path.is_file():
+            return path
+        found = shutil.which(configured)
+        if found:
+            return Path(found)
+        raise AudioError(f"KARA_ALIGN_AV3A_DECODER 指定的解码器不存在：{configured}")
+    for cand in _av3a_decoder_candidates():
+        if cand.is_file():
+            return cand
+    found = shutil.which("molan-av3a")
+    return Path(found) if found else None
+
+
+def _decode_av3a(path: PathLike, decoder: Path, cancel=None) -> tuple[np.ndarray, int]:
+    """Decode AV3A with MOLAN-AV3A or a configured two-argument decoder."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="milikara-av3a-") as td:
+        wav = Path(td) / "decoded.wav"
+        if decoder.stem.casefold() == "molan-av3a":
+            command = [str(decoder), "decode", str(path), str(wav)]
+            what = "MOLAN-AV3A 解码器"
+        else:
+            packets = Path(td) / "audio.av3a"
+            code, _, err = run_tool(
+                [ffmpeg_path(), "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0",
+                 "-c", "copy", "-f", "data", str(packets)],
+                timeout=DECODE_TIMEOUT_S, cancel=cancel, what="FFmpeg AV3A 音频包提取",
+            )
+            if code != 0 or not packets.is_file() or packets.stat().st_size == 0:
+                detail = err.strip()[:300]
+                raise AudioError(f"无法从媒体文件提取 AV3A 音频包{f'：{detail}' if detail else ''}")
+            command = [str(decoder), str(packets), str(wav)]
+            what = "AV3A 解码器"
+
+        if decoder.suffix.lower() == ".py":
+            command.insert(0, sys.executable)
+        code, _, err = run_tool(command, timeout=DECODE_TIMEOUT_S, cancel=cancel, what=what)
+        if code != 0:
+            detail = err.strip()[:300]
+            raise AudioError(f"AV3A 解码器失败（退出码 {code}）{f'：{detail}' if detail else ''}")
+        if not wav.is_file() or wav.stat().st_size == 0:
+            raise AudioError("AV3A 解码器没有生成有效的 WAV 文件")
+        try:
+            data, sr = sf.read(str(wav), dtype="float32", always_2d=True)
+        except (RuntimeError, sf.LibsndfileError) as e:
+            raise AudioError(f"AV3A 解码器生成的 WAV 无法读取：{e}") from e
+        if data.shape[0] == 0 or data.shape[1] == 0:
+            raise AudioError("AV3A 解码器生成的 WAV 没有音频样本")
+        return data.T.copy(), int(sr)
+
+
 def _ffmpeg_decode(path: PathLike, cancel=None) -> tuple[np.ndarray, int]:
     import tempfile
 
     info = _ffprobe_stream(path, cancel)
     sr, ch = info["sample_rate"], info["channels"]
+    is_av3a = (info.get("codec_tag_string") or "").lower() == "av3a"
+    decoder = _av3a_decoder_path() if is_av3a else None
+    if is_av3a and not info.get("codec_name"):
+        if decoder is not None:
+            return _decode_av3a(path, decoder, cancel)
+        raise AudioError(
+            "检测到 AVS3-P3 / Audio Vivid 音频（MP4 标记 av3a），当前 FFmpeg 没有对应解码器。"
+            "请改用支持 AV3A 的 FFmpeg（KARA_ALIGN_FFMPEG），或将 KARA_ALIGN_AV3A_DECODER "
+            "设为有使用许可的解码器程序（可用 MOLAN-AV3A CLI，或接收“输入 .av3a 音频包 输出 .wav”两个参数的程序）；"
+            "也可以把 MOLAN-AV3A 放在 decoders/MOLAN-AV3A/ 下（设置目录、%LOCALAPPDATA%\\MiliKara 或 PATH 里，会自动识别）。"
+            "也可先用支持 Audio Vivid 的播放器导出 WAV/FLAC。"
+        )
     cmd = [ffmpeg_path(), "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0",
            "-f", "f32le", "-acodec", "pcm_f32le", "-ac", str(ch), "-ar", str(sr), "pipe:1"]
     # the PCM goes to a temporary file and is read once: no pipe buffer + joined copy + array copy
     with tempfile.TemporaryFile() as pcm:
         code, _, err = run_tool(cmd, timeout=DECODE_TIMEOUT_S, cancel=cancel, stdout=pcm)
         if code != 0:
+            if is_av3a:
+                if decoder is not None:
+                    return _decode_av3a(path, decoder, cancel)
+                detail = err.strip()[:300]
+                raise AudioError(
+                    "检测到 AVS3-P3 / Audio Vivid 音频（MP4 标记 av3a），当前 FFmpeg 无法解码。"
+                    "请使用支持 AV3A 的 FFmpeg，或配置 KARA_ALIGN_AV3A_DECODER。"
+                    f"{f' FFmpeg 信息：{detail}' if detail else ''}"
+                )
             raise AudioError(f"ffmpeg 解码失败：{err.strip()[:300]}")
         pcm.seek(0)
         data = np.fromfile(pcm, dtype="<f4")

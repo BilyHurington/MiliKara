@@ -23,6 +23,8 @@ dependencies = [
     # karaoke subtitles: text measurement for ASS layout
     "pillow>=10",
     "fonttools>=4.40",
+    # 工具箱 video download (free GitHub tool); imported lazily, the UI explains when it is missing
+    "yt-dlp>=2025.1",
 ]
 
 [project.optional-dependencies]

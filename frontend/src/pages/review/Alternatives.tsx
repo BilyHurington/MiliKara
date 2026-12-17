@@ -20,12 +20,15 @@ function listen(units: { start_ms: number | null; end_ms: number | null }[]) {
 }
 
 async function adopt(rid: string, body: { line_ids: (string | null)[] } & Record<string, unknown>, what: string) {
+  const overrideLocked = body.override_locked === true;
   await run(async () => {
     await api.post<AlignmentResult>(ppath(`/results/${rid}/adopt`), body);
     // the adopted lines got new times: older undo steps for their units would now undo the wrong thing
     forgetEdits(rid, body.line_ids.filter((x): x is string => !!x));
     await refreshProject();
-    toast('ok', `已采用${what}`, '人工锁定的单元保持不变；采用不能用撤销还原，可再次采用或手动修改');
+    toast('ok', `已采用${what}`, overrideLocked
+      ? '本行原有人工锁定时间已替换，历史仍保留；采用不能用撤销还原，可再次手动修改'
+      : '人工锁定的单元保持不变；采用不能用撤销还原，可再次采用或手动修改');
   }, '采用失败');
 }
 
@@ -104,12 +107,14 @@ function RerunRow({ rid, parent, lineId, comparing, created, stale }: {
   const hasLine = !!lineId && lines.includes(lineId);
   const lineUnits = hasLine ? r.units.filter((u) => u.line_id === lineId) : [];
   const failed = r.units.filter((u) => u.status !== 'ok').length;
+  const reassignsLine = !!lineId && (r.stats.force_realign_line_ids as string[] | undefined)?.includes(lineId) === true;
   return (
     <div className="rounded-xl border border-line px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <GitCompareArrows className="size-4 text-cyan-500" />
         <span className="text-[13px] font-medium">局部重跑 · {fmtRelative(created)}</span>
         <Badge>{lines.length} 行</Badge>
+        {reassignsLine && <Badge tone="accent">按边界重排</Badge>}
         {failed > 0 && <Badge tone="danger">{failed} 无时间</Badge>}
         {stale && <Badge tone="warn">已过期</Badge>}
         <div className="ml-auto flex gap-1.5">
@@ -126,11 +131,15 @@ function RerunRow({ rid, parent, lineId, comparing, created, stale }: {
             {(() => { const x = unitsRange(lineUnits); return x ? `${fmtMs(x[0])} – ${fmtMs(x[1])}` : '无时间'; })()}
           </span>
           <IconButton size="xs" label="循环试听重跑结果" onClick={() => listen(lineUnits)}><Play className="size-3 fill-current" /></IconButton>
-          <Tip content={parent.stale ? '当前结果已过期，不能采用' : '把本行未锁定单元的时间替换为重跑结果'}>
+          <Tip content={parent.stale ? '当前结果已过期，不能采用'
+            : reassignsLine ? '用重跑结果替换本行所有单元的时间（含原人工锁定）'
+              : '把本行未锁定单元的时间替换为重跑结果'}>
             <span className="ml-auto">
               <Button size="xs" variant="outline" disabled={parent.stale || stale}
-                onClick={() => void adopt(parent.id, { from_result_id: rid, line_ids: [lineId] }, '重跑结果')}>
-                采用重跑结果
+                onClick={() => void adopt(parent.id, {
+                  from_result_id: rid, line_ids: [lineId], ...(reassignsLine ? { override_locked: true } : {}),
+                }, reassignsLine ? '按边界重排结果' : '重跑结果')}>
+                {reassignsLine ? '采用并替换人工时间' : '采用重跑结果'}
               </Button>
             </span>
           </Tip>

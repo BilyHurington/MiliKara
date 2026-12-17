@@ -9,9 +9,10 @@ import { ppath, run, setPV, toast, useProject, useView } from '@/store/app';
 import { Badge, Button, Card, CardBody, CardHeader, DropZone, Tip } from '@/components/ui';
 import { openEnhance } from '@/pages/enhance/tab';
 import { HelpButton } from '@/components/guide/Help';
+import { NcmConvertCard } from './NcmConvertCard';
 
 export const AUDIO_ACCEPT = 'audio/*,.wav,.flac,.mp3,.m4a,.aac,.ogg,.opus,.aiff,.aif';
-// a background behind the subtitles: a picture, or a video played in a loop
+// a background behind the subtitles: a picture, or a video played from its own offset
 export const BACKGROUND_ACCEPT = 'image/png,image/jpeg,image/webp,image/bmp,.png,.jpg,.jpeg,.webp,.bmp,video/*,.gif,.mp4,.mov,.m4v,.mkv,.webm,.avi,.flv,.ts,.mts,.m2ts,.wmv,.mpg,.mpeg,.3gp';
 // the original may also be a video: its audio track is extracted and used
 export const MEDIA_ACCEPT = `${AUDIO_ACCEPT},video/*,.mp4,.mov,.m4v,.mkv,.webm,.avi,.flv,.ts,.mts,.m2ts,.wmv,.mpg,.mpeg,.3gp`;
@@ -48,7 +49,7 @@ export function AudioCard() {
         title="音频"
         icon={<FileAudio className="size-4" />}
         help={<HelpButton k="input.audio" />}
-        description="原曲用于对齐和试听；已有的人声 / 伴奏分轨也可以在这里导入。"
+        description="原曲用于对齐和试听；已有的人声 / 伴奏分轨也可以在这里导入；网易云 .ncm 文件可在下方转换。"
       />
       <CardBody className="space-y-5">
         <AssetSlot
@@ -60,6 +61,7 @@ export function AudioCard() {
           emptyTitle="拖入或点击选择原曲（音频或视频）"
           emptyHint="wav / flac / mp3 / m4a 或 mp4 / mov / mkv 等视频（自动提取音轨）；时间以音轨起点为 0"
         />
+        <NcmConvertCard onUseOriginal={(f) => upload('original', f)} />
         <div className="grid gap-4 md:grid-cols-2">
           {(['vocals', 'instrumental'] as Role[]).map((role) => (
             <AssetSlot

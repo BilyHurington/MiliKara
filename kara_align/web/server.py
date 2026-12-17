@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 from urllib.parse import quote, urlsplit
@@ -13,12 +16,12 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from .. import __version__
 from .. import service as S
-from ..models import LineKind, SourceOrigin
+from ..models import LineKind, Project, SourceOrigin
 from ..project.jobs import Job, JobManager, progress_setter
 from ..project.store import ProjectError
 
@@ -68,9 +71,30 @@ class LinkBody(BaseModel):
     text: str
 
 
+class ClientEvent(BaseModel):
+    action: str = ""
+    label: str = ""
+    context: str = ""
+
+
+class ClientEventsBody(BaseModel):
+    events: list[ClientEvent] = Field(default_factory=list)
+
+
 class SongBody(BaseModel):
     platform: str
     song_id: str
+
+
+class LyricsFromProjectBody(BaseModel):
+    source_id: str
+    auto: Optional[bool] = None
+    with_times: Optional[bool] = None
+
+
+class LyricsLinkBody(BaseModel):
+    auto: Optional[bool] = None
+    with_times: Optional[bool] = None
 
 
 class LinePatch(BaseModel):
@@ -80,6 +104,7 @@ class LinePatch(BaseModel):
     translation: Optional[str] = None
     voice: Optional[str] = None
     countdown: Optional[Literal["auto", "on", "off"]] = None  # countdown dots before this line (karaoke)
+    keep_vocal: Optional[bool] = None  # 不参与分离: keep the original vocal over this line in the instrumental
 
 
 class SpanBody(BaseModel):
@@ -108,6 +133,11 @@ class LineIdsBody(BaseModel):
     line_ids: Optional[list[str]] = None
 
 
+class KeepVocalBody(BaseModel):
+    line_ids: Optional[list[str]] = None
+    keep: bool = True
+
+
 class SplitBody(BaseModel):
     at: int
 
@@ -122,11 +152,51 @@ class PrepareBody(BaseModel):
     overwrite_rule: bool = True
 
 
+class AudioReadingsBody(BaseModel):
+    line_ids: Optional[list[str]] = None
+    scope: Literal["all", "uncertain", "issues"] = "all"
+    preset: Optional[str] = None
+    device: Optional[Literal["auto", "cpu"]] = None
+    audio_role: Optional[Literal["original", "vocals"]] = None
+    use_ctc_verify: bool = True
+
+
+class AudioReadingsApplyBody(BaseModel):
+    report_id: str
+    line_ids: Optional[list[str]] = None
+    segment_overrides: Optional[dict[str, dict[str, str]]] = None
+
+
+class AsrDownloadBody(BaseModel):
+    preset: str = "kana-whisper"
+    source: Optional[Literal["auto", "hf-mirror", "huggingface", "custom"]] = None
+    custom_endpoint: Optional[str] = None
+
+
+class AsrLocalInspectBody(BaseModel):
+    preset: str
+    path: str
+
+
+class AsrLocalImportBody(BaseModel):
+    preset: str
+    path: str
+    mode: Literal["copy", "link"] = "copy"
+
+
+class AsrLocalUnlinkBody(BaseModel):
+    preset: str
+
+
 class SegmentBody(BaseModel):
     reading: str
     units: Optional[list[str]] = None
     confirm: bool = True
     ruby: Optional[Literal["auto", "show", "hide"]] = None  # this word's ruby; None: unchanged
+    ruby_script: Optional[Literal["auto", "as_written", "hiragana", "katakana", "romaji"]] = None
+    ruby_text: Optional[str] = None
+    align_mode: Optional[Literal["auto", "kana", "latin"]] = None
+    apply_same: bool = False  # also apply to every other segment with the same surface
 
 
 class HiddenBody(BaseModel):
@@ -143,6 +213,32 @@ class SeparateBody(BaseModel):
     device: Literal["auto", "cpu"] = "auto"
 
 
+class SeparationRangeItem(BaseModel):
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=1)
+    source: Literal["original", "vocals", "instrumental"]
+    preset: str
+
+
+class SeparationRangesBody(BaseModel):
+    items: list[SeparationRangeItem] = Field(min_length=1, max_length=20)
+    device: Literal["auto", "cpu"] = "auto"
+
+
+class SeparationRangesApplyBody(BaseModel):
+    preview_id: str
+
+
+class LineReseparateBody(BaseModel):
+    source: Literal["original", "vocals", "instrumental"] = "instrumental"
+    preset: str = "karaoke-roformer"
+    device: Literal["auto", "cpu"] = "auto"
+
+
+class LinesReseparateBody(LineReseparateBody):
+    line_ids: list[str]
+
+
 class MarkBody(BaseModel):
     line_id: str
     marked_ms: int
@@ -156,6 +252,8 @@ class AlignBody(BaseModel):
     line_ids: Optional[list[str]] = None
     audio_role: Optional[str] = None
     config: Optional[dict] = None
+    line_bounds: dict[str, tuple[int, int]] = {}
+    force_line_ids: list[str] = []
 
 
 class UnitBody(BaseModel):
@@ -171,6 +269,10 @@ class RetimeBody(BaseModel):
 
 class RetimeUnitsBody(RetimeBody):
     unit_ids: list[str]  # the units moved together (a selection on the waveform; may span lines)
+
+
+class AlignSequenceBody(BaseModel):
+    start_ms: int
 
 
 class LockBody(BaseModel):
@@ -195,6 +297,13 @@ class AdoptBody(BaseModel):
     from_result_id: Optional[str] = None
     candidate_id: Optional[str] = None
     line_ids: list[str] = []
+    override_locked: bool = False
+
+
+class VideoDownloadBody(BaseModel):
+    url: str
+    kind: Literal["video", "audio"] = "video"
+    dir: Optional[str] = None  # where to save; empty = the default Source folder
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +325,12 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        try:
+            from ..reading import asr
+
+            asr.cleanup_stale_import_dirs(max_age_s=0.0)
+        except Exception:
+            pass
         yield
         # stopping the server: cancel running work (separation / AI / ffmpeg subprocesses stop with it)
         tq.shutdown()
@@ -270,12 +385,24 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     def view(h: S.ProjectHandle, **extra: Any) -> dict:
         v = S.project_view(h)
+        link = h.project.lyrics_link
+        # a deleted source project leaves the lyrics here (they are ordinary lines again)
+        v["view"]["lyrics_link"] = S.lyrics_link_view(h, source_project(link) if link is not None else None)
         v.update(extra)
         return v
 
+    def source_project(link: Optional[S.LyricsLink]) -> Optional[Project]:
+        """The project a lyrics link points at; None when it no longer exists."""
+        if link is None:
+            return None
+        try:
+            return ws.get(link.project_id).project
+        except ProjectError:
+            return None
+
     # detailed-mode jobs that change the project (readings, stems, results); burns, exports and the
     # offset suggestion only read it
-    CHANGING_JOBS = ("align", "separate", "ai")
+    CHANGING_JOBS = ("align", "separate", "separation-range-preview", "separation-range-apply", "ai", "audio-readings")
 
     def no_jobs(pid: str, doing: str) -> None:
         """A task must not continue (retry / confirm) while the detailed mode changes the same project:
@@ -283,8 +410,9 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         not hold it up."""
         busy = [j for j in jm.list(pid) if j.status in ("queued", "running") and j.kind in CHANGING_JOBS]
         if busy:
-            kind = {"align": "对齐", "separate": "人声分离", "burn": "字幕烧录", "ai": "AI 注音",
-                    "calibrate": "自动匹配偏移"}.get(busy[0].kind, busy[0].kind)
+            kind = {"align": "对齐", "separate": "人声分离", "separation-range-preview": "局部二次分离",
+                    "separation-range-apply": "应用局部分离结果", "burn": "字幕烧录", "ai": "AI 注音",
+                    "audio-readings": "听音注音", "calibrate": "自动匹配偏移"}.get(busy[0].kind, busy[0].kind)
             raise HTTPException(409, f"详细模式正在对这个项目进行{kind}；请等它完成后再{doing}")
 
     def not_busy(pid: str) -> None:
@@ -327,15 +455,265 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             sep_ok = True
         except Exception:
             sep_ok = False
+        from ..reading import asr
         return {
             "version": __version__,
             "backends": list_backends(),
             "separation_presets": preset_dicts(),
             "separation_available": sep_ok,
+            "asr_presets": asr.preset_dicts(),
             # another server process on this workspace runs the simple-mode queue: tasks are shown, not run
             "tasks_elsewhere": tq.passive,
             "export_formats": {k: {"filename": v[0], "description": v[2]} for k, v in EXPORT_FORMATS.items()},
         }
+
+    _asr_op_lock = threading.Lock()
+    _pick_lock = threading.Lock()
+
+    def _require_local_client(request: Request) -> None:
+        host = request.headers.get("host", "")
+        host_name = (urlsplit(f"//{host}").hostname or "").lower().strip("[]") if host else ""
+        if host_name not in LOCAL_HOSTS:
+            raise HTTPException(403, "仅允许本机请求访问本地模型下载、检测或目录操作")
+        client_host = (request.client.host if request.client else "") or ""
+        if client_host == "testclient":
+            if host_name == "testserver":
+                return
+            raise HTTPException(403, "仅允许本机请求访问本地模型下载、检测或目录操作")
+        raw_ip = client_host.strip("[]").split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise HTTPException(403, "仅允许本机请求访问本地模型下载、检测或目录操作") from exc
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_loopback:
+            raise HTTPException(403, "仅允许本机请求访问本地模型下载、检测或目录操作")
+
+    def _check_asr_preset_conflict(preset_name: str, *, for_inference: bool = False) -> None:
+        for j in jm.list():
+            if j.status not in ("queued", "running"):
+                continue
+            j_preset = (j.meta or {}).get("preset")
+            if j.kind in ("asr-download", "asr-import") and j_preset == preset_name:
+                raise HTTPException(409, f"模型「{preset_name}」正在下载或导入中，请等待完成或取消后再操作")
+            if not for_inference and j.kind == "audio-readings" and j_preset == preset_name:
+                raise HTTPException(409, f"当前有听音识别任务正在使用模型「{preset_name}」，请等待完成或取消后再操作")
+        if not for_inference:
+            for t in tq.snapshot():
+                if t.status != "running":
+                    continue
+                if any(st.key == "audio_readings" and st.status == "running" for st in t.stages):
+                    proc_preset = getattr(t.processing, "asr_preset", None)
+                    if proc_preset == preset_name or (proc_preset is None):
+                        raise HTTPException(409, f"极简模式任务「{t.name or t.media_filename}」正在使用语音识别模型，请等待完成或取消后再操作")
+
+    def _pick_local_folder() -> Optional[str]:
+        import subprocess
+        import sys
+
+        try:
+            if sys.platform == "darwin":
+                res = subprocess.run(
+                    [
+                        "osascript",
+                        "-e",
+                        'tell application "System Events" to activate',
+                        "-e",
+                        'POSIX path of (choose folder with prompt "选择离线 ASR 模型文件夹")',
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if res.returncode == 0:
+                    return res.stdout.lstrip("\ufeff").strip() or None
+                if "-128" in (res.stderr or "") or "User canceled" in (res.stderr or ""):
+                    return None
+                raise HTTPException(400, "无法打开系统文件夹选择窗口，请直接粘贴模型目录路径")
+            if os.name == "nt":
+                sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+                ps_exe = str(Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+                ps_script = (
+                    "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
+                    "Add-Type -AssemblyName System.Windows.Forms\n"
+                    "$owner = New-Object System.Windows.Forms.Form\n"
+                    "$owner.TopMost = $true\n"
+                    "$owner.ShowInTaskbar = $false\n"
+                    "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog\n"
+                    '$dlg.Description = "选择离线 ASR 模型文件夹"\n'
+                    "$dlg.ShowNewFolderButton = $false\n"
+                    "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {\n"
+                    "  Write-Output $dlg.SelectedPath\n"
+                    "}\n"
+                    "$owner.Dispose()\n"
+                )
+                res = subprocess.run(
+                    [ps_exe, "-NoProfile", "-STA", "-Command", ps_script],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if res.returncode == 0:
+                    return res.stdout.lstrip("\ufeff").strip() or None
+                raise HTTPException(400, "无法打开系统文件夹选择窗口，请直接粘贴模型目录路径")
+            for cmd in (
+                ["zenity", "--file-selection", "--directory", "--title=选择离线 ASR 模型文件夹"],
+                ["kdialog", "--getexistingdirectory", str(Path.home())],
+            ):
+                if shutil.which(cmd[0]):
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                    if res.returncode == 0:
+                        return res.stdout.lstrip("\ufeff").strip() or None
+                    if res.returncode == 1:
+                        return None
+            raise HTTPException(400, "当前环境不支持系统弹窗选文件夹，请直接粘贴本地目录路径")
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(400, "选择文件夹超时，请重试或直接粘贴本地目录路径") from exc
+
+    def _open_local_folder(target: Path) -> None:
+        import subprocess
+        import sys
+
+        target.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        elif os.name == "nt":
+            sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+            explorer_exe = str(Path(sys_root) / "explorer.exe")
+            subprocess.Popen([explorer_exe, str(target)])
+        elif shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(target)])
+        else:
+            raise HTTPException(400, f"无法自动打开文件夹，请手动前往：{target}")
+
+    @app.get("/api/asr/presets")
+    def asr_presets():
+        from ..reading import asr
+
+        return asr.preset_dicts()
+
+    @app.get("/api/asr/jobs")
+    def asr_jobs():
+        return [
+            j.to_dict()
+            for j in jm.list()
+            if j.kind in ("asr-download", "asr-import") and j.status in ("queued", "running")
+        ]
+
+    @app.post("/api/asr/download")
+    def asr_download(request: Request, body: AsrDownloadBody):
+        from ..reading import asr, hf_sources
+
+        _require_local_client(request)
+        preset_name = asr.normalize_preset_name(body.preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset}")
+        preset = asr.get_preset(preset_name)
+        if not preset.requires_download:
+            raise HTTPException(400, f"{preset.label} 为内置模型，无需额外下载")
+        custom_ep = body.custom_endpoint
+        if body.source == "custom":
+            try:
+                custom_ep = hf_sources.validate_custom_endpoint(body.custom_endpoint or "")
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+            if not custom_ep:
+                raise HTTPException(400, "选择自定义镜像时请填写镜像地址")
+
+        with _asr_op_lock:
+            _check_asr_preset_conflict(preset_name)
+
+            def run(job: Job):
+                return asr.download_preset(
+                    preset_name,
+                    cancel=job.cancel_token,
+                    progress=progress_setter(job),
+                    source=body.source,
+                    custom_endpoint=custom_ep,
+                )
+
+            return jm.submit("asr-download", run, heavy=False, meta={"preset": preset_name}).to_dict()
+
+    @app.post("/api/asr/local/pick")
+    async def asr_local_pick(request: Request):
+        _require_local_client(request)
+        if not _pick_lock.acquire(blocking=False):
+            raise HTTPException(409, "文件夹选择窗口已在打开中，请先完成或关闭当前窗口")
+        try:
+            picked = await run_in_threadpool(_pick_local_folder)
+            return {"cancelled": picked is None, "path": picked}
+        finally:
+            _pick_lock.release()
+
+    @app.post("/api/asr/local/open-dir")
+    def asr_local_open_dir(request: Request):
+        from ..project import store
+
+        _require_local_client(request)
+        d = store.models_dir("asr")
+        _open_local_folder(d)
+        return {"ok": True, "path": str(d)}
+
+    @app.post("/api/asr/local/inspect")
+    async def asr_local_inspect(request: Request, body: AsrLocalInspectBody):
+        from ..reading import asr
+
+        _require_local_client(request)
+        preset_name = asr.normalize_preset_name(body.preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset}")
+        if not asr.get_preset(preset_name).requires_download:
+            raise HTTPException(400, "内置模型无需导入")
+        return await run_in_threadpool(asr.inspect_local_model, body.path, preset_name)
+
+    @app.post("/api/asr/local/import")
+    async def asr_local_import(request: Request, body: AsrLocalImportBody):
+        from ..reading import asr
+
+        _require_local_client(request)
+        preset_name = asr.normalize_preset_name(body.preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset}")
+        if not asr.get_preset(preset_name).requires_download:
+            raise HTTPException(400, "内置模型无需导入")
+        info = await run_in_threadpool(asr.inspect_local_model, body.path, preset_name)
+        if not info["valid"]:
+            raise HTTPException(400, info["error"] or "本地模型校验未通过")
+
+        with _asr_op_lock:
+            _check_asr_preset_conflict(preset_name)
+
+            def run(job: Job):
+                return asr.import_local_model(
+                    preset_name,
+                    body.path,
+                    mode=body.mode,
+                    cancel=job.cancel_token,
+                    progress=progress_setter(job),
+                    prevalidated=info,
+                )
+
+            return jm.submit("asr-import", run, heavy=False, meta={"preset": preset_name}).to_dict()
+
+    @app.post("/api/asr/local/unlink")
+    def asr_local_unlink(request: Request, body: AsrLocalUnlinkBody):
+        from .. import settings as app_settings
+        from ..reading import asr
+
+        _require_local_client(request)
+        preset_name = asr.normalize_preset_name(body.preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset}")
+        preset = asr.get_preset(preset_name)
+        with _asr_op_lock:
+            _check_asr_preset_conflict(preset_name)
+            app_settings.update({"simple": {"asr_local_paths": {preset.name: ""}}})
+            asr._evict_asr_cache(preset.model_id)
+        return asr.preset_dicts()
 
     # ------------------------------------------------------------------ app settings / AI providers
 
@@ -349,11 +727,14 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     def put_settings(body: dict):
         from .. import settings as app_settings
 
+        patch = dict(body or {})
+        if isinstance(patch.get("simple"), dict) and "asr_local_paths" in patch["simple"]:
+            patch["simple"] = {k: v for k, v in patch["simple"].items() if k != "asr_local_paths"}
         try:
-            out = app_settings.public(app_settings.update(body or {}))
+            out = app_settings.public(app_settings.update(patch))
         except ValueError as e:
             raise HTTPException(400, f"设置无效：{e}") from e
-        if isinstance((body or {}).get("ai"), dict) and {"claude_cli", "codex_cli"} & set(body["ai"]):
+        if isinstance(patch.get("ai"), dict) and {"claude_cli", "codex_cli"} & set(patch["ai"]):
             from ..reading.llm import _detect_cache
 
             _detect_cache.clear()  # the CLI in use changed: detected again on the next look
@@ -428,9 +809,40 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             j = {**jj.to_dict(), "detail": jj.detail}
         return {"text": report(task=t, job=j)}
 
+    @app.get("/api/logs")
+    def run_log(since: Optional[int] = None, limit: int = 400):
+        """The tail of what the service printed to its terminal (``milikara serve``'s console).
+
+        Without ``since``: the newest ``limit`` lines. With it: only the lines after that
+        ``n``, so the web UI can poll a long run without re-reading it.
+        """
+        from ..diagnostics import console
+
+        return console.tail(since, max(1, min(limit, 2000)))
+
+    @app.post("/api/logs/events")
+    def log_client_events(body: ClientEventsBody):
+        """User actions (button clicks, choices) from the web UI, written into the run log."""
+        from ..diagnostics import console_line
+
+        def clean(text: str, limit: int) -> str:
+            printable = "".join(ch for ch in (text or "") if ch.isprintable())
+            return " ".join(printable.split())[:limit]
+
+        for ev in body.events[:40]:
+            action = clean(ev.action, 16) or "操作"
+            label = clean(ev.label, 80)
+            if not label:
+                continue
+            context = clean(ev.context, 80)
+            where = f"（{context}）" if context else ""
+            console_line(f"[用户操作] {action}「{label}」{where}")
+        return {"ok": True}
+
     @app.post("/api/tasks")
-    async def add_task(file: UploadFile = File(...), lyrics: str = Form(...), mode: str = Form("lrc"),
-                       name: str = Form(""), style: str = Form(""), background: Optional[UploadFile] = File(None)):
+    async def add_task(file: UploadFile = File(...), lyrics: str = Form(""), mode: str = Form("lrc"),
+                       name: str = Form(""), style: str = Form(""), background: Optional[UploadFile] = File(None),
+                       audio: Optional[UploadFile] = File(None), audio_readings: Optional[str] = Form(None)):
         from ..audio.io import AudioError, validate_upload
         from ..pipeline import QueueElsewhere
 
@@ -457,12 +869,35 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                 (Path(td) / "bg").mkdir()
                 bg_tmp = Path(td) / "bg" / bg_name
                 await _save_upload(background, bg_tmp, MAX_AUDIO_BYTES)
+            au_tmp, au_name = None, ""
+            if audio is not None and (audio.filename or "").strip():
+                # 只分离人声模式的独立音源（可选）：用它的声音做分离，视频只出画面
+                au_name = _upload_name(audio.filename, "audio")
+                (Path(td) / "au").mkdir()
+                au_tmp = Path(td) / "au" / au_name
+                au_size = await _save_upload(audio, au_tmp, MAX_AUDIO_BYTES)
+                try:
+                    with open(au_tmp, "rb") as f:
+                        validate_upload(au_name, f.read(64), au_size, MAX_AUDIO_BYTES)
+                except AudioError as e:
+                    raise HTTPException(400, _clean(str(e), td, au_name)) from e
+            parsed_audio_readings: Optional[bool] = None
+            if audio_readings is not None and audio_readings.strip():
+                val = audio_readings.strip().lower()
+                if val in ("true", "1", "yes", "on"):
+                    parsed_audio_readings = True
+                elif val in ("false", "0", "no", "off"):
+                    parsed_audio_readings = False
+                else:
+                    raise HTTPException(400, "audio_readings 必须是布尔值")
             # moving the upload and resolving the style run in a thread: the server keeps answering
             try:
                 t = await run_in_threadpool(tq.add, media=tmp, filename=fname, lyrics=lyrics, mode=mode, name=name,
-                                            style=opts, background=bg_tmp, background_filename=bg_name)
+                                            style=opts, background=bg_tmp, background_filename=bg_name,
+                                            audio=au_tmp, audio_filename=au_name,
+                                            audio_readings=parsed_audio_readings)
             except S.ServiceError as e:
-                raise HTTPException(400, _clean(str(e), td, bg_name or fname)) from e
+                raise HTTPException(400, _clean(str(e), td, bg_name or au_name or fname)) from e
         finally:
             shutil.rmtree(td, ignore_errors=True)
         return t.model_dump(mode="json")
@@ -513,6 +948,15 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         if text:
             _check_text(text)
         return tq.submit_readings(task_id, text=text, skip=bool((body or {}).get("skip"))).model_dump(mode="json")
+
+    @app.post("/api/tasks/{task_id}/reexport")
+    def reexport_task(task_id: str, body: Optional[dict] = None):
+        task_or_404(task_id)
+        t = tq.get(task_id)
+        if t.project_id and not t.project_deleted:
+            no_jobs(t.project_id, "重新生成")
+        updated = int((body or {}).get("updated_lines") or 0)
+        return tq.rerun_after_readings(task_id, updated_lines=updated).model_dump(mode="json")
 
     @app.delete("/api/tasks/{task_id}")
     def delete_task(task_id: str):
@@ -740,6 +1184,46 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         except FetchError as e:
             raise HTTPException(400, str(e)) from e
 
+    # ------------------------------------------------------------------ lyrics shared with a project
+
+    @app.post("/api/projects/{pid}/lyrics/from-project")
+    def lyrics_from_project(pid: str, body: LyricsFromProjectBody):
+        """Use another project's lyrics here (text, 读音与发音单元, 翻译, settings …) and keep in sync."""
+        h = handle(pid)
+        src = handle(body.source_id)
+        report = guard(S.import_lyrics_from_project, h, src.project,
+                       auto=True if body.auto is None else body.auto,
+                       with_times=True if body.with_times is None else body.with_times)
+        return view(h, report={**report, "changed": True})
+
+    @app.post("/api/projects/{pid}/lyrics/sync")
+    def lyrics_sync(pid: str):
+        """Pull the source project's lyrics again when they changed since the last sync."""
+        h = handle(pid)
+        link = h.project.lyrics_link
+        if link is None:
+            raise HTTPException(400, "这个项目还没有关联其他项目的歌词")
+        src = source_project(link)
+        if src is None:
+            return view(h, report={"changed": False, "missing": True})
+        revision = S.link_revision(src.lyrics, link.with_times)
+        if revision == link.revision:
+            return view(h, report={"changed": False})
+        report = guard(S.import_lyrics_from_project, h, src, auto=link.auto, with_times=link.with_times)
+        return view(h, report={**report, "changed": True})
+
+    @app.patch("/api/projects/{pid}/lyrics/link")
+    def lyrics_link_auto(pid: str, body: LyricsLinkBody):
+        h = handle(pid)
+        guard(S.set_lyrics_link, h, auto=body.auto, with_times=body.with_times)
+        return view(h)
+
+    @app.delete("/api/projects/{pid}/lyrics/link")
+    def lyrics_unlink(pid: str):
+        h = handle(pid)
+        guard(S.unlink_lyrics, h)
+        return view(h)
+
     # ------------------------------------------------------------------ lines / readings
 
     @app.patch("/api/projects/{pid}/lines/{line_id}")
@@ -760,6 +1244,12 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         guard(S.merge_lines, h, body.line_ids or [])
         return view(h)
 
+    @app.post("/api/projects/{pid}/lines/keep-vocal")
+    def lines_keep_vocal(pid: str, body: KeepVocalBody):
+        h = handle(pid)
+        guard(S.set_lines_keep_vocal, h, body.line_ids or [], body.keep)
+        return view(h)
+
     @app.post("/api/projects/{pid}/lines/{line_id}/split")
     def split(pid: str, line_id: str, body: SplitBody):
         h = handle(pid)
@@ -778,10 +1268,66 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         report = S.prepare_readings(h, body.overwrite_rule)
         return view(h, report=report)
 
+    @app.post("/api/projects/{pid}/readings/confirm-all")
+    def readings_confirm_all(pid: str):
+        h = handle(pid)
+        n = S.confirm_all_readings(h)
+        return view(h, confirmed=n)
+
+    @app.post("/api/projects/{pid}/readings/audio")
+    def readings_audio(pid: str, body: AudioReadingsBody):
+        from .. import settings as app_settings
+        from ..reading import asr
+
+        h = handle(pid)
+        not_busy(pid)
+        if h.project.asset("original") is None:
+            raise HTTPException(400, "请先上传原曲音频或视频")
+        preset_name = asr.normalize_preset_name(body.preset or app_settings.load().simple.asr_preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset or app_settings.load().simple.asr_preset}")
+        p = asr.get_preset(preset_name)
+        if p.requires_download and not asr.is_preset_downloaded(preset_name):
+            raise HTTPException(400, str(asr.AsrModelNotDownloadedError(p)))
+
+        with _asr_op_lock:
+            _check_asr_preset_conflict(preset_name, for_inference=True)
+
+            def run(job: Job):
+                return S.run_audio_readings(
+                    h,
+                    line_ids=body.line_ids,
+                    scope=body.scope,
+                    preset=preset_name,
+                    device=body.device,
+                    audio_role=body.audio_role,
+                    use_ctc_verify=body.use_ctc_verify,
+                    cancel=job.cancel_token,
+                    progress=progress_setter(job),
+                )
+
+            return jm.submit("audio-readings", run, project_id=pid, meta={"preset": preset_name}).to_dict()
+
+    @app.post("/api/projects/{pid}/readings/audio/apply")
+    def readings_audio_apply(pid: str, body: AudioReadingsApplyBody):
+        h = handle(pid)
+        try:
+            summary = S.apply_audio_readings(
+                h,
+                body.report_id,
+                body.line_ids,
+                segment_overrides=body.segment_overrides,
+            )
+        except KeyError:
+            h.previews.pop(body.report_id, None)
+            raise HTTPException(409, "听音报告已过期：歌词在识别后改动过，请重新识别") from None
+        return view(h, summary=summary)
+
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}")
     def segment_reading(pid: str, line_id: str, segment_id: str, body: SegmentBody):
         h = handle(pid)
-        guard(S.set_segment_reading, h, line_id, segment_id, body.reading, body.units, body.confirm, body.ruby)
+        guard(S.set_segment_reading, h, line_id, segment_id, body.reading, body.units, body.confirm, body.ruby,
+              body.apply_same, body.ruby_script, body.ruby_text, body.align_mode)
         return view(h)
 
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}/hidden")
@@ -847,9 +1393,98 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                 raise HTTPException(400, _clean(str(e), td, name)) from e
         return view(h)
 
+    @app.post("/api/ncm/convert")
+    async def convert_ncm(file: UploadFile = File(...), format: str = Form("mp3"),
+                          bitrate: str = Form(""), sample_rate: str = Form(""), channels: str = Form(""),
+                          dir: str = Form(""), save: str = Form("")):
+        """Decrypt a NetEase ``.ncm`` file and re-encode it (no project involved).
+
+        With ``dir`` (or ``save`` for the default Source folder): the file is saved on disk and a JSON
+        summary returned; without them the file itself is the reply (the project pages need the bytes,
+        e.g. 设为原曲)."""
+        from ..audio.convert import convert_audio, parse_options
+        from ..audio.io import AudioError, probe_audio
+        from ..audio.ncm import NcmError, decrypt
+
+        name = _upload_name(file.filename, "audio.ncm")
+        if not name.lower().endswith(".ncm"):
+            raise HTTPException(400, "请选择 .ncm 文件（网易云音乐的加密格式）")
+        try:
+            options = parse_options(format, bitrate, sample_rate, channels)
+        except AudioError as e:
+            raise HTTPException(400, str(e)) from e
+        td = tempfile.mkdtemp(prefix="milikara-ncm-")
+        try:
+            src = Path(td) / "input.ncm"
+            await _save_upload(file, src, MAX_AUDIO_BYTES)
+            result = await run_in_threadpool(decrypt, src, Path(td) / "audio")
+            dest = Path(td) / f"audio.{options.format}"
+            await run_in_threadpool(convert_audio, result.path, dest, options)
+            info = await run_in_threadpool(probe_audio, dest)
+        except (NcmError, AudioError) as e:  # (ffmpeg quotes the temporary file it read)
+            shutil.rmtree(td, ignore_errors=True)
+            raise HTTPException(400, _clean(str(e), td, "input.ncm")) from e
+        except BaseException:
+            shutil.rmtree(td, ignore_errors=True)
+            raise
+        headers = {
+            "X-Audio-Duration-Ms": str(info["duration_ms"]),
+            "X-Audio-Sample-Rate": str(info["sample_rate"]),
+            "X-Audio-Channels": str(info["channels"]),
+            "X-Ncm-Source-Format": result.format,
+        }
+        if result.bitrate_kbps:
+            headers["X-Ncm-Source-Bitrate"] = str(result.bitrate_kbps)
+        download = f"{_safe_filename(result.name or Path(name).stem)}.{options.format}"
+        save_dir = dir.strip()
+        if not save_dir and save.strip().lower() in ("1", "true", "yes", "on"):
+            from ..videodl import default_dir
+
+            save_dir = str(default_dir(Path(ws.root).parent))
+        if save_dir:
+            try:
+                target_dir = Path(save_dir).expanduser()
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                shutil.rmtree(td, ignore_errors=True)
+                raise HTTPException(400, f"无法创建保存文件夹：{e}") from e
+            target = target_dir / download
+            target.unlink(missing_ok=True)  # Windows rename refuses an existing target
+            shutil.move(str(dest), target)
+            shutil.rmtree(td, ignore_errors=True)
+            return JSONResponse({"filename": target.name, "path": str(target), "size": target.stat().st_size},
+                                headers=headers)
+        return FileResponse(dest, media_type=options.media_type, filename=download, headers=headers,
+                            background=BackgroundTask(shutil.rmtree, td, True))
+
+    @app.post("/api/video/download")
+    async def download_video(body: VideoDownloadBody):
+        """Download a video (or only its audio) with yt-dlp, for the 工具箱 dialog (no project involved).
+
+        Saved to ``body.dir`` when given, else the ``Source`` folder next to the projects folder."""
+        from ..videodl import VideoDownloadError, check_url, default_dir, download
+
+        try:
+            check_url(body.url)
+        except VideoDownloadError as e:
+            raise HTTPException(400, str(e)) from e
+        dest = Path(body.dir).expanduser() if (body.dir or "").strip() else default_dir(Path(ws.root).parent)
+        try:
+            path, _title = await run_in_threadpool(download, body.url, body.kind, dest)
+        except VideoDownloadError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"filename": path.name, "path": str(path), "size": path.stat().st_size}
+
+    @app.post("/api/browse/dir")
+    async def browse_dir():
+        """Open the OS's folder picker on this machine (a web page cannot choose a server folder).
+
+        ``path`` is null when the user cancelled or no dialog is available."""
+        return {"path": await run_in_threadpool(_pick_dir)}
+
     @app.put("/api/projects/{pid}/background")
     async def upload_background(pid: str, file: UploadFile = File(...)):
-        """A picture or a video (looped) shown behind the subtitles instead of the video / black."""
+        """A picture or a video (played from its offset, not looped) shown behind the subtitles instead of the video / black."""
         from ..karaoke.background import MAX_BACKGROUND_BYTES
 
         h = handle(pid)
@@ -893,13 +1528,29 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     def playback(pid: str, asset_id: str):
         h = handle(pid)
         asset = S.get_asset(h, asset_id)
-        path = S.playback_wav(h, asset)
-        return FileResponse(path, media_type="audio/wav", filename=f"{asset.role}.wav")
+        # the instrumental is rendered with the 不参与分离 lines kept (same file the Export page
+        # downloads); every other role is the plain decoded stem
+        path = S.export_audio_wav(h, asset)
+        return FileResponse(path, media_type="audio/wav", filename=f"{asset.role}.wav",
+                            headers={"Cache-Control": "no-store"})
 
     @app.get("/api/projects/{pid}/audio/{asset_id}/peaks")
     def peaks(pid: str, asset_id: str, per_second: int = 200):
         h = handle(pid)
         return S.peaks(h, S.get_asset(h, asset_id), per_second)
+
+    @app.post("/api/projects/{pid}/audio/{asset_id}/activate")
+    def activate_stem(pid: str, asset_id: str):
+        """Choose which kept stem of a role the player, alignment and exports use."""
+        h = handle(pid)
+        guard(S.set_active_stem, h, asset_id)
+        return view(h)
+
+    @app.delete("/api/projects/{pid}/audio/{asset_id}")
+    def remove_stem(pid: str, asset_id: str):
+        h = handle(pid)
+        guard(S.delete_stem, h, asset_id)
+        return view(h)
 
     @app.post("/api/projects/{pid}/separate")
     def separate(pid: str, body: SeparateBody):
@@ -917,6 +1568,67 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                                     device=body.device)
 
         return jm.submit("separate", run, project_id=pid).to_dict()
+
+    @app.post("/api/projects/{pid}/separation-ranges/preview")
+    def separation_ranges_preview(pid: str, body: SeparationRangesBody):
+        h = handle(pid)
+        not_busy(pid)
+        items = [item.model_dump() for item in body.items]
+        guard(S.validate_separation_ranges, h, items, body.device)
+
+        def run(job: Job):
+            return S.preview_separation_ranges(
+                h, items, cancel=job.cancel_token, progress=progress_setter(job), device=body.device)
+
+        return jm.submit("separation-range-preview", run, project_id=pid).to_dict()
+
+    @app.get("/api/projects/{pid}/separation-ranges/{preview_id}/{entry_index}/{role}")
+    def separation_range_preview(pid: str, preview_id: str, entry_index: int,
+                                 role: Literal["vocals", "instrumental"]):
+        h = handle(pid)
+        try:
+            path = S.separation_range_preview_file(h, preview_id, entry_index, role)
+        except S.ServiceError as e:
+            raise HTTPException(404, str(e)) from e
+        media_type = "audio/flac" if path.suffix.lower() == ".flac" else "audio/wav"
+        return FileResponse(path, media_type=media_type)
+
+    @app.post("/api/projects/{pid}/separation-ranges/apply")
+    def separation_ranges_apply(pid: str, body: SeparationRangesApplyBody):
+        h = handle(pid)
+        not_busy(pid)
+        guard(S.validate_separation_range_preview, h, body.preview_id)
+
+        def run(job: Job):
+            return S.apply_separation_ranges(
+                h, body.preview_id, cancel=job.cancel_token, progress=progress_setter(job))
+
+        return jm.submit("separation-range-apply", run, project_id=pid).to_dict()
+
+    @app.post("/api/projects/{pid}/lines/reseparate")
+    def lines_reseparate(pid: str, body: LinesReseparateBody):
+        """The 二次分离 tab's multi-select run: the selected lines' own spans, one job, one apply."""
+        h = handle(pid)
+        not_busy(pid)
+        guard(S.validate_lines_reseparate, h, body.line_ids, body.source, body.preset, body.device)
+
+        def run(job: Job):
+            return S.reseparate_lines(h, body.line_ids, body.source, body.preset, device=body.device,
+                                      cancel=job.cancel_token, progress=progress_setter(job))
+
+        return jm.submit("line-reseparate", run, project_id=pid).to_dict()
+
+    @app.post("/api/projects/{pid}/lines/{line_id}/reseparate")
+    def line_reseparate(pid: str, line_id: str, body: LineReseparateBody):
+        h = handle(pid)
+        not_busy(pid)
+        guard(S.validate_line_reseparate, h, line_id, body.source, body.preset, body.device)
+
+        def run(job: Job):
+            return S.reseparate_line(h, line_id, body.source, body.preset, device=body.device,
+                                     cancel=job.cancel_token, progress=progress_setter(job))
+
+        return jm.submit("line-reseparate", run, project_id=pid).to_dict()
 
     @app.post("/api/projects/{pid}/mix/preview-gain")
     def mix_gain(pid: str, body: dict):
@@ -1134,10 +1846,30 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
         try:
             png = S.karaoke_preview(handle(pid), (body or {}).get("t_ms", 0), (body or {}).get("style"),
-                                    background=(body or {}).get("background", "auto"))
+                                    background=(body or {}).get("background", "auto"),
+                                    trim_background_start=(body or {}).get("trim_background_start", False),
+                                    background_offset_s=(body or {}).get("background_offset_s"),
+                                    background_stretch=(body or {}).get("background_stretch"))
         except RenderError as e:
             raise HTTPException(400, str(e)) from e
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
         return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/projects/{pid}/karaoke/background-sync/suggest")
+    def karaoke_background_sync(pid: str):
+        """How the background video's tempo sits against the song (``stretch`` + ``offset_s``)."""
+        try:
+            return S.karaoke_suggest_background_sync(handle(pid))
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.post("/api/projects/{pid}/karaoke/background-offset/suggest")
+    def karaoke_background_offset_suggest(pid: str):
+        try:
+            return S.karaoke_suggest_background_offset(handle(pid))
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
 
     @app.post("/api/projects/{pid}/karaoke/burn")
     def karaoke_burn(pid: str, body: dict):
@@ -1155,10 +1887,30 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         pct = body.get("vocal_keep_pct")
         if pct is not None and (not isinstance(pct, (int, float)) or not 0 <= pct <= 100):
             raise HTTPException(400, "vocal_keep_pct 必须是 0–100 之间的数字")
+        splice = body.get("splice", False)
+        if not isinstance(splice, bool):
+            raise HTTPException(400, "splice 必须是布尔值")
+        pitch_overlay = body.get("pitch_overlay")
+        if pitch_overlay is not None and not isinstance(pitch_overlay, bool):
+            raise HTTPException(400, "pitch_overlay 必须是布尔值")
+        try:
+            background_offset_s = S.resolve_background_offset(
+                body.get("background_offset_s"), body.get("trim_background_start", False))
+            background_stretch = S.resolve_background_stretch(body.get("background_stretch"))
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
+        splice_ranges = body.get("splice_ranges")
+        if splice_ranges is not None:
+            if not isinstance(splice_ranges, list) or not all(
+                    isinstance(r, (list, tuple)) and len(r) == 2 for r in splice_ranges):
+                raise HTTPException(400, "splice_ranges 必须是 [[开始, 结束], …]（秒数或 m:ss.000）")
 
         def run(job: Job):
             out = S.karaoke_burn_versions(h, versions, background=body.get("background", "auto"),
                                           quality=body.get("quality", "standard"), vocal_keep_pct=pct,
+                                          splice=splice, splice_ranges=splice_ranges, pitch_overlay=pitch_overlay,
+                                          background_offset_s=background_offset_s,
+                                          background_stretch=background_stretch,
                                           cancel=job.cancel_token, progress=progress_setter(job))
             videos = [{**v, "url": download_url(pid, v["filename"])} for v in out["videos"]]
             # (the first one also as before: filename / url)
@@ -1166,6 +1918,15 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                     "warnings": out["warnings"]}
 
         return jm.submit("burn", run, project_id=pid).to_dict()
+
+    @app.get("/api/projects/{pid}/karaoke/splice-gaps")
+    def karaoke_splice_gaps(pid: str):
+        """The auto-detected vocal-free stretches (for the burn's manual splice editor),
+        plus ``rejected``: gaps skipped because the vocals stem still has singing there."""
+        try:
+            return S.karaoke_splice_gaps(handle(pid))
+        except ServiceError as e:
+            raise HTTPException(400, str(e)) from e
 
     @app.post("/api/projects/{pid}/video/export")
     def video_export(pid: str, body: dict):
@@ -1190,7 +1951,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
         from ..pipeline import export_url
 
-        d = handle(pid).dir / "exports"
+        d = S.exports_dir(handle(pid))
         files = [f for f in d.iterdir() if f.is_file() and not f.name.startswith(".")] if d.is_dir() else []
         files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
         return [{"filename": f.name, "url": export_url(pid, f.name), "size": f.stat().st_size,
@@ -1200,7 +1961,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     def exported_file(pid: str, filename: str):
         h = handle(pid)
         name = Path(filename).name
-        path = h.dir / "exports" / name
+        path = S.exports_dir(h) / name
         if name in ("", ".", "..") or name != filename or not path.is_file():
             raise HTTPException(404, "文件不存在")
         return FileResponse(path, filename=path.name)
@@ -1263,6 +2024,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
         def run(job: Job):
             r = S.run_align(h, line_ids=body.line_ids, audio_role=body.audio_role, config=body.config,
+                            line_bounds=body.line_bounds, force_line_ids=body.force_line_ids,
                             cancel=job.cancel_token, progress=progress_setter(job))
             return {"result_id": r.id}
 
@@ -1346,6 +2108,23 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             h.save()
             return {"units": [u.model_dump(mode="json") for u in units]}
 
+    @app.post("/api/projects/{pid}/results/{rid}/lines/{lid}/align-sequence")
+    def align_line_sequence(pid: str, rid: str, lid: str, body: AlignSequenceBody):
+        h = handle(pid)
+        result_or_404(h, rid)
+        try:
+            units = S.align_line_sequence(h, rid, lid, body.start_ms)
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
+        result = S.get_result(h, rid)
+        line = next(lt for lt in result.lines if lt.line_id == lid)
+        issues = [i for i in result.issues if i.line_id == lid]
+        return {
+            "units": [u.model_dump(mode="json") for u in units],
+            "line": line.model_dump(mode="json"),
+            "issues": [i.model_dump(mode="json") for i in issues],
+        }
+
     @app.post("/api/projects/{pid}/results/{rid}/units/retime")
     def retime_units(pid: str, rid: str, body: RetimeUnitsBody):
         """Shift (start only) or stretch (start and end) several units together; they become locked manual edits."""
@@ -1369,7 +2148,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         h = handle(pid)
         result_or_404(h, rid)
         r = S.adopt_lines(h, rid, body.line_ids, from_result_id=body.from_result_id,
-                          candidate_id=body.candidate_id)
+                          candidate_id=body.candidate_id, override_locked=body.override_locked)
         return r.model_dump(mode="json")
 
     # ------------------------------------------------------------------ export
@@ -1407,10 +2186,51 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     return app
 
 
+def _pick_dir() -> Optional[str]:
+    """The folder picked in the OS's dialog; None when cancelled or no dialog is available."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        try:
+            # cancel returns "": that is the user's answer, not a failure — no fallback dialog
+            return filedialog.askdirectory(parent=root) or None
+        finally:
+            root.destroy()
+    except Exception:
+        pass  # tkinter unavailable (no display / not installed): try the PowerShell dialog below
+    import sys
+    if sys.platform == "win32":
+        try:
+            import subprocess
+
+            ps = ("Add-Type -AssemblyName System.Windows.Forms; "
+                  "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                  "if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }")
+            out = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps],
+                                 capture_output=True, text=True, timeout=300)
+            path = out.stdout.strip()
+            if path:
+                return path
+        except Exception:
+            pass
+    return None
+
+
 def _upload_name(filename: Optional[str], default: str) -> str:
     """The plain file name of an upload ("/", ".." and empty names become ``default``)."""
     name = Path((filename or "").replace("\\", "/")).name
     return default if name in ("", ".", "..") else name
+
+
+def _safe_filename(name: str, limit: int = 80) -> str:
+    """A file name that is valid on every OS (used for the name of a download)."""
+    clean = "".join(" " if ch in '<>:"/\\|?*' or ord(ch) < 32 else ch for ch in name)
+    clean = " ".join(clean.split()).strip(" .")
+    return clean[:limit] or "audio"
 
 
 def _clean(message: str, tmp_dir: str, name: str) -> str:

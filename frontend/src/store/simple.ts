@@ -7,7 +7,7 @@ import type { AiProviderInfo, AppSettings, KaraokeStyle, PipelineTask, SettingsP
 import { loadProjects, openProject, refreshProject, run, setStep, toast, useApp, type Step } from './app';
 
 export type Ui = 'simple' | 'pro';
-export type SimplePage = 'home' | 'settings';
+export type SimplePage = 'home' | 'settings' | 'tools';
 
 interface SimpleState {
   ui: Ui;
@@ -176,15 +176,18 @@ export function hasActiveTasks(tasks: PipelineTask[]) {
 }
 
 export async function addTask(file: File, lyrics: string, mode: string, name: string, style?: TaskStyleOptions,
-  onProgress?: (f: number) => void, background?: File | null) {
+  onProgress?: (f: number) => void, background?: File | null, sepAudio?: File | null, audioReadings?: boolean) {
   const fd = new FormData();
   fd.append('file', file, file.name);
   // a picture / video played in a loop behind the subtitles (the file is then usually just the song)
   if (background) fd.append('background', background, background.name);
+  // 只分离人声：可选的独立音源，代替视频内嵌音轨做分离
+  if (sepAudio) fd.append('audio', sepAudio, sepAudio.name);
   fd.append('lyrics', lyrics);
   fd.append('mode', mode);
   fd.append('name', name);
   if (style) fd.append('style', JSON.stringify(style));
+  if (audioReadings !== undefined) fd.append('audio_readings', audioReadings ? 'true' : 'false');
   const t = onProgress
     ? await uploadWithProgress<PipelineTask>('/api/tasks', fd, onProgress)
     : await api.post<PipelineTask>('/api/tasks', fd);
@@ -218,5 +221,10 @@ export async function submitReadings(id: string, body: { text?: string; skip?: b
 export async function taskAction(id: string, action: 'cancel' | 'retry' | 'delete') {
   if (action === 'delete') await api.del(`/api/tasks/${id}`);
   else await api.post(`/api/tasks/${id}/${action}`);
+  await loadTasks();
+}
+
+export async function reexportTask(id: string, updatedLines = 0) {
+  await api.post(`/api/tasks/${id}/reexport`, { updated_lines: updatedLines });
   await loadTasks();
 }

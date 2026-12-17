@@ -147,6 +147,67 @@ export function uploadWithProgress<T>(url: string, form: FormData, onProgress: (
 }
 
 /**
+ * Decrypt a NetEase Cloud Music `.ncm` file on the server and re-encode it.
+ * `bitrate` / `sampleRate` / `channels` are "" (keep the source value) or one
+ * of the server's allowed values ("320", "44100", "1", ...).
+ * With `dir`: the server saves the file into that folder and returns its path
+ * instead of the bytes.
+ */
+export async function convertNcm(file: File, opts: {
+  format: string; bitrate?: string; sampleRate?: string; channels?: string; dir?: string; save?: boolean;
+}): Promise<{ blob: Blob | null; filename: string; path: string | null; durationMs: number | null; sampleRate: number | null; channels: number | null }> {
+  const fd = new FormData();
+  fd.append('file', file, file.name);
+  fd.append('format', opts.format);
+  fd.append('bitrate', opts.bitrate ?? '');
+  fd.append('sample_rate', opts.sampleRate ?? '');
+  fd.append('channels', opts.channels ?? '');
+  if (opts.dir?.trim()) fd.append('dir', opts.dir.trim());
+  if (opts.save) fd.append('save', '1');
+  let res: Response;
+  try {
+    res = await fetch('/api/ncm/convert', { method: 'POST', body: fd });
+  } catch {
+    markConnection(false);
+    throw new ApiError(OFFLINE_MESSAGE, 0);
+  }
+  markConnection(true);
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    let data: any = text;
+    try { data = JSON.parse(text); } catch { /* plain text */ }
+    throw new ApiError(errorText(res.status, data), res.status);
+  }
+  const num = (v: string | null) => (v && Number.isFinite(Number(v)) ? Number(v) : null);
+  if ((res.headers.get('Content-Type') ?? '').includes('application/json')) {
+    const saved = await res.json();
+    return {
+      blob: null, filename: saved.filename, path: saved.path,
+      durationMs: num(res.headers.get('X-Audio-Duration-Ms')),
+      sampleRate: num(res.headers.get('X-Audio-Sample-Rate')),
+      channels: num(res.headers.get('X-Audio-Channels')),
+    };
+  }
+  return {
+    blob: await res.blob(),
+    filename: filenameFrom(res.headers.get('Content-Disposition')) ?? `audio.${opts.format}`,
+    path: null,
+    durationMs: num(res.headers.get('X-Audio-Duration-Ms')),
+    sampleRate: num(res.headers.get('X-Audio-Sample-Rate')),
+    channels: num(res.headers.get('X-Audio-Channels')),
+  };
+}
+
+/**
+ * Download a video (or only its audio as MP3) from a link, via yt-dlp on the
+ * server.  Saved on the server's disk: `dir` when given, else the default
+ * Source folder.  Returns the saved file's name, absolute path and size.
+ */
+export async function downloadVideo(url: string, kind: 'video' | 'audio', dir?: string): Promise<{ filename: string; path: string; size: number }> {
+  return api.post('/api/video/download', { url, kind, dir: (dir ?? '').trim() || null });
+}
+
+/**
  * Download a server file without leaving the page: failures become a readable
  * error instead of a JSON page.  Text exports are fetched and saved from a
  * blob; big files (videos, WAV, packages) are checked first and then handed to

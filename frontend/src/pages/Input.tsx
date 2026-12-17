@@ -7,6 +7,7 @@ import { Button, Callout, PageHeader } from '@/components/ui';
 import { AudioCard } from './input/AudioCard';
 import { LinesTable } from './input/LinesTable';
 import { LyricsInputCard } from './input/LyricsInputCard';
+import { LyricsLinkCard } from './input/LyricsLinkCard';
 import { PairingCard } from './input/PairingCard';
 import { INTRO } from '@/lib/guide';
 
@@ -14,7 +15,7 @@ export function InputPage() {
   const project = useProject()!;
   // kept (like the lyrics drafts below) while the page is left and come back to
   const [extraTracks, setExtraTracks] = useDraft<Record<string, string>>('input.extraTracks', {});
-  const ready = project.lyrics.lines.some((l) => l.kind === 'lyric') && project.audio.some((a) => a.role === 'original');
+  const ready = project.lyrics.lines.some((l) => l.kind === 'lyric' || l.kind === 'harmony') && project.audio.some((a) => a.role === 'original');
   const markers = useApp((s) => s.pv?.view.singer_markers ?? 0);
 
   return (
@@ -32,6 +33,7 @@ export function InputPage() {
       <div className="space-y-6">
         <AudioCard />
         <LyricsInputCard onExtraTracks={setExtraTracks} />
+        <LyricsLinkCard />
         <PairingCard extraTracks={extraTracks} />
         {markers > 0 && (
           <Callout tone="info" title={`有 ${markers} 行歌词开头写着演唱者（如「A：」）`}

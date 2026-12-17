@@ -12,6 +12,7 @@ import { api } from '@/lib/api';
 import { cn, fmtMs, fmtSigned } from '@/lib/format';
 import { ignoreShortcut, MOD_KEY } from '@/lib/keys';
 import type { Job, Line, ProjectView } from '@/lib/types';
+import { isSung } from '@/lib/types';
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import { ppath, resumeJobs, run, setPV, setStep, toast, trackJob, useApp, useJob, useProject, useView } from '@/store/app';
@@ -57,7 +58,7 @@ function Calibration() {
   const cal = project.calibration;
   const doc = project.lyrics;
 
-  const sung = useMemo(() => doc.lines.filter((l) => l.sing && l.kind === 'lyric'), [doc.lines]);
+  const sung = useMemo(() => doc.lines.filter(isSung), [doc.lines]);
   const timed = useMemo(() => sung.filter((l) => view.effective_starts[l.id]), [sung, view.effective_starts]);
   const lineNo = useMemo(() => new Map(doc.lines.map((l, i) => [l.id, i + 1])), [doc.lines]);
 

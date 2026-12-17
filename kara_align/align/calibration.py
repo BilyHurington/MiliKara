@@ -72,7 +72,7 @@ def effective_line_ends(doc: LyricsDoc, cal: Calibration) -> dict[str, int]:
         return starts[head.id][0] + (int(end) - int(head.imported_start_ms))
 
     for ln in doc.lines:
-        sung = ln.sing and ln.kind == "lyric"
+        sung = ln.is_sung
         if sung and ln.id in starts and ln.imported_start_ms is not None:
             head = last = ln
             e = at(ln.imported_end_ms)

@@ -39,7 +39,7 @@ _WARM: dict = {
     "text": {"font": "Hiragino Maru Gothic ProN", "bold": True, "color_unsung": "#FFF8E7", "color_sung": "#FF8A1E",
              "outline_color": "#6B2E00", "outline": 5.0, "shadow": 2.5, "shadow_color": "#3D1A00",
              "shadow_opacity": 50},
-    "ruby": {"script": "romaji", "target": "all", "follow_colors": True},
+    "ruby": {"script": "hiragana", "target": "all", "follow_colors": True},
     "glow": {"enabled": True, "color_unsung": "#FFC53D", "color_sung": "#FF7A00", "size": 10.0, "blur": 9.0,
              "strength": 75, "ruby": True},
     "translation": {"enabled": True, "position": "opposite", "size_pct": 62, "font": "Hiragino Sans GB",

@@ -21,13 +21,14 @@ from ..models import (
     FMT_PREPARED,
     FMT_PROJECT,
     FMT_READING_PATCH,
+    SUNG_KINDS,
     Line,
     LineSource,
     LyricsDoc,
     LyricsMeta,
     SourceSnapshot,
 )
-from .lrc import OFFSET_NOTE, ParsedLrc, has_valid_times, parse_lrc
+from .lrc import OFFSET_NOTE, ParsedLrc, has_valid_times, normalize_platform_lrc, parse_lrc
 
 DetectedFormat = Literal[
     "lrc", "plain", "json-project", "json-prepared", "json-alignment", "json-reading-patch", "unknown"
@@ -180,16 +181,26 @@ def _is_placeholder(text: str) -> bool:
     return bool(text) and set(text.strip()) <= {"/"}
 
 
-def _make_lines(items: list[tuple[Optional[int], str, LineSource, Optional[int]]]) -> list[Line]:
+def _is_junk(text: str) -> bool:
+    """Platform data bugs written literally into the lyric (NetEase has lines like
+    ``[05:19.54]undefined``): treated like a blank line, so a timed one still
+    marks the previous sung line's end."""
+    return text.strip().lower() in ("undefined", "null")
+
+
+def _make_lines(items: list[tuple[Optional[int], str, LineSource, Optional[int]]],
+                title: Optional[str] = None) -> list[Line]:
     """Lines from (start, text, source, end); credits / title lines at the top become meta."""
     lines: list[Line] = []
     top = True  # no sung line yet
     for i, (start, text, source, end) in enumerate(items):
         at_zero = start is not None and start < 1000
-        if not text or _is_placeholder(text):
+        if not text or _is_placeholder(text) or _is_junk(text):
             kind, sing = "blank", False
         elif is_credit_line(text, at_top=top or at_zero):
             kind, sing = "meta", False
+        elif top and title and start is not None and start < 10_000 and text.strip() == title.strip():
+            kind, sing = "meta", False  # the song title repeated as a first line
         elif top and start is not None and start == 0 and _TITLE_LINE.match(text):
             kind, sing = "meta", False  # "歌名 - 歌手" at 00:00 (NetEase)
         else:
@@ -271,11 +282,18 @@ def _attach_translations(lines: list[Line], translations: dict[tuple[int, int], 
     warnings.append(f"检测到 {n} 行翻译（与歌词同一时间标签、没有假名的行），已作为翻译，不参与演唱。")
 
 
-def _lines_from_lrc(parsed: ParsedLrc, keep_times: bool, origin: str, source_id: str) -> list[Line]:
-    """Build line instances in time order; untimed lines keep their raw position."""
+def _lines_from_lrc(parsed: ParsedLrc, keep_times: bool, origin: str, source_id: str,
+                    title: Optional[str] = None) -> tuple[list[Line], int]:
+    """Build line instances in time order; returns (lines, skipped_untimed).
+
+    LRC mode (``keep_times``): untimed lines are dropped and counted (they carry
+    no anchor; plain mode keeps them in their raw position).  Empty / junk timed
+    lines become blanks here and are folded into the previous sung line's end
+    right after (:func:`_fold_blank_ends`)."""
     items: list[tuple[Optional[int], str, LineSource, Optional[int]]] = []
+    skipped_untimed = 0
     for e in parsed.entries:
-        if not keep_times and not e.text:
+        if not keep_times and (not e.text or _is_junk(e.text)):
             continue
         src = LineSource(origin=origin, source_id=source_id, raw_index=e.raw_index,
                          raw_text=e.raw_text, tag_index=e.tag_index)
@@ -284,6 +302,9 @@ def _lines_from_lrc(parsed: ParsedLrc, keep_times: bool, origin: str, source_id:
     for u in parsed.untimed:
         if not u.text:
             continue
+        if keep_times:
+            skipped_untimed += 1
+            continue
         src = LineSource(origin=origin, source_id=source_id, raw_index=u.raw_index, raw_text=u.text)
         # insert after the last first-tag instance written before it in the raw text
         pos = 0
@@ -291,7 +312,36 @@ def _lines_from_lrc(parsed: ParsedLrc, keep_times: bool, origin: str, source_id:
             if s.raw_index is not None and s.raw_index < u.raw_index and s.tag_index == 0:
                 pos = j + 1
         items.insert(pos, (None, u.text, src, None))
-    return _make_lines(items)
+    return _make_lines(items, title), skipped_untimed
+
+
+def _fold_blank_ends(lines: list[Line]) -> tuple[list[Line], int]:
+    """A timed blank (spacer) line is how NetEase and most LRC files mark a sung line's end
+    before an interlude: its time is folded into the previous sung line's ``imported_end_ms``
+    and the blank line itself is dropped, so the line list has only real lines.  A timed
+    non-sung line in between closes the group, exactly as the alignment's end hints do."""
+    out: list[Line] = []
+    last: Optional[Line] = None  # last sung line of the still-open group
+    folded = 0
+    for ln in lines:
+        if ln.kind == "blank" and ln.imported_start_ms is not None:
+            if last is not None and last.imported_end_ms is None \
+                    and last.imported_start_ms is not None \
+                    and ln.imported_start_ms > last.imported_start_ms:
+                last.imported_end_ms = ln.imported_start_ms
+            folded += 1
+            continue
+        if ln.kind == "blank":
+            folded += 1  # a blank line without a time marks nothing: dropped too
+            continue
+        out.append(ln)
+        if ln.is_sung:
+            last = ln
+        elif ln.imported_start_ms is not None:
+            last = None  # a timed non-sung line closes the group
+    for i, ln in enumerate(out):
+        ln.id = f"L{i + 1:04d}"  # ids are derived from the output position
+    return out, folded
 
 
 def parse_lyrics_text(
@@ -308,7 +358,7 @@ def parse_lyrics_text(
       warning says so explicitly;
     * lrc mode without any valid time: :class:`LyricsModeError`.
     """
-    norm = normalize_text(text)
+    norm = normalize_text(normalize_platform_lrc(text))
     detected = detect_format(norm, filename)
     if detected.startswith("json") or (detected == "unknown" and norm.strip()):
         raise LyricsFormatError(
@@ -341,15 +391,17 @@ def parse_lyrics_text(
                     "请提供带时间的 LRC，或切换到普通模式。"
                 )
             translations = _split_translations(parsed)
-            doc.lines = _lines_from_lrc(parsed, True, origin, snapshot.id)
+            doc.lines, n_untimed = _lines_from_lrc(parsed, True, origin, snapshot.id,
+                                                   title=doc.meta.title)
+            doc.lines, n_blank = _fold_blank_ends(doc.lines)
             _attach_translations(doc.lines, translations, warnings)
-            if parsed.untimed:
-                n = sum(1 for u in parsed.untimed if u.text)
-                if n:
-                    warnings.append(f"{n} 行没有时间标签，已保留但不作为锚点。")
+            if n_untimed:
+                warnings.append(f"{n_untimed} 行没有时间标签，已忽略（普通模式可保留它们）。")
+            if n_blank:
+                warnings.append(f"{n_blank} 个空的时间标记行已并入上一句的结束时间，不再单独成行。")
         else:
             translations = _split_translations(parsed)
-            doc.lines = _lines_from_lrc(parsed, False, origin, snapshot.id)
+            doc.lines, _ = _lines_from_lrc(parsed, False, origin, snapshot.id)
             _attach_translations(doc.lines, translations, warnings)
             warnings.append(
                 "普通模式：已忽略 LRC 时间标签，只使用歌词正文"
@@ -374,5 +426,5 @@ def parse_lyrics_text(
     n_meta = sum(1 for ln in doc.lines if ln.kind == "meta")
     if n_meta:
         warnings.append(f"{n_meta} 行作者 / 制作信息已排除在对齐之外（可重新加入）。")
-    doc.language = detect_language([ln.text for ln in doc.lines if ln.kind == "lyric"])  # type: ignore[assignment]
+    doc.language = detect_language([ln.text for ln in doc.lines if ln.kind in SUNG_KINDS])  # type: ignore[assignment]
     return ParseResult(doc=doc, warnings=warnings, detected=detected, snapshot=snapshot)

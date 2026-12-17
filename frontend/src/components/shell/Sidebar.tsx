@@ -1,10 +1,10 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
-  Check, ChevronsUpDown, CircleDashed, FolderOpen, HardDrive, Loader2, Plus, TriangleAlert,
+  Check, ChevronsUpDown, CircleDashed, FolderOpen, HardDrive, Loader2, Plus, Settings2, TriangleAlert, Wrench,
 } from 'lucide-react';
 import { useState } from 'react';
 import { cn, fmtRelative } from '@/lib/format';
-import { closeProject, loadProjects, openProject, run, setStep, STEPS, useApp, type Step } from '@/store/app';
+import { closeProject, loadProjects, openProject, run, setAuxPage, setStep, STEPS, useApp, type Step } from '@/store/app';
 import { stepStatus, type StepState } from '@/store/steps';
 import { Badge } from '@/components/ui';
 import { StorageDialog } from '@/components/StorageDialog';
@@ -14,6 +14,7 @@ import { UpdateBadge } from './UpdateBadge';
 export function Sidebar() {
   const pv = useApp((s) => s.pv);
   const step = useApp((s) => s.step);
+  const auxPage = useApp((s) => s.auxPage);
   const version = useApp((s) => s.info?.version);
   const pid = useApp((s) => s.pid);
   const history = useApp((s) => s.jobHistory);
@@ -51,7 +52,7 @@ export function Sidebar() {
                     label={st.label}
                     note={status.note ?? st.hint}
                     state={status.state}
-                    active={step === st.id}
+                    active={!auxPage && step === st.id}
                     last={i === STEPS.length - 1}
                     onClick={() => setStep(st.id as Step)}
                   />
@@ -67,9 +68,21 @@ export function Sidebar() {
       </nav>
 
       <div className="border-t border-line px-2 py-2 lg:px-3">
+        <button type="button" onClick={() => setAuxPage('tools')} aria-current={auxPage === 'tools' ? 'page' : undefined}
+          title="工具箱：下载视频 / 音频，转换网易云 NCM 文件"
+          className={cn('focus-ring flex w-full items-center justify-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition lg:justify-start',
+            auxPage === 'tools' ? 'bg-accent-soft font-medium text-accent' : 'text-muted hover:bg-surface-2 hover:text-fg')}>
+          <Wrench className="size-4 shrink-0" /><span className="hidden lg:inline">工具箱</span>
+        </button>
         <button type="button" onClick={() => setStorageOpen(true)} title="存储空间：项目、缓存占用多大，删除不需要的"
           className="focus-ring flex w-full items-center justify-center gap-2 rounded-lg px-2 py-1.5 text-[13px] text-muted transition hover:bg-surface-2 hover:text-fg lg:justify-start">
           <HardDrive className="size-4 shrink-0" /><span className="hidden lg:inline">存储空间</span>
+        </button>
+        <button type="button" onClick={() => setAuxPage('settings')} aria-current={auxPage === 'settings' ? 'page' : undefined}
+          title="设置：AI 注音、人声分离、输出视频等，修改立即保存"
+          className={cn('focus-ring flex w-full items-center justify-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition lg:justify-start',
+            auxPage === 'settings' ? 'bg-accent-soft font-medium text-accent' : 'text-muted hover:bg-surface-2 hover:text-fg')}>
+          <Settings2 className="size-4 shrink-0" /><span className="hidden lg:inline">设置</span>
         </button>
         <div className="px-2 pt-1 text-center lg:text-left">
           <span className="hidden text-[11px] text-subtle lg:inline">v{version ?? '…'} · 本地运行</span>

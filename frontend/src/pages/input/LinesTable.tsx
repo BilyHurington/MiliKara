@@ -1,11 +1,12 @@
 // The project's current lyric lines: inline edit, kind / sing, anchors, merge, split, delete.
 
-import { Anchor, Combine, ListOrdered, Scissors } from 'lucide-react';
+import { Anchor, Combine, ListOrdered, Mic, Scissors } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { api } from '@/lib/api';
 import { cn, fmtMs } from '@/lib/format';
 import { isEnter, isEscape } from '@/lib/keys';
 import type { Line, ProjectView } from '@/lib/types';
+import { isSung } from '@/lib/types';
 import { player } from '@/audio/player';
 import { ppath, run, setPV, toast, useProject, useView } from '@/store/app';
 import {
@@ -35,10 +36,21 @@ export function LinesTable() {
     toast('ok', `已合并 ${ids.length} 行`, '保留首行时间与来源信息');
   }, '合并失败');
 
+  const setKeepVocal = (keep: boolean) => run(async () => {
+    const ids = lines.filter((l) => selected.has(l.id)).map((l) => l.id);
+    setPV(await api.post<ProjectView>(ppath('/lines/keep-vocal'), { line_ids: ids, keep }));
+    toast('ok', keep ? `已设为不参与分离（${ids.length} 行）` : `已恢复参与分离（${ids.length} 行）`,
+      keep ? '这些行的人声会保留在伴奏里' : undefined);
+  }, '修改失败');
+
   const counts = useMemo(() => ({
-    sung: lines.filter((l) => l.sing && l.kind === 'lyric').length,
+    sung: lines.filter(isSung).length,
     anchors: lines.filter((l) => l.anchor).length,
+    keep: lines.filter((l) => l.keep_vocal).length,
   }), [lines]);
+
+  const selectedKeep = lines.filter((l) => selected.has(l.id) && l.keep_vocal).length;
+  const allSelectedKeep = selected.size > 0 && selectedKeep === selected.size;
 
   const toggle = (id: string) => setSelected((s) => {
     const n = new Set(s);
@@ -52,11 +64,16 @@ export function LinesTable() {
         title="当前歌词"
         icon={<ListOrdered className="size-4" />}
         help={<HelpButton k="input.lines" />}
-        description="可以直接改文字、类型和是否参与对齐；不唱的行（如结尾的“(終わり)”）可以删除。"
+        description="可以直接改文字、类型和是否参与对齐；勾选后可“不参与分离”，让这些行的人声保留在伴奏里；不唱的行（如结尾的“(終わり)”）可以删除。"
         actions={lines.length > 0 ? (
           <>
             <Badge tone="accent">{counts.sung} 行参与对齐</Badge>
             {counts.anchors > 0 && <Badge tone="ok">{counts.anchors} 个人工锚点</Badge>}
+            {counts.keep > 0 && <Badge tone="warn">{counts.keep} 行不参与分离</Badge>}
+            <Button size="sm" variant={allSelectedKeep ? 'ghost' : 'soft'} disabled={selected.size < 1}
+              onClick={() => setKeepVocal(!allSelectedKeep)} icon={<Mic className="size-4" />}>
+              {allSelectedKeep ? '恢复参与分离' : '不参与分离'}{selected.size >= 1 ? `（${selected.size}）` : ''}
+            </Button>
             <Button size="sm" disabled={selected.size < 2} onClick={merge} icon={<Combine className="size-4" />}>
               合并所选{selected.size >= 2 ? `（${selected.size}）` : ''}
             </Button>
@@ -85,7 +102,7 @@ export function LinesTable() {
             <tbody>
               {lines.map((l, i) => {
                 const eff = view.effective_starts[l.id];
-                const active = l.sing && l.kind === 'lyric';
+                const active = isSung(l);
                 return (
                   <tr key={l.id} className={cn('group', selected.has(l.id) && 'bg-accent-soft/40', !active && 'text-muted')}>
                     <Td>
@@ -111,9 +128,15 @@ export function LinesTable() {
                           {l.source.merged_from.length > 0 ? `由 ${l.source.merged_from.length} 行合并` : '由拆分产生'}
                         </div>
                       )}
+                      {l.keep_vocal && (
+                        <div className="mt-0.5 flex items-center gap-1 px-2 text-[11px] text-warn">
+                          <Mic className="size-3" />不参与分离 · 人声保留在伴奏
+                        </div>
+                      )}
                     </Td>
                     <Td>
-                      <Select className="h-8 text-xs" value={l.kind} onChange={(e) => patchLine(l.id, { kind: e.target.value })} aria-label="类型">
+                      <Select className="h-8 text-xs" value={l.kind} aria-label="类型"
+                        onChange={(e) => patchLine(l.id, { kind: e.target.value, ...(e.target.value === 'harmony' ? { sing: true } : {}) })}>
                         {Object.entries(KIND_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
                       </Select>
                     </Td>

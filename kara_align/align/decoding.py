@@ -195,22 +195,48 @@ def split_letters(letters: str, romaji: Sequence[str]) -> list[str]:
     return out[::-1]
 
 
+def _uses_kana_align(seg) -> bool:
+    """Whether a Latin-surface segment should align by Japanese kana morae instead of English letters."""
+    from ..reading.japanese import is_kana_text
+
+    has_kana = bool(seg.units) and all(is_kana_text(u.reading) for u in seg.units)
+    if not has_kana:
+        return False
+    mode = getattr(seg, "align_mode", "auto")
+    if mode == "kana":
+        return True
+    if mode == "latin":
+        return False
+    # auto: ONLY manually entered katakana readings on Western words switch to Japanese kana morae;
+    # AI/rule-annotated English words keep English-letter alignment so full English verses stay accurate.
+    return seg.reading_source == "manual" and (bool(seg.katakana) or any(bool(u.ruby) for u in seg.units))
+
+
 def _english_texts(lines: dict, order: list[str], line_units: dict[str, list[str]],
                    texts: list[str]) -> tuple[list[str], set[str]]:
     """The texts of units of English words (Latin letters written with a kana reading): the word's
     letters, split over its units; and the ids of those units."""
+    from ..reading.english import word_reading
+    from ..reading.japanese import has_latin
+
     out = list(texts)
     english: set[str] = set()
     pos = {u: i for i, u in enumerate(u for lid in order for u in line_units[lid])}
     for lid in order:
         for seg in lines[lid].segments:
+            if _uses_kana_align(seg):
+                continue
             word = seg.surface.strip()
-            if not _is_word(word) or _spelled(word, seg.reading or "".join(u.reading for u in seg.units)):
+            forced_latin = getattr(seg, "align_mode", "auto") == "latin" and has_latin(word)
+            if not forced_latin and (not _is_word(word) or _spelled(word, seg.reading or "".join(u.reading for u in seg.units))):
                 continue
             idx = [pos[u.id] for u in seg.units if u.id in pos]
             if not idx:
                 continue
-            letters = re.sub(r"[^a-z]", "", word.lower())
+            raw_letters = word_reading(word) if forced_latin else word.lower()
+            letters = re.sub(r"[^a-z]", "", raw_letters)
+            if not letters:
+                continue
             for i, piece in zip(idx, split_letters(letters, [out[i] for i in idx])):
                 out[i] = piece
             english.update(u.id for u in seg.units if u.id in pos)

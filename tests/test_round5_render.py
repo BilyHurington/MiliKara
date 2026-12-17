@@ -229,6 +229,74 @@ def test_overlapping_lines_are_all_shown_without_sharing_a_row(rows):
     assert [ll.slot for ll in seq] == [i % rows for i in range(4)]
 
 
+def test_harmony_line_keeps_to_its_own_row_so_the_next_lyric_shows_early():
+    st = KaraokeStyle()
+    st.layout.lines = 2
+    lines = [A.LaidLine(Line(text="A"), [], 0, 4000),
+             A.LaidLine(Line(text="H", kind="harmony"), [], 2500, 3000),
+             A.LaidLine(Line(text="B"), [], 4500, 8000)]
+    A.plan_countdowns(lines, st)
+    assert A.schedule(lines, st) == 0  # no line beyond the block, so no "同时演唱" warning
+    assert [ll.slot for ll in lines] == [0, -1, 1]  # the 和声 sits above the two lyric rows
+    assert lines[1].show_from == 2500 - st.timing.lead_in_ms  # its own lead-in, no countdown dots
+    assert lines[2].show_from == 0  # the next lyric still appears as the first one starts
+    st.layout.harmony_center = False  # off: a lyric like any other, and the next one has to wait
+    A.schedule(lines, st)
+    assert [ll.slot for ll in lines] == [0, 1, 0]
+    assert lines[2].show_from >= lines[0].end
+
+
+def test_a_harmony_keeps_both_lyric_rows_filled():
+    st = KaraokeStyle()
+    st.layout.lines = 2
+    st.countdown.intro = False
+    lines = [A.LaidLine(Line(text="A"), [], 5000, 7000),
+             A.LaidLine(Line(text="H", kind="harmony"), [], 6000, 6800),
+             A.LaidLine(Line(text="B"), [], 8000, 10000),
+             A.LaidLine(Line(text="C"), [], 10000, 12000),
+             A.LaidLine(Line(text="D"), [], 12000, 14000)]
+    A.plan_countdowns(lines, st)
+    assert A.schedule(lines, st) == 0
+    assert [ll.slot for ll in lines] == [0, -1, 1, 0, 1]
+    # while only the 和声 is sung, the line after it already fills the other lyric row
+    assert {ll.slot for ll in lines if ll.show_from <= 6400 < ll.show_to} == {-1, 0, 1}
+    assert lines[2].show_from == 3000  # as the line before the 和声 appeared, not when it starts
+    assert lines[3].show_from == 7500  # the row the first line freed
+    # a long pause still hides the next line until lead_in before it (an interlude, not a 和声)
+    st.countdown.interlude = False
+    lines = [A.LaidLine(Line(text="A"), [], 5000, 7000),
+             A.LaidLine(Line(text="B"), [], 30000, 32000)]
+    A.plan_countdowns(lines, st)
+    A.schedule(lines, st)
+    assert lines[1].show_from == 30000 - st.timing.lead_in_ms
+
+
+def test_harmony_is_drawn_above_the_lyrics_and_centred():
+    a = _line([_seg("君", "きみ")], translation="和你")
+    h = Line(text="らら", kind="harmony", segments=[_seg("ら", "ら"), _seg("ら", "ら")])
+    b = _line([_seg("僕", "ぼく")])
+    p, r = _project([a, h, b], times={0: (1000, 2000), 1: (2500, 250), 2: (5000, 1000)})
+    st = KaraokeStyle()
+    st.layout.lines = 2
+    st.translation.enabled = True
+    st.translation.position = "block"
+    text, warnings = A.build_ass(p, r, st)
+    assert not any("同时演唱" in w for w in warnings)
+    pos: dict[str, list[tuple[float, float]]] = {}
+    for ev in _events(text, "KMain"):
+        pos.setdefault(re.sub(r"\{[^}]*\}", "", ev).split(",", 9)[-1], []).append(_pos(ev))
+    y_h = {y for _, y in pos["ら"]}
+    assert len(y_h) == 1
+    y_h = y_h.pop()
+    y_a, y_b = pos["君"][0][1], pos["僕"][0][1]
+    # above the top lyric row, and one row further out than the rows are apart
+    assert y_h < y_a < y_b and y_a - y_h == y_b - y_a
+    xs = [x for x, _ in pos["ら"]]
+    assert len(xs) == 2 and abs((xs[0] + xs[-1]) / 2 - 960) < 1  # centred on the frame
+    # a translation beside the block stays outside the 和声 row too
+    assert _pos(_events(text, "KTrans")[0])[1] < y_h
+
+
 def test_extra_row_is_placed_beyond_the_block_and_warned():
     a = _line([_seg("ずっと", "ずっと"), _seg("一緒", "いっしょ")])
     b = _line([_seg("君", "きみ")])

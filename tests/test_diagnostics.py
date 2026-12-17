@@ -67,6 +67,105 @@ def test_report_and_log(tmp_path, monkeypatch):
         logging.getLogger("uvicorn.error").handlers = [h for h in logging.getLogger("uvicorn.error").handlers if h in before]
 
 
+def test_console_log_tails_new_lines_and_says_what_was_missed():
+    from kara_align.diagnostics import ConsoleLog
+
+    log = ConsoleLog(limit=3)
+    log.write("err", "服务启动\n")
+    first = log.tail()
+    assert [line["text"] for line in first["lines"]] == ["服务启动"]
+    assert first["next"] == 1 and not first["missed"]
+
+    # only lines after `since`; a partial line waits for its break; ANSI colour is dropped
+    log.write("out", "1% 分析中")
+    log.write("err", "\x1b[31m警告\x1b[0m\n")
+    page = log.tail(first["next"])
+    assert [line["text"] for line in page["lines"]] == ["警告"] and page["next"] == 2
+
+    # the ring keeps the last lines; the reader is told the ones in between are gone
+    for i in range(4):
+        log.write("err", f"line {i}\n")
+    page = log.tail(2)
+    assert [line["text"] for line in page["lines"]] == ["line 1", "line 2", "line 3"]
+    assert page["missed"] is True
+
+    # a `since` from before a restart (numbering started over): newest lines, marked missed
+    page = log.tail(999)
+    assert [line["text"] for line in page["lines"]] == ["line 1", "line 2", "line 3"]
+    assert page["missed"] is True
+
+
+def test_the_run_log_endpoint_serves_the_terminal_output(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from kara_align import diagnostics as D
+    from kara_align.web.server import create_app
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    D.console.write("err", "23:50:01 [对齐] 开始\nthread 'main' panicked\n")
+    c = TestClient(create_app(tmp_path / "projects"))
+    page = c.get("/api/logs").json()
+    assert [line["text"] for line in page["lines"]][-2:] == ["23:50:01 [对齐] 开始", "thread 'main' panicked"]
+    D.console.write("err", "23:51:00 [对齐] 完成\n")
+    page = c.get("/api/logs", params={"since": page["next"]}).json()
+    assert [line["text"] for line in page["lines"]] == ["23:51:00 [对齐] 完成"]
+
+
+def test_user_events_are_written_to_the_run_log(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from kara_align import diagnostics as D
+    from kara_align.web.server import create_app
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    mark = D.console.tail()["next"]
+    c = TestClient(create_app(tmp_path / "projects"))
+    r = c.post("/api/logs/events", json={"events": [
+        {"action": "点击", "label": "开始听音识别", "context": "对话框：听音自动标注读音"},
+        {"action": "选择", "label": "语音识别模型 → Qwen3-ASR", "context": ""},
+        {"action": "点击", "label": "含\n换行", "context": ""},
+        {"action": "点击", "label": "   ", "context": ""},
+    ]})
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    lines = [line["text"] for line in D.console.tail(mark)["lines"]]
+    assert any(t.endswith("[用户操作] 点击「开始听音识别」（对话框：听音自动标注读音）") for t in lines)
+    assert any(t.endswith("[用户操作] 选择「语音识别模型 → Qwen3-ASR」") for t in lines)
+    assert any(t.endswith("[用户操作] 点击「含换行」") for t in lines)
+    assert not any("「」" in t or "   「" in t for t in lines)
+
+
+def test_a_job_writes_start_stage_and_end_lines_to_the_run_log():
+    import time
+
+    from kara_align.diagnostics import console
+    from kara_align.project.jobs import JobManager, progress_setter
+
+    mark = console.tail()["next"]
+    manager = JobManager()
+    try:
+        def work(job):
+            p = progress_setter(job)
+            p(0.2, "正在对齐")
+            p(0.6, "正在对齐")  # the same stage: no second line
+            p(0.7, "人声分离中（已用 0:00）")
+            p(0.8, "人声分离中（已用 0:01）")  # a ticker: only the numbers move, no extra line
+            p(1.0, "整理结果")
+
+        job = manager.submit("align", work)
+        for _ in range(200):
+            if job.status in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.02)
+        texts = [line["text"] for line in console.tail(mark)["lines"]]
+    finally:
+        manager.shutdown()
+    assert any("[对齐]" in t and "开始" in t for t in texts)
+    assert sum("正在对齐" in t for t in texts) == 1
+    assert sum("人声分离中" in t for t in texts) == 1
+    assert sum("整理结果" in t for t in texts) == 1
+    assert any("[对齐]" in t and t.endswith("完成") for t in texts)
+
+
 def test_report_hides_the_home_folder(monkeypatch):
     from kara_align import diagnostics as D
 

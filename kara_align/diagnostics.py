@@ -1,19 +1,27 @@
-"""Diagnostics: a log file, and a report a user can copy into a bug report.
+"""Diagnostics: a log file, a run log, and a report a user can copy into a bug report.
 
 The log (``<home>/logs/milikara.log``, rotated: a few MB at most) gets failed tasks and jobs with
 their traceback and the server's own errors.  ``report()`` says what the program runs on (version,
 system, Python, torch / CUDA / MPS, ffmpeg and libass, the relevant settings — never an API key), a
 failure's details when asked for one, and the end of the log.
+
+``install_console_capture()`` mirrors stdout / stderr into :data:`console` while ``milikara serve``
+runs: the web UI's “Log → 终端日志” panel shows the same text the terminal shows (warnings,
+tracebacks, and one line per job start / stage / end).
 """
 
 import logging
 import logging.handlers
 import os
 import platform
+import re
 import subprocess
 import sys
+import threading
+from collections import deque
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Deque, Optional, Tuple
 
 from . import __version__
 
@@ -54,6 +62,142 @@ def setup_logging() -> Optional[Path]:
 def failure(what: str, error: str, detail: Optional[str]) -> None:
     """A failed task / job, with its traceback, into the log."""
     log.error("%s failed: %s\n%s", what, error, (detail or "").rstrip())
+
+
+# ---------------------------------------------------------------------------
+# Console log: what the terminal running ``milikara serve`` shows
+# ---------------------------------------------------------------------------
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BREAK = re.compile(r"\r\n|\r|\n")
+
+LOG_LINES = 4000  # the ring keeps the last lines; a browser reads them in pages
+MAX_LINE_CHARS = 4000
+
+
+class ConsoleLog:
+    """The last lines the process wrote to stdout / stderr, numbered so a reader can poll.
+
+    ``tail`` returns only lines after ``since``; ``missed`` says some lines between the
+    reader's position and the oldest kept line are gone (ring overflow or a server
+    restart), so the panel can mark the gap instead of pretending to be complete.
+    """
+
+    def __init__(self, limit: int = LOG_LINES) -> None:
+        self._lines: Deque[Tuple[int, str]] = deque(maxlen=limit)
+        self._partial = {"out": "", "err": ""}
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def write(self, stream: str, text: str) -> None:
+        if not text:
+            return
+        with self._lock:
+            parts = _BREAK.split(self._partial[stream] + text)
+            self._partial[stream] = parts.pop()  # no line break yet
+            for part in parts:
+                self._seq += 1
+                # a runaway one-line dump must not fill the browser's panel (or the ring)
+                self._lines.append((self._seq, _ANSI.sub("", part).rstrip()[:MAX_LINE_CHARS]))
+
+    def tail(self, since: Optional[int] = None, limit: int = 400) -> dict:
+        """Lines after ``since``; without ``since`` the newest ``limit`` lines.
+
+        A ``since`` beyond the newest number means the server restarted and numbering
+        started over: the caller gets the newest lines and ``missed`` set.
+        """
+        with self._lock:
+            restarted = since is not None and since > self._seq
+            if restarted:
+                since = None
+            if since is None:
+                lines = list(self._lines)[-limit:]
+                missed = restarted or len(self._lines) > limit
+            else:
+                lines = [(n, t) for n, t in self._lines if n > since][:limit]
+                missed = bool(lines) and lines[0][0] > since + 1
+            return {
+                "lines": [{"n": n, "text": t} for n, t in lines],
+                "next": lines[-1][0] if lines else (self._seq if since is None else since),
+                "earliest": self._lines[0][0] if self._lines else 0,
+                "missed": missed,
+            }
+
+
+console = ConsoleLog()
+_captured = False
+
+
+class _Tee:
+    """A stdout / stderr stand-in that copies text into :data:`console`, then writes it on."""
+
+    def __init__(self, stream, which: str) -> None:
+        self._stream = stream
+        self._which = which
+
+    def write(self, text):
+        try:
+            console.write(self._which, text)
+        except Exception:  # the capture must never break the program
+            pass
+        return self._stream.write(text)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def isatty(self) -> bool:
+        return False  # no ANSI colours: the same text is shown in a web panel
+
+    def fileno(self):
+        return self._stream.fileno()
+
+    @property
+    def encoding(self):
+        return getattr(self._stream, "encoding", "utf-8") or "utf-8"
+
+    @property
+    def errors(self):
+        return getattr(self._stream, "errors", "replace")
+
+    @property
+    def buffer(self):
+        return getattr(self._stream, "buffer", None)
+
+    @property
+    def closed(self) -> bool:
+        return getattr(self._stream, "closed", False)
+
+
+def install_console_capture() -> None:
+    """Mirror stdout / stderr into :data:`console` (once); the terminal output stays unchanged.
+
+    Called by ``milikara serve`` before uvicorn's config is built, so its stream handlers
+    point at the mirror too: warnings and the tracebacks of failed requests get captured.
+    """
+    global _captured
+    if _captured:
+        return
+    sys.stdout = _Tee(sys.stdout, "out")
+    sys.stderr = _Tee(sys.stderr, "err")
+    _captured = True
+
+
+def console_line(text: str) -> None:
+    """One timestamped line (a job's start / progress / end) for the run log and the terminal.
+
+    Written to the ring and the real terminal directly: no duplicate line comes from the
+    mirror when it is installed.
+    """
+    line = f"{datetime.now():%H:%M:%S} {text}"
+    console.write("err", line + "\n")
+    print(line, file=_unwrap(sys.stderr), flush=True)
+
+
+def _unwrap(stream):
+    """The stream behind our own mirrors (never unwraps anything else)."""
+    while isinstance(stream, _Tee):
+        stream = stream._stream
+    return stream
 
 
 def _tail(path: Path, lines: int) -> str:
