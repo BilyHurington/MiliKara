@@ -507,6 +507,34 @@ describe('interactions', () => {
     });
   });
 
+  it('waits for mix gain, reports failed requests and applies the retried gain before playback', async () => {
+    player.setSource('original');
+    const pv = fixturePV();
+    pv.view.audio.instrumental!.keep_vocal_hash = 'kept';
+    seedStore('export', pv);
+    let attempts = 0;
+    mockApi({
+      'GET /api/projects/proj/audio/': () => new Response(new ArrayBuffer(8)),
+      'GET /api/': () => [],
+      'POST /api/projects/proj/mix/preview-gain': () => ++attempts === 1
+        ? new Response('{}', { status: 500 }) : { bus_gain: 0.82, peak_before: 1.178 },
+    });
+    await player.syncAssets(PID, pv);
+    renderUI(<ExportPage />);
+    const preview = screen.getByRole('button', { name: '试听此混音' });
+    expect(preview).toBeDisabled();
+    fireEvent.click(preview);
+    expect(player.source).toBe('original');
+    const retry = await screen.findByRole('button', { name: '重新计算' });
+    expect(preview).toBeDisabled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(preview).toBeEnabled());
+    fireEvent.click(preview);
+    await waitFor(() => expect(player.playing).toBe(true));
+    expect(player.mix.bus).toBe(0.82);
+    expect(player.source).toBe('mix');
+  });
+
   it('export: preview opens a dialog with the content and loss warnings', async () => {
     seedStore('export');
     serverLike();

@@ -234,6 +234,8 @@ function MixCard() {
   const [master, setMaster] = useState(project.mix.master);
   const [limiter, setLimiter] = useState(project.mix.limiter);
   const [gain, setGain] = useState<{ bus_gain: number; peak_before: number } | null>(null);
+  const [gainFailed, setGainFailed] = useState(false);
+  const [retryGain, setRetryGain] = useState(0);
   const videoJob = useJob('video');
   // the latest finished exports (also after leaving the page)
   const out = job?.status === 'succeeded' && job.output ? job.output as { url: string; filename: string; report: Record<string, any> } : null;
@@ -241,28 +243,46 @@ function MixCard() {
   const hasVideo = !!project.video;
 
   // “试听此混音” plays exactly these settings through the player
-  useEffect(() => { player.setMix({ p, q, master }); }, [p, q, master]);
   const pl = usePlayer();
   const previewing = pl.source === 'mix';
   // leaving the page returns the player to the original track
   useEffect(() => () => { if (player.source === 'mix') player.setSource('original'); }, []);
   const togglePreview = () => {
     if (previewing) player.setSource('original');
-    else { player.setSource('mix'); if (!player.playing) player.play(); }
+    else if (gain) {
+      player.setMix({ p, q, master, bus: gain.bus_gain });
+      player.setSource('mix');
+      if (!player.playing && !player.starting) player.play();
+    }
   };
 
   // the one bus-gain request: these settings, this limiter; the preview uses the same gain as the export
   useEffect(() => {
+    setGain(null);
+    setGainFailed(false);
     if (!canMix) return;
     let stop = false;
-    const t = setTimeout(() => {
-      api.post<{ bus_gain: number; peak_before: number }>(ppath('/mix/preview-gain'), { vocal_keep_pct: p, instrumental_pct: q, master, limiter })
-        .then((g) => { if (!stop) { setGain(g); player.setMix({ bus: g.bus_gain }); } })
-        .catch(() => { if (!stop) setGain(null); });
+    const t = setTimeout(async () => {
+      try {
+        const g = await api.post<{ bus_gain: number; peak_before: number }>(ppath('/mix/preview-gain'),
+          { vocal_keep_pct: p, instrumental_pct: q, master, limiter });
+        if (stop) return;
+        if (!Number.isFinite(g.bus_gain) || g.bus_gain < 0 || !Number.isFinite(g.peak_before)) throw new Error();
+        // Keep the previous valid mix while dragging. Change both tracks and the bus together.
+        player.setMix({ p, q, master, bus: g.bus_gain });
+        setGain(g);
+      } catch {
+        if (stop) return;
+        if (player.source === 'mix') {
+          player.pause();
+          player.setSource('original');
+        }
+        setGainFailed(true);
+      }
     }, 300);
     return () => { stop = true; clearTimeout(t); };
   }, [canMix, p, q, master, limiter, project.id, view.audio.vocals?.asset_id,
-    view.audio.instrumental?.asset_id, view.audio.instrumental?.keep_vocal_hash]);
+    view.audio.instrumental?.asset_id, view.audio.instrumental?.keep_vocal_hash, retryGain]);
 
   const videoRunning = videoJob && (videoJob.status === 'queued' || videoJob.status === 'running');
   const exportVideo = () => run(async () => {
@@ -303,6 +323,12 @@ function MixCard() {
               <div className="flex flex-wrap items-center gap-3">
                 <Segmented value={limiter} onChange={setLimiter} label="防削波"
                   options={[{ value: 'normalize_peak', label: '整体降低音量，避免破音' }, { value: 'none', label: '不处理' }]} />
+                {!gain && !gainFailed && <span role="status" className="text-xs text-muted">正在计算试听增益…</span>}
+                {gainFailed && (
+                  <span role="alert" className="text-xs">无法计算试听增益
+                    <Button size="sm" variant="ghost" onClick={() => setRetryGain((n) => n + 1)}>重新计算</Button>
+                  </span>
+                )}
                 {gain && (
                   <Tip content="对整段混音统一施加，保持两轨相对比例">
                     <span tabIndex={0} className="tabular rounded text-xs text-muted">母线增益 ×{gain.bus_gain.toFixed(3)} · 峰值 {gain.peak_before.toFixed(3)}</span>
@@ -312,7 +338,7 @@ function MixCard() {
             </Field>
             <div className="flex flex-wrap justify-end gap-2">
               <Tip content="用播放器按当前比例试听（与导出同一混音规则）">
-                <Button variant={previewing ? 'soft' : 'ghost'} onClick={togglePreview} icon={<Headphones className="size-4" />} aria-pressed={previewing}>
+                <Button variant={previewing ? 'soft' : 'ghost'} onClick={togglePreview} disabled={!previewing && !gain} icon={<Headphones className="size-4" />} aria-pressed={previewing}>
                   {previewing ? '停止试听混音' : '试听此混音'}
                 </Button>
               </Tip>
