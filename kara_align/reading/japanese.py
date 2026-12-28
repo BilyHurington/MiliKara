@@ -95,10 +95,13 @@ def is_kana(ch: str) -> bool:
     return 0x3041 <= code <= 0x309F or 0x30A0 <= code <= 0x30FF or ch in LONG_MARKS
 
 
+# Unified and compatibility ideographs, including the supplementary
+# extensions used by written Cantonese (𠵱, 𠮶, 𨋢).
+HAN_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿\U00020000-\U0002EE5F\U0002F800-\U0002FA1F\U00030000-\U0003347F]")
+
+
 def is_kanji(ch: str) -> bool:
-    code = ord(ch)
-    return (0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or 0xF900 <= code <= 0xFAFF
-            or ch in "々〆ヶ")
+    return bool(HAN_RE.fullmatch(ch)) or ch in "々〆ヶ"
 
 
 def is_kana_text(s: str) -> bool:

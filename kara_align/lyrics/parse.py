@@ -28,6 +28,7 @@ from ..models import (
     LyricsMeta,
     SourceSnapshot,
 )
+from ..reading.japanese import HAN_RE as _HAN
 from .lrc import OFFSET_NOTE, ParsedLrc, has_valid_times, normalize_platform_lrc, parse_lrc
 
 DetectedFormat = Literal[
@@ -37,7 +38,6 @@ DetectedFormat = Literal[
 # a line starting with a time tag (or with an enhanced-LRC word tag, "<mm:ss.xx>")
 _TIMED_LINE = re.compile(r"^\s*(?:\[\d{1,4}:\d{1,2}(?:[.:]\d{1,6})?\]|<\d{1,4}:\d{1,2}(?:[.:]\d{1,6})?>)")
 _KANA = re.compile(r"[぀-ヿㇰ-ㇿｦ-ﾟ]")
-_HAN = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 _LATIN = re.compile(r"[A-Za-z]")
 
 # credit lines: a short label made only of credit words, then a colon ("作词 : X", "Mixed by: X").

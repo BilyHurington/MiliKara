@@ -15,9 +15,9 @@ import re
 from typing import Callable, Optional, Sequence
 
 from ..models import Segment, Unit
-from .japanese import is_kanji
+from .japanese import HAN_RE, is_kanji
 
-_RUN_RE = re.compile(r"(?P<han>[一-鿿㐀-䶿]+)|(?P<latin>[A-Za-z']+)|(?P<other>.)", re.S)
+_RUN_RE = re.compile(rf"(?P<han>{HAN_RE.pattern}+)|(?P<latin>[A-Za-z']+)|(?P<other>.)", re.S)
 
 # reader(run) -> one (surface, reading | None, alternative readings) per character
 HanziReader = Callable[[str], Sequence[tuple[str, Optional[str], list[str]]]]
@@ -28,7 +28,10 @@ def pinyin_readings(run: str) -> list[tuple[str, Optional[str], list[str]]]:
     from pypinyin import Style, lazy_pinyin, pinyin
 
     out: list[tuple[str, Optional[str], list[str]]] = []
-    for ch, r in zip(run, lazy_pinyin(run, style=Style.NORMAL)):
+    for ch, r in zip(run, lazy_pinyin(run, style=Style.NORMAL, errors=lambda chars: list(chars))):
+        if r == ch:  # an unknown ideograph is not a pinyin syllable
+            out.append((ch, None, []))
+            continue
         alts = [a for a in dict.fromkeys(pinyin(ch, style=Style.NORMAL, heteronym=True)[0]) if a != r]
         out.append((ch, r or None, alts))
     return out

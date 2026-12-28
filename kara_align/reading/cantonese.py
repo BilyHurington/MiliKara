@@ -27,7 +27,7 @@ from . import chinese
 
 # Characters that are essentially only written in Cantonese (Mandarin lyrics do not use them):
 # a lyric containing any of them is Cantonese with near certainty.
-COLLOQUIAL = frozenset("嘅咗喺唔冇佢哋啲嚟嗰噉嚿嘢乜咁哋佢俾揾攞瞓嘥啱")
+COLLOQUIAL = frozenset("嘅咗喺唔冇佢哋啲嚟嗰噉嚿嘢乜咁哋佢俾揾攞瞓嘥啱𠵱𠮶𨋢")
 _TONE_RE = re.compile(r"[1-6]")
 
 _source: Optional[str] = None

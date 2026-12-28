@@ -217,3 +217,16 @@ def test_every_jyutping_syllable_becomes_a_mora_spelling():
     bad = sorted((s, proxy.jyutping_to_mora(s)) for s in syllables if not is_mora_text(proxy.jyutping_to_mora(s) or ""))
     assert bad == []
     assert proxy.jyutping_to_mora("ji") == "i" and proxy.jyutping_to_mora("wu") == "u"
+
+
+def test_supplementary_hanzi_reach_the_cantonese_reader(monkeypatch):
+    from kara_align.lyrics.parse import detect_language
+
+    text = "𠵱𠮶𨋢"
+    assert detect_language([text]) == "yue"
+    expected = list(zip(text, ["ji", "go", "lip"]))
+    if cantonese.source() != "ToJyutping":
+        monkeypatch.setattr(cantonese, "jyutping_readings", lambda run: [(c, r, []) for c, r in expected])
+    doc = LyricsDoc(lines=[Line(text=text)], language="yue")
+    prepare_doc(doc)
+    assert [(u.surface, u.reading) for u in doc.lines[0].units()] == expected
