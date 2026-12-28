@@ -599,3 +599,48 @@ def test_adoption_rejects_changed_parent_and_preserves_history_after_rerun(tmp_p
     assert [m.note for m in unit.manual_history] == ["修改", "按边界重排替换前"]
     edits.restore_manual(saved, uid, unit.manual_history[-1].model_dump())
     assert (unit.start_ms, unit.end_ms, unit.locked) == (2910, 3170, True)
+
+
+def test_review_reseparation_and_reruns_use_displayed_result(tmp_path, monkeypatch):
+    from kara_align.audio.io import load_audio, write_stem
+    from kara_align.audio.separation import SeparationOutput
+    from kara_align.project import edits
+
+    h = _project(tmp_path, "plain")
+    for role in ("vocals", "instrumental"):
+        S.add_audio(h, _wav(tmp_path / f"{role}.wav"), role)
+    displayed = S.run_align(h, audio_role="vocals")
+    # The review result stays valid after choosing another kept vocal stem.
+    S.add_audio(h, _wav(tmp_path / "different.wav", sr=16000), "vocals")
+    assert h.project.asset("vocals").id != displayed.snapshot.audio_asset_id
+    active = S.run_align(h)
+    lid = displayed.lines[0].line_id
+    edits.retime_line(displayed, lid, 4500, 5200)
+    h.save()
+    assert S.line_span_ms(h, lid) == (1000, 1700)
+    assert S.line_span_ms(h, lid, displayed.id) == (4500, 5200)
+    part = S.run_align(h, line_ids=[lid], parent_result_id=displayed.id,
+                       line_bounds={lid: (4500, 5200)}, force_line_ids=[lid])
+    assert part.parent_result_id == displayed.id and part.snapshot.audio_role == "vocals"
+    assert part.snapshot.audio_asset_id == displayed.snapshot.audio_asset_id
+    assert h.project.result().id == active.id
+    with pytest.raises(S.ServiceError, match="时间已变化"):
+        S.validate_lines_reseparate(h, [lid], "original", "melband-roformer",
+                                    result_id=active.id, expected_spans={lid: (4500, 5200)})
+
+    def separate(input_path, out_dir, preset, **kwargs):
+        audio, sr = load_audio(input_path)
+        vocals = write_stem(out_dir / "vocals", audio, sr)
+        inst = write_stem(out_dir / "instrumental", audio, sr)
+        return SeparationOutput(vocals, inst, {"model_filename": preset, "config": {}})
+
+    def edit_at_commit(frac, message):
+        if message == "保存并更新分轨":
+            edits.retime_line(displayed, lid, 4600, 5300)
+
+    monkeypatch.setattr("kara_align.audio.separation.separate", separate)
+    before = [a.id for a in h.project.audio]
+    with pytest.raises(S.ServiceError, match="时间已变化"):
+        S.reseparate_lines(h, [lid], "original", "melband-roformer", progress=edit_at_commit,
+                           result_id=displayed.id, expected_spans={lid: (4500, 5200)})
+    assert [a.id for a in h.project.audio] == before

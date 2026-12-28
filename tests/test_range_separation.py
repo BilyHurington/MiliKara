@@ -287,7 +287,7 @@ def test_lines_reseparate_endpoint_runs_all_selected_lines(range_project, monkey
 
     monkeypatch.setattr(S, "preview_separation_ranges", fake_preview)
     monkeypatch.setattr(S, "apply_separation_ranges",
-                        lambda handle, preview_id, cancel=None, progress=None: {"ranges_applied": 2, "preview_id": preview_id})
+                        lambda handle, preview_id, **kwargs: {"ranges_applied": 2, "preview_id": preview_id})
     ids = [ln.id for ln in h.project.lyrics.lines]
     with TestClient(create_app(root)) as client:
         response = client.post(f"/api/projects/{pid}/lines/reseparate",

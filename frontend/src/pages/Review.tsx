@@ -126,7 +126,7 @@ export function ReviewPage() {
       const body = lineBounds
         ? { line_ids: lineIds, force_line_ids: lineIds, line_bounds: lineBounds }
         : { line_ids: lineIds };
-      const job = await api.post<Job>(ppath('/align'), body);
+      const job = await api.post<Job>(ppath('/align'), { ...body, parent_result_id: result.id });
       trackJob(job, {
         label: lineBounds ? '按边界重排' : '局部重跑',
         onDone: async (j) => {
@@ -326,7 +326,7 @@ export function ReviewPage() {
                   {
                     value: 'separate',
                     label: <><Scissors className="size-3.5" />二次分离 {checked.size > 0 && <Badge tone="accent">{checked.size}</Badge>}</>,
-                    content: selStat ? <LineReseparate stat={selStat} targets={separateTargets} /> : <EmptyState title="选择左侧的一行" />,
+                    content: selStat ? <LineReseparate resultId={result.id} targets={separateTargets} /> : <EmptyState title="选择左侧的一行" />,
                   },
                 ]}
               />

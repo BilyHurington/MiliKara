@@ -20,7 +20,7 @@ const SOURCE_LABEL: Record<Source, string> = {
   vocals: '人声（清理人声里的残留）',
 };
 
-export function LineReseparate({ stat, targets }: { stat: LineStats; targets: LineStats[] }) {
+export function LineReseparate({ resultId, targets }: { resultId: string; targets: LineStats[] }) {
   const info = useApp((s) => s.info);
   const view = useView()!;
   const job = useJob('line-reseparate');
@@ -31,31 +31,35 @@ export function LineReseparate({ stat, targets }: { stat: LineStats; targets: Li
     presets.find((p) => p.name === 'melband-roformer')?.name ?? presets[0]?.name ?? 'melband-roformer');
   const available = info?.separation_available ?? false;
   const stems = !!view.audio.vocals?.available && !!view.audio.instrumental?.available;
-  const selected = targets.length ? targets : [stat];
-  const runnable = selected.filter((t) => t.start !== null && t.end !== null);
-  const skipped = selected.length - runnable.length;
+  const runnable = targets.filter((t): t is LineStats & { start: number; end: number } =>
+    t.start !== null && t.end !== null && t.start >= 0 && t.end - t.start >= 20);
+  const stat = runnable[0] ?? targets[0];
+  if (!stat) return <Callout tone="info">请选择歌词行</Callout>;
+  const skipped = targets.length - runnable.length;
   const multi = runnable.length > 1;
-  const totalMs = runnable.reduce((n, t) => n + ((t.end as number) - (t.start as number)), 0);
+  const totalMs = runnable.reduce((n, t) => n + (t.end - t.start), 0);
   const kept = runnable.filter((t) => t.line.keep_vocal);
-  const runStart = runnable.length ? Math.min(...runnable.map((t) => t.start as number)) : null;
-  const runEnd = runnable.length ? Math.max(...runnable.map((t) => t.end as number)) : null;
-  const range: [number, number] | null = stat.start !== null && stat.end !== null
+  const runStart = runnable.length ? Math.min(...runnable.map((t) => t.start)) : null;
+  const runEnd = runnable.length ? Math.max(...runnable.map((t) => t.end)) : null;
+  const range: [number, number] | null = runnable.length && stat.start !== null && stat.end !== null
     ? [stat.start, stat.end]
     : null;
 
   const start = () => run(async () => {
     const ids = runnable.map((t) => t.line.id);
-    const j = await api.post<Job>(ppath('/lines/reseparate'), { line_ids: ids, source, preset, device: 'auto' });
+    const j = await api.post<Job>(ppath('/lines/reseparate'), {
+      result_id: resultId, line_ids: ids, source, preset, device: 'auto',
+      expected_spans: Object.fromEntries(runnable.map((t) => [t.line.id, [t.start, t.end]])),
+    });
     trackJob(j, { label: ids.length > 1 ? `二次分离 ${ids.length} 行` : '二次分离', onDone: (d) => {
       if (!isOpenProject(d.project_id)) return;
       return refreshProject();
     } });
   }, '无法开始二次分离');
 
-  const playLine = () => {
-    if (!range) return;
-    revealOnWaveform(range[0], range[1]);
-    player.playRange(range[0], range[1], { loop: true, padMs: 250 });
+  const playLine = (start: number, end: number) => {
+    revealOnWaveform(start, end);
+    player.playRange(start, end, { loop: true, padMs: 250 });
   };
 
   return (
@@ -74,10 +78,18 @@ export function LineReseparate({ stat, targets }: { stat: LineStats; targets: Li
               : range ? `${fmtMs(range[0])} – ${fmtMs(range[1])}` : '该行没有时间，无法二次分离'}
           </div>
         </div>
-        <Button size="sm" variant="secondary" icon={<Play className="size-3.5 fill-current" />} onClick={playLine} disabled={!range}>
+        {!multi && <Button size="sm" variant="secondary" icon={<Play className="size-3.5 fill-current" />}
+          onClick={() => range && playLine(...range)} disabled={!range}>
           循环试听整行
-        </Button>
+        </Button>}
       </div>
+      {multi && <div className="max-h-40 space-y-1 overflow-auto">
+        {runnable.map((t) => <div key={t.line.id} className="flex items-center justify-between gap-2 text-xs">
+          <span className="truncate">第 {t.index + 1} 行 · {t.line.text}</span>
+          <span className="ml-auto shrink-0 font-mono">{fmtMs(t.start)} – {fmtMs(t.end)}</span>
+          <Button size="xs" variant="secondary" onClick={() => playLine(t.start, t.end)}>循环试听整行</Button>
+        </div>)}
+      </div>}
 
       <div className="space-y-1 text-[12.5px] text-muted">
         <div className="flex items-center gap-2">
@@ -99,7 +111,7 @@ export function LineReseparate({ stat, targets }: { stat: LineStats; targets: Li
       {available && !stems && <Callout tone="info">请先在“注音与分离”里完成全曲分离。</Callout>}
       {skipped > 0 && (
         <Callout tone="info" title={`跳过 ${skipped} 行`}>
-          这些行没有对齐时间，也没有可用的 LRC 时间，无法二次分离。
+          这些行缺少有效对齐时间，或时长不足 20 毫秒。
         </Callout>
       )}
       {kept.length === 1 && (

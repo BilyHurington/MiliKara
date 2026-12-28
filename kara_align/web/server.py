@@ -241,6 +241,8 @@ class LineReseparateBody(BaseModel):
 
 class LinesReseparateBody(LineReseparateBody):
     line_ids: list[str]
+    result_id: Optional[str] = None
+    expected_spans: Optional[dict[str, tuple[int, int]]] = None
 
 
 class MarkBody(BaseModel):
@@ -253,6 +255,7 @@ class ShiftBody(BaseModel):
 
 
 class AlignBody(BaseModel):
+    parent_result_id: Optional[str] = None
     line_ids: Optional[list[str]] = None
     audio_role: Optional[str] = None
     config: Optional[dict] = None
@@ -1483,10 +1486,14 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         """The 二次分离 tab's multi-select run: the selected lines' own spans, one job, one apply."""
         h = handle(pid)
         not_busy(pid)
-        guard(S.validate_lines_reseparate, h, body.line_ids, body.source, body.preset, body.device)
+        if (body.result_id is None) != (body.expected_spans is None) or body.result_id == "":
+            raise HTTPException(400, "请同时提供对齐结果和所选行的时间区间")
+        spans = guard(S.validate_lines_reseparate, h, body.line_ids, body.source, body.preset, body.device,
+                      result_id=body.result_id, expected_spans=body.expected_spans)
 
         def run(job: Job):
             return S.reseparate_lines(h, body.line_ids, body.source, body.preset, device=body.device,
+                                      result_id=body.result_id, expected_spans={lid: (s, e) for lid, s, e in spans},
                                       cancel=job.cancel_token, progress=progress_setter(job))
 
         return jm.submit("line-reseparate", run, project_id=pid).to_dict()
@@ -1911,6 +1918,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
         def run(job: Job):
             r = S.run_align(h, line_ids=body.line_ids, audio_role=body.audio_role, config=body.config,
+                            parent_result_id=body.parent_result_id,
                             line_bounds=body.line_bounds, force_line_ids=body.force_line_ids,
                             cancel=job.cancel_token, progress=progress_setter(job))
             return {"result_id": r.id}

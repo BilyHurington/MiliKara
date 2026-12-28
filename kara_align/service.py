@@ -2930,6 +2930,7 @@ def validate_separation_range_preview(h: ProjectHandle, preview_id: str) -> None
 def apply_separation_ranges(
     h: ProjectHandle, preview_id: str, cancel: Optional[CancelToken] = None,
     progress: Optional[Callable[[float, str], None]] = None,
+    verify_lines: Optional[Callable[[], None]] = None,
 ) -> dict:
     """Apply preview rows in list order; later rows replace earlier overlapping samples."""
     from .audio.io import import_asset, load_audio, write_stem
@@ -2998,6 +2999,8 @@ def apply_separation_ranges(
         progress(0.8, "保存并更新分轨")
     with h.lock:
         _verify_range_preview_assets(h, manifest)
+        if verify_lines:
+            verify_lines()
         updated = [
             import_asset(output_paths[0], "vocals", h.assets_dir, source, project_dir=h.dir),
             import_asset(output_paths[1], "instrumental", h.assets_dir, source, project_dir=h.dir),
@@ -3014,9 +3017,8 @@ def apply_separation_ranges(
     return {"assets": [a.id for a in updated], "ranges_applied": len(entries), "preview_id": preview_id}
 
 
-def line_span_ms(h: ProjectHandle, line_id: str) -> tuple[int, int]:
-    """The sung ``[start_ms, end_ms)`` of one line: the active result's timing when current, else
-    the LRC / effective line time (with the next line's start or a short default as its end)."""
+def line_span_ms(h: ProjectHandle, line_id: str, result_id: Optional[str] = None) -> tuple[int, int]:
+    """Use the specified review result exactly. Only legacy callers may fall back to LRC times."""
     p = h.project
     try:
         ln = p.lyrics.line(line_id)
@@ -3025,11 +3027,13 @@ def line_span_ms(h: ProjectHandle, line_id: str) -> tuple[int, int]:
     from .align.calibration import effective_line_ends, effective_line_starts
 
     refresh_staleness(p)
-    r = p.result()
+    r = p.result(result_id)
     if r is not None and not r.stale:
         lt = next((x for x in r.lines if x.line_id == line_id), None)
         if lt is not None and lt.start_ms is not None and lt.end_ms is not None and lt.end_ms > lt.start_ms:
             return int(lt.start_ms), int(lt.end_ms)
+    if result_id is not None:
+        raise ServiceError("所选对齐结果已失效或没有该行时间，请刷新后重试")
     starts = effective_line_starts(p.lyrics, p.calibration)
     ends = effective_line_ends(p.lyrics, p.calibration)
     start = starts.get(line_id, (None,))[0]
@@ -3078,7 +3082,8 @@ def _check_reseparate_args(h: ProjectHandle, source: str, preset: str, device: s
 
 
 def validate_lines_reseparate(h: ProjectHandle, line_ids: Sequence[str], source: str, preset: str,
-                              device: str = "auto") -> list[tuple[str, int, int]]:
+                              device: str = "auto", *, result_id: Optional[str] = None,
+                              expected_spans: Optional[dict[str, tuple[int, int]]] = None) -> list[tuple[str, int, int]]:
     """Check every selected line, then return its distinct ``(line_id, start_ms, end_ms)``."""
     _check_reseparate_args(h, source, preset, device)
     ids = list(dict.fromkeys(str(x) for x in line_ids if str(x or "").strip()))
@@ -3087,21 +3092,31 @@ def validate_lines_reseparate(h: ProjectHandle, line_ids: Sequence[str], source:
     spans: list[tuple[str, int, int]] = []
     for n, line_id in enumerate(ids):
         try:
-            start, end = line_span_ms(h, line_id)
+            start, end = line_span_ms(h, line_id, result_id)
         except ServiceError as e:
             raise ServiceError(f"所选的第 {n + 1} 行：{e}") from None
         if end - start < 20:
             raise ServiceError(f"所选的第 {n + 1} 行区间太短，无法二次分离")
         spans.append((line_id, start, end))
+    if expected_spans is not None and expected_spans != {lid: (s, e) for lid, s, e in spans}:
+        raise ServiceError("所选歌词行的时间已变化，请刷新并确认区间后重试")
     return spans
 
 
 def reseparate_lines(h: ProjectHandle, line_ids: Sequence[str], source: str, preset: str,
                      device: str = "auto", cancel: Optional[CancelToken] = None,
-                     progress: Optional[Callable[[float, str], None]] = None) -> dict:
+                     progress: Optional[Callable[[float, str], None]] = None, *,
+                     result_id: Optional[str] = None,
+                     expected_spans: Optional[dict[str, tuple[int, int]]] = None) -> dict:
     """Re-separate several lyric lines in one run: one preview for all their spans (so the stems
     are written once, not once per line) and one apply.  Each line keeps its own aligned span."""
-    spans = validate_lines_reseparate(h, line_ids, source, preset, device)
+    spans = validate_lines_reseparate(h, line_ids, source, preset, device, result_id=result_id,
+                                     expected_spans=expected_spans)
+
+    def verify_lines() -> None:
+        validate_lines_reseparate(h, line_ids, source, preset, device, result_id=result_id,
+                                  expected_spans={lid: (s, e) for lid, s, e in spans})
+
     items = [{"start_ms": start, "end_ms": end, "source": source, "preset": preset}
              for _, start, end in spans]
 
@@ -3116,7 +3131,7 @@ def reseparate_lines(h: ProjectHandle, line_ids: Sequence[str], source: str, pre
     if progress:
         progress(0.85, f"应用二次分离（{len(spans)} 行）")
     applied = apply_separation_ranges(
-        h, preview["preview_id"], cancel=cancel,
+        h, preview["preview_id"], cancel=cancel, verify_lines=verify_lines,
         progress=(lambda f, m="": progress(0.85 + 0.15 * min(1.0, max(0.0, float(f))), m))
         if progress else None)
     return {"line_ids": [line_id for line_id, _, _ in spans],
@@ -3299,7 +3314,7 @@ def _timing_revision(result: AlignmentResult, lid: str) -> str:
 
 def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_role: Optional[str] = None,
               line_bounds: Optional[dict[str, tuple[int, int]]] = None,
-              force_line_ids: Optional[list[str]] = None,
+              force_line_ids: Optional[list[str]] = None, parent_result_id: Optional[str] = None,
               config: Optional[dict] = None, cancel: Optional[CancelToken] = None,
               progress: Optional[Callable[[float, str], None]] = None, backend=None) -> AlignmentResult:
     """Run an alignment on a snapshot of the current inputs.
@@ -3330,6 +3345,9 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
             prepare_doc(h.project.lyrics, overwrite_rule=False)
             h.save()
         snap: Project = copy.deepcopy(h.project)
+    previous = snap.result(parent_result_id)
+    if parent_result_id is not None and (not line_ids or previous is None or staleness(snap, previous)):
+        raise ServiceError("局部重跑的原结果不存在或已过期，请刷新后重试")
     force_lines = set(force_line_ids or [])
     bounds = line_bounds or {}
     if force_lines:
@@ -3346,10 +3364,16 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
         cfg = AlignConfig.model_validate(_deep_merge(cfg.model_dump(mode="json"), config))
     if audio_role:
         cfg = cfg.model_copy(update={"audio_role": audio_role})
-    elif line_ids and snap.result() is not None and snap.result().snapshot.audio_role in ("original", "vocals") \
-            and (snap.result().snapshot.audio_role == "original" or stems_current(snap)):
-        # a local rerun is compared with / adopted into the active result: same audio as that result
-        cfg = cfg.model_copy(update={"audio_role": snap.result().snapshot.audio_role})
+    elif line_ids and previous is not None and previous.snapshot.audio_role in ("original", "vocals"):
+        # Compare against the recording used by the displayed result, even after switching stems.
+        cfg = cfg.model_copy(update={"audio_role": previous.snapshot.audio_role})
+        if previous.snapshot.audio_role == "vocals":
+            parent_stem = next((a for a in snap.audio if a.id == previous.snapshot.audio_asset_id), None)
+            if parent_stem is None or staleness(snap, previous):
+                raise ServiceError("局部重跑所用的人声分轨已失效，请重新对齐")
+            for asset in snap.audio:
+                if asset.role == "vocals":
+                    asset.active = asset.id == parent_stem.id
     if not snap.lyrics.sung_lines():
         raise ServiceError("没有参与对齐的歌词行")
     skip_line_ids: list[str] = []
@@ -3449,7 +3473,6 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
 
     # acoustic scores for the chosen input first, so progress stays monotonic
     emission_for(cfg.audio_role)
-    previous = snap.result()
     inp = AlignInputs(
         # info again after the first inference: it knows the device used (and any GPU → CPU fallback)
         lyrics=snap.lyrics, mode=snap.mode, calibration=snap.calibration, config=cfg, backend_info=backend.info(),

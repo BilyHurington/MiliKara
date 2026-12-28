@@ -373,6 +373,7 @@ describe('interactions', () => {
     await waitFor(() => expect(api.find('POST', '/align')).toHaveLength(1));
     expect(api.find('POST', '/align')[0].body).toEqual({
       line_ids: [lineId],
+      parent_result_id: currentResult()!.id,
       force_line_ids: [lineId],
       line_bounds: { [lineId]: [start, end] },
     });
@@ -412,6 +413,30 @@ describe('interactions', () => {
     const call = api.find('POST', '/lines/reseparate')[0];
     expect(call.body).toMatchObject({ source: 'instrumental', device: 'auto' });
     expect((call.body as any).line_ids).toHaveLength(1);
+  });
+
+  it.each([true, false])('review: displays, plays and submits the only timed selection (skip untimed %s)', async (skip) => {
+    const pv = fixturePV();
+    const r = pv.project.results.find((x) => x.id === pv.project.active_result_id)!;
+    const second = r.lines[1];
+    if (skip) r.lines[0].start_ms = r.lines[0].end_ms = null;
+    seedStore('review', pv);
+    const api = serverLike(pv);
+    const play = vi.spyOn(player, 'playRange').mockImplementation(() => {});
+    renderUI(<ReviewPage />);
+    const boxes = await screen.findAllByRole('checkbox', { name: /用于局部重跑或二次分离/ });
+    if (skip) await userEvent.click(boxes[0]);
+    await userEvent.click(boxes[1]);
+    await userEvent.click(await screen.findByRole('tab', { name: /二次分离/ }));
+    expect(await screen.findByText('第 2 行')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '循环试听整行' }));
+    expect(play).toHaveBeenCalledWith(second.start_ms, second.end_ms, expect.objectContaining({ loop: true }));
+    play.mockRestore();
+    await userEvent.click(screen.getByRole('button', { name: /开始二次分离/ }));
+    await waitFor(() => expect(api.find('POST', '/lines/reseparate')).toHaveLength(1));
+    expect(api.find('POST', '/lines/reseparate')[0].body).toMatchObject({
+      result_id: r.id, line_ids: [second.line_id], expected_spans: { [second.line_id]: [second.start_ms, second.end_ms] },
+    });
   });
 
   it('review: 二次分离 runs on every checked line in one job', async () => {
