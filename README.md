@@ -107,12 +107,14 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 
 ## 文档
 
+- [多语言、听音注音与卡拉 OK 画面](docs/integration-pr4-7.md) 包含新选项的使用方法、集成范围和评论反馈跟进。
 - **[使用教程](docs/tutorial.md)**：极简模式、详细模式、设置和常见问题，附截图。
 - **[HTTP API](docs/api.md)**：所有接口、参数和返回值，以及用脚本提交任务的例子。
 - [技术说明](docs/technical.md)：时间与数据约定、对齐算法、命令行、开发。
 
 ## 许可与说明
 
+- 随附的 [Qwen3 ASR 适配代码](kara_align/reading/qwen3_asr_backend/) 采用 [Apache 2.0 许可](kara_align/reading/qwen3_asr_backend/LICENSE)。
 - MiliKara 本身的代码以 [MIT 协议](LICENSE) 发布。它使用的第三方依赖、模型和工具（如 PyTorch、transformers、python-audio-separator、ffmpeg 等）各自遵循它们自己的许可。
 - 默认的对齐模型 [`NextFire/mms-300m-ForcedAligner-karaoke-ja-Latn`](https://huggingface.co/NextFire/mms-300m-ForcedAligner-karaoke-ja-Latn) 的许可是 **CC-BY-NC-SA-4.0（非商用）**；人声分离使用 [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) 和它的模型，许可以上游为准。
 - 音频、视频和项目文件只保存在本机。只有这些情况会联网：第一次下载模型、从音乐链接获取歌词、AI 注音（歌词会发给你选择的 AI 服务），以及检查新版本（只读取 GitHub 上最新版本的版本号，可以在设置里关闭）。

@@ -103,7 +103,7 @@ while True:
 | POST | `/api/jobs/{job_id}/cancel` | – | `Job` |
 | GET | `/api/projects/{pid}/jobs` | – | `[Job]` |
 
-Job kinds: `align`, `separate`, `ai`, `calibrate`, `mix`, `video`, `burn`. Heavy jobs (align, separate, calibrate, burn)
+Job kinds include `audio-readings`, `asr-download`, `asr-import`, `separation-range-preview`, `separation-range-apply`, `line-reseparate`, `align`, `separate`, `ai`, `calibrate`, `mix`, `video`, `burn`. Heavy jobs (align, separate, calibrate, burn)
 run one at a time and share one lock with the simple-mode queue. Cancelling a job (or stopping the server) stops its
 subprocesses: separation, AI CLI processes (the whole process group), ffmpeg. Jobs live in memory: after a restart
 they are gone (the UI shows an operation that was running as failed: the local server was restarted).
@@ -162,6 +162,10 @@ to 0 with a message (undo: `calibration/undo`). QQ Music's `//` placeholder line
 
 ## Lines and readings
 
+When `config.backend_auto` is true and no custom model is set, the default backend follows the language.
+Chinese and Cantonese use `mms-mixed`, Japanese uses `mms-ja`. To select the optional ONNX backend, patch
+the project with `{"config":{"backend":"mms-fa","backend_auto":false}}`. See `view.capability_warnings` for missing language support.
+
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
 | PATCH | `/api/projects/{pid}/lines/{line_id}` | `{text?, sing?, kind?, translation?, voice?, countdown?: "auto"\|"on"\|"off", keep_vocal?: bool}` | `ProjectView` (a line edited, or switched back to a sung lyric without units, gets rule readings at once) |
@@ -170,9 +174,12 @@ to 0 with a message (undo: `calibration/undo`). QQ Music's `//` placeholder line
 | POST | `/api/projects/{pid}/lines/merge` | `{line_ids}` | `ProjectView` |
 | POST | `/api/projects/{pid}/lines/{line_id}/split` | `{at: int (char index)}` | `ProjectView` |
 | PUT | `/api/projects/{pid}/lines/{line_id}/anchor` | `{abs_ms: int\|null, hard: bool, tolerance_ms}` | `ProjectView` |
+| PUT | `/api/projects/{pid}/lyrics/language` | `{language}` (ja, zh, yue, en, other) | `ProjectView` + `messages`. Regenerates rule readings and keeps manual edits. |
+| POST | `/api/projects/{pid}/readings/audio` | `{line_ids?: [str], scope?: "all"\|"uncertain"\|"issues", preset?, device?, audio_role?: "original"\|"vocals", use_ctc_verify?: bool}` | `Job` with `report_id` and `report` in its output. Japanese dictionary scoring uses the Japanese singing model independently of alignment settings. |
+| POST | `/api/projects/{pid}/readings/audio/apply` | `{report_id, line_ids?: [str], segment_overrides?: {line_id: {zero_based_index: reading}}}` | `ProjectView` + `summary`. Check `summary.conflicts` for skipped lines. Run recognition again after changing tracks. |
 | POST | `/api/projects/{pid}/readings/prepare` | `{overwrite_rule: bool}` | `ProjectView` + `report` |
 | POST | `/api/projects/{pid}/readings/confirm-all` | — | `ProjectView` + `confirmed`: 把所有「不确定」的读音标记为已确认（读音不变，只是锁定，规则 / AI 不再覆盖） |
-| PUT | `/api/projects/{pid}/lines/{line_id}/segments/{segment_id}` | `{reading, units?: [str], confirm: bool, ruby?: "auto"\|"show"\|"hide"}`（`ruby`：这个词的字幕注音，不给则不变） | `ProjectView`（读音用片假名写、而原文不是假名时，记为 `katakana`：字幕注音显示片假名） |
+| PUT | `/api/projects/{pid}/lines/{line_id}/segments/{segment_id}` | `{reading, units?: [str], confirm?: bool, ruby?: "auto"\|"show"\|"hide", ruby_script?, ruby_text?, align_mode?, apply_same?: bool}`（`ruby`：这个词的字幕注音，不给则不变） | `ProjectView` + `updated_same`. Batch editing defaults off and skips confirmed, manual and differently pronounced matches. （读音用片假名写、而原文不是假名时，记为 `katakana`：字幕注音显示片假名） |
 | PUT | `/api/projects/{pid}/lines/{line_id}/segments/{segment_id}/hidden` | `{hidden: bool}` | `ProjectView`（`hidden`：括号里是前一个词的读音，字幕里不显示、不演唱；只能用于没有读音的片段） |
 | POST | `/api/projects/{pid}/ai/prompt` | `{line_ids?: [str]}` | `{prompt, snapshot_id, roundtrip_id}` |
 | POST | `/api/projects/{pid}/ai/validate` | `{text}` (raw chat reply or JSON) | `{report_id, report: PatchReport}` |
@@ -185,6 +192,14 @@ The project keeps each round trip as an `AiRoundtrip`; its `report` is `{line_ha
 per-line reading hashes and texts taken when the prompt was made (so a later validation still sees readings changed since)
 and the last `PatchReport`.
 
+### Optional local speech recognition
+
+`GET /api/asr/presets` lists the available presets. The default `mms-dict` reuses the Japanese singing weights.
+For other presets, `POST /api/asr/download` with `{preset, source?, custom_endpoint?}` starts a download.
+Sources are `auto`, `hf-mirror`, `huggingface` and `custom`. On the same machine, inspect a directory with
+`POST /api/asr/local/inspect` and `{preset, path}`, then use `POST /api/asr/local/import` with the same
+fields and `mode` set to `copy` (default) or `link`. `GET /api/asr/jobs` lists active download and import jobs.
+
 ## Audio
 
 | Method | Path | Body | Response |
@@ -196,7 +211,9 @@ and the last `PatchReport`.
 | POST | `/api/projects/{pid}/audio` | multipart `file`, form `role: original\|vocals\|instrumental` | `ProjectView` (+ stems get `sync_report`). The file may be a **video**: its first audio track is extracted losslessly (FLAC) and used; a video uploaded as the original is kept as `project.video` (with `audio_offset_s`) for re-muxing. |
 | GET | `/api/projects/{pid}/audio/{asset_id}/playback.wav` | – | decoded PCM WAV (same decoder as alignment → identical time origin). For the instrumental it is rendered with the lines marked 不参与分离 kept (the original sound there), so in-app 伴奏试听 and the Export page's WAV download reflect them; other roles are the plain decoded stem. Supports Range. |
 | GET | `/api/projects/{pid}/audio/{asset_id}/peaks?per_second=200` | – | `{sample_rate, duration_ms, per_second, mins: [float], maxs: [float]}` (mono, first peak at 0 ms) |
-| POST | `/api/projects/{pid}/separate` | `{preset, device?: "auto"\|"cpu"}` | `Job` (on success adds vocals + instrumental assets). `preset` must be one of `/api/info.separation_presets` (`melband-roformer`, `karaoke-roformer`, `bs-roformer`, `mdx-fast`, `demucs-htdemucs`; 高音针对性: `mdx23c-instvoc`, `kim-vocal-2`, `instvoc-duality-v2`; 高音增强（降调分离 / 二次清理）: `melband-roformer-hi`, `karaoke-roformer-hi`), else 400. Stopped after duration × 5 + 10 min |
+| POST | `/api/projects/{pid}/audio/{asset_id}/activate` | – | `ProjectView`. Selects the active stem for this role. |
+| DELETE | `/api/projects/{pid}/audio/{asset_id}` | – | `ProjectView`. Deleting an active stem leaves its role empty until another is selected or generated. |
+| POST | `/api/projects/{pid}/separate` | `{preset, device?: "auto"\|"cpu"}` | `Job` (on success adds vocals + instrumental assets). `preset` must be one of `/api/info.separation_presets` (`melband-roformer`, `karaoke-roformer`, `bs-roformer`, `mdx-fast`, `demucs-htdemucs`; 高音针对性: `mdx23c-instvoc`, `kim-vocal-2`, `instvoc-duality-v2`; 高音增强（降调分离 / 二次清理）: `melband-roformer-hi`, `karaoke-roformer-hi`, `karaoke-roformer-keepchorus`), else 400. The service stops a worker after 10 minutes without progress. |
 | POST | `/api/projects/{pid}/separation-ranges/preview` | `{items: [{start_ms, end_ms, source: "original"\|"vocals"\|"instrumental", preset}], device?: "auto"\|"cpu"}` | `Job` (`separation-range-preview`); requires current vocals + instrumental stems. Up to 20 ranges; each is separately re-separated with 1.2 s context and cropped back to the requested timeline for audition. |
 | GET | `/api/projects/{pid}/separation-ranges/{preview_id}/{index}/{role}` | – | One audition stem (`role`: `vocals` or `instrumental`) from a successful preview. Preview files expire after 24 hours. |
 | POST | `/api/projects/{pid}/separation-ranges/apply` | `{preview_id}` | `Job` (`separation-range-apply`); applies rows in order and updates both stem assets. Later rows replace earlier rows in overlapping ranges. A preview is rejected if its original or current stems have changed. |
