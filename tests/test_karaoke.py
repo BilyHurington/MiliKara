@@ -265,6 +265,39 @@ def test_center_scrolling_flow(tmp_path):
     assert visible == {"窓", "君"}
 
 
+@needs_ffmpeg
+@pytest.mark.parametrize("glow,ruby", [(False, None), (True, "own"), (False, "base")])
+def test_flow_preserves_partial_sweep_when_another_voice_enters(tmp_path, glow, ruby):
+    from kara_align.karaoke.render import preview_png
+
+    h = _project(tmp_path)
+    project = h.project
+    project.lyrics.lines[1].voice = "second"
+    result = project.result()
+    for unit in result.units[-2:]:
+        unit.start_ms -= 3750
+        unit.end_ms -= 3750
+    st = project.karaoke
+    st.layout.position, st.layout.center_scroll = "center", "flow"
+    st.layout.inactive_dim, st.layout.edge_fade = 0, False
+    st.timing.advance_ms = st.timing.fade_in_ms = st.timing.fade_out_ms = 0
+    st.ruby.enabled = ruby is not None
+    st.ruby.sweep = ruby or "own"
+    st.glow.enabled = glow
+    st.text.color_sung, st.text.color_unsung = "#FF0000", "#FFFFFF"
+    text, _ = A.build_ass(project, result)
+    # Render just 窓 and its reading so the new voice cannot mask a reset.
+    text = "\n".join(line for line in text.splitlines() if not line.startswith("Dialogue:")
+                     or "窓" in line or "まど" in line)
+    counts = []
+    for t in (1240, 1250, 1260):
+        frame = Image.open(io.BytesIO(preview_png(text, t, (1920, 1080)))).convert("RGB")
+        r, g, b = np.asarray(frame).transpose(2, 0, 1)
+        counts.append(int(((r > 160) & (g < 90) & (b < 90)).sum()))
+    assert counts[0] > 100
+    assert counts[1] >= counts[0] * 0.9 and counts[2] >= counts[1] * 0.9, counts
+
+
 def test_center_scrolling_prompter(tmp_path):
     h = _project(tmp_path)
     st = h.project.karaoke

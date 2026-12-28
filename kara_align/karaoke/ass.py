@@ -850,7 +850,10 @@ def piece_segments(parts: list[Part], cx: float, width: float, t0: int, m_main) 
     _karaoke()."""
     widths = [m_main.width(p.text) for p in parts]
     norm = width / (sum(widths) or 1.0)
-    x, cursor = cx - width / 2, 0
+    # A scroll anchor can split a piece mid-sweep. Keep its actual start so
+    # the next ASS event can resume at the corresponding horizontal position.
+    x = cx - width / 2
+    cursor = min(0, next((round((p.start - t0) / 10) for p in parts if p.start is not None), 0))
     segs: list[tuple[int, int, float, float]] = []
     for p, pw in zip(parts, widths):
         s = int(round((p.start - t0) / 10)) if p.start is not None else cursor
@@ -902,6 +905,19 @@ def sweep_moves(segs: list[tuple[int, int, float, float]], hi: float, instant: b
     return moves
 
 
+def _resume_sweep(moves: list[Move]) -> tuple[float, list[Move]]:
+    """Initial edge and remaining motion when the event starts partway through a sweep."""
+    edge = 0.0
+    for i, (a, b, target) in enumerate(moves):
+        if a >= 0:
+            return edge, moves[i:]
+        if b > 0:
+            edge += (target - edge) * (-a) / (b - a)
+            return edge, [(0, b, target), *moves[i + 1:]]
+        edge = target
+    return edge, []
+
+
 def sweep_clip(segs: list[tuple[int, int, float, float]], hi: float, instant: bool, H: int,
                inverse: bool = False) -> str:
     """An animated \\clip (``inverse``: \\iclip, the rest) whose right edge is the sweep over one chunk
@@ -913,7 +929,8 @@ def sweep_clip(segs: list[tuple[int, int, float, float]], hi: float, instant: bo
 
     if not segs:
         return clip(hi)
-    return clip(0) + "".join(f"\\t({a},{b},{clip(x)})" for a, b, x in sweep_moves(segs, hi, instant))
+    edge, remaining = _resume_sweep(sweep_moves(segs, hi, instant))
+    return clip(edge) + "".join(f"\\t({a},{b},{clip(x)})" for a, b, x in remaining)
 
 
 Rect = tuple[float, float, float, float]  # x0, y0, x1, y1
@@ -939,7 +956,8 @@ def band_clip(moves: list[Move], rect: Rect, sung: bool, hi: float, dy: float = 
         if dy and dur > 0:
             out += f"\\t(0,{dur},{clip(hi, dur)})"
         return out
-    out, cur = [clip(0)], 0.0
+    cur, moves = _resume_sweep(moves)
+    out = [clip(cur)]
     last = 0
     for a, b, x in moves:
         if b - a <= 1 or abs(x - cur) < 1e-9:  # a jump
@@ -1681,6 +1699,13 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     instant = tm.highlight != "sweep"
     following = rb.sweep == "base" and has_ruby
 
+    def split_sweep(parts: list[Part], start: float, end: float) -> bool:
+        # Native karaoke cannot start partially filled. Draw both sides of
+        # a cut with the same measured clip, including independent ruby.
+        return not instant and any(p.start is not None and p.end is not None
+                                   and (p.start < start < p.end or p.start < end < p.end)
+                                   for p in parts)
+
     def other_outline(c: Any) -> str:
         """The outline once sung, when it differs ("" otherwise)."""
         v = (c.outline_color_sung or "").upper()
@@ -1875,12 +1900,13 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
                             ruby_pos = f"\\an2\\pos({cx:.1f},{ruby_y:.1f}){fs}"
                         bw = m_main.width(c.base_text) * sc
                         rw = m_ruby.width(c.ruby_text) * sc if (c.ruby and m_ruby is not None) else 0.0
-                        segs = piece_segments(c.base, cx, bw, int(a), m_main) if (main_follows or (fx_on and fx)) else []
+                        clip_main = main_follows or split_sweep(c.base, a, b)
+                        segs = piece_segments(c.base, cx, bw, int(a), m_main) if (clip_main or (fx_on and fx)) else []
                         main_bands = bands_for(c.singers, cx, bw, main_y, main_size * sc, main_ink, run)
                         r_bands = ([BASE_BAND], [BASE_BAND])
                         if c.ruby and m_ruby is not None and ruby_bands:
                             r_bands = bands_for(c.singers, cx, rw, ruby_y, ruby_size * sc, ruby_ink, run, ruby=True)
-                        if main_follows:
+                        if clip_main:
                             # lyric and ruby cut by one computed line: libass places its own \\kf boundary by
                             # glyph ink, a few pixels away from any position computed outside it
                             # once sung, the edges beyond the last glyph's advance (outline, glow) turn too
@@ -1890,7 +1916,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
                                            outline_sung=main_outline_sung, dy=dy)
                         else:
                             emit_text(L_MAIN, a, b, "KMain", main_pos, c.base, fad, main_bands[0], dy=dy)
-                        if c.ruby and ruby_follows:
+                        if c.ruby and (ruby_follows or split_sweep(c.ruby, a, b)):
                             # Independent readings sweep each mora on its own clock.
                             ruby_segs = segs if following else piece_segments(c.ruby, cx, rw, int(a), m_ruby)
                             hi = cx + (max(bw, rw) if following else rw) / 2 + edge
