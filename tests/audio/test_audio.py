@@ -499,13 +499,13 @@ def test_separator_reads_our_decoded_wav(tmp_path, monkeypatch):
         returncode = 1
 
         def __init__(self, cmd, **kw):
+            import io as streams
+            self.stdout = streams.StringIO("")
+            self.stderr = streams.TextIOWrapper(streams.BytesIO(b"boom"))
             seen["args"] = _json.loads(cmd[-1])
 
         def poll(self):
             return 1
-
-        def communicate(self):
-            return "", "boom"
 
         def kill(self):
             pass
@@ -600,13 +600,14 @@ def test_separator_pipes_are_drained_and_progress_parsed(tmp_path, monkeypatch):
     _sf.write(src, np.zeros((4410, 2), dtype=np.float32), 44100)
     monkeypatch.setattr(S, "ensure_available", lambda: "test")
     # a fake child: 400 KB of tqdm-like stderr, then an error exit
-    fake = ("import sys\nfor i in range(101):\n    sys.stderr.write(f'\\r{i:3d}%|' + '#' * 4000 + '|')\n"
+    fake = ("import sys,time\nprint('@@SEPARATING@@', file=sys.stderr, flush=True)\n"
+            "sys.stderr.write('50%|#|'); sys.stderr.flush(); time.sleep(0.65)\nfor i in range(101):\n    sys.stderr.write(f'\\r{i:3d}%|' + '#' * 4000 + '|')\n"
             "sys.stderr.flush()\nsys.exit(3)\n")
     monkeypatch.setattr(S, "_CHILD_SCRIPT", fake)
     seen = []
     with pytest.raises(S.SeparationError):
         S.separate(src, tmp_path / "out", "mdx-fast", progress=lambda f, m: seen.append((f, m)), stall_s=60)
-    assert any("%" in m for _, m in seen) or seen  # progress reported, no deadlock
+    assert any("50%" in m for _, m in seen)  # progress reported, no deadlock
 
 
 def test_separation_is_stopped_only_when_it_makes_no_progress(tmp_path, monkeypatch):
@@ -628,10 +629,10 @@ def test_separation_is_stopped_only_when_it_makes_no_progress(tmp_path, monkeypa
     with pytest.raises(S.SeparationError, match="退出码 3"):  # ran to its end
         S.separate(src, tmp_path / "out", "mdx-fast", stall_s=0.8)
     assert time.monotonic() - t0 >= 1.8
-    # stuck: nothing written at all
-    monkeypatch.setattr(S, "_CHILD_SCRIPT", "import time\ntime.sleep(30)\n")
+    # The device, phase and model should survive a stalled child.
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", "import sys,time\nprint('@@LOADING@@', file=sys.stderr, flush=True)\ntime.sleep(30)\n")
     t0 = time.monotonic()
-    with pytest.raises(S.SeparationError, match="没有任何进展"):
+    with pytest.raises(S.SeparationError, match="加载模型.*没有任何进展.*UVR-MDX.*设备 auto"):
         S.separate(src, tmp_path / "out2", "mdx-fast", stall_s=0.8)
     assert time.monotonic() - t0 < 10
 

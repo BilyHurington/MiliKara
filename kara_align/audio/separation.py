@@ -278,7 +278,9 @@ else:
 from audio_separator.separator import Separator
 sep = Separator(output_dir=args["out_dir"], output_format="WAV", sample_rate=args["sample_rate"],
                 normalization_threshold=args.get("normalization", 0.9), model_file_dir=args["model_dir"])
+print("@@LOADING@@", file=sys.stderr, flush=True)
 sep.load_model(model_filename=args["model_filename"])
+print("@@SEPARATING@@", file=sys.stderr, flush=True)
 files = sep.separate(args["input"])
 print("@@RESULT@@" + json.dumps({"files": files}), flush=True)
 """
@@ -324,16 +326,20 @@ def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], Non
     out_chunks: list[str] = []
     err_tail: list[str] = []
     pct = {"value": None}
+    stage = "启动分离器"
+    model = args["model_filename"]
+    cached = (Path(args["model_dir"]) / model).is_file()
     # when the child last wrote anything (its progress bar moves with every chunk it separates): a slow
     # computer is waited for as long as it takes, only a child that has gone quiet for stall_s is stopped
     alive = {"t": time.monotonic()}
 
     def _drain_out() -> None:
-        for chunk in iter(lambda: proc.stdout.read(4096), ""):
+        for chunk in proc.stdout:
             alive["t"] = time.monotonic()
             out_chunks.append(chunk)
 
     def _drain_err() -> None:
+        nonlocal stage
         # whatever has arrived (read1), not a fixed amount: a progress bar update is a few bytes
         import codecs
 
@@ -343,6 +349,12 @@ def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], Non
         for data in iter(lambda: raw.read1(4096), b""):
             alive["t"] = time.monotonic()
             buf = (buf + dec.decode(data))[-8192:]
+            if "@@SEPARATING@@" in buf and stage != "分离音轨":
+                stage = "分离音轨"
+                pct["value"] = None
+                buf = buf.split("@@SEPARATING@@", 1)[1]
+            elif "@@LOADING@@" in buf and stage == "启动分离器":
+                stage = "加载模型" if cached else "首次下载或加载模型"
             found = _PCT_RE.findall(buf[-1024:])
             if found:
                 pct["value"] = int(found[-1])
@@ -362,15 +374,19 @@ def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], Non
                     pass  # killed in finally
                 raise Cancelled()
             if stall_s and time.monotonic() - alive["t"] > stall_s:
-                raise SeparationError(f"{label}已经 {max(1, int(stall_s // 60))} 分钟没有任何进展，已停止"
-                                      "（可以把分离设备改为 CPU 后重试）")
+                advice = ("请检查网络和模型缓存，或改用已预装的分离模型" if not cached and stage != "分离音轨"
+                          else "请检查可用内存，或将分离设备改为 CPU 后重试")
+                raise SeparationError(f"{label}在「{stage}」阶段已有 {stall_s:g} 秒没有任何进展，已停止。"
+                                      f"模型 {model}，设备 {device}。{advice}")
             if progress:
-                if pct["value"] is not None:
+                if stage == "分离音轨" and pct["value"] is not None:
                     progress(frac_base + frac_span * (0.1 + 0.8 * pct["value"] / 100.0),
                              f"{label}中 {pct['value']}%")
                 else:
                     elapsed = int(time.monotonic() - started)
-                    progress(frac_base + frac_span * 0.05, f"{label}中（已用 {elapsed // 60}:{elapsed % 60:02d}）")
+                    detail = f"{stage} {model}" if stage != "分离音轨" else stage
+                    progress(frac_base + frac_span * 0.05,
+                             f"{label} · {detail}（设备 {device}，已用 {elapsed // 60}:{elapsed % 60:02d}）")
             time.sleep(0.25)
     finally:
         _signal(proc, "KILL")  # whatever happened (cancel, timeout, an error here): nothing keeps running
