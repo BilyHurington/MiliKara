@@ -172,7 +172,7 @@ def _ass_seconds(t: str) -> float:
     return int(h) * 3600 + int(m) * 60 + float(sec)
 
 
-def _shown_at(ass_text: str, t: float) -> str:
+def _shown_at(ass_text: str, t: float, duration: float = 0.0) -> str:
     """The subtitles with only the events shown at ``t`` (pictures make a song's subtitles megabytes long:
     libass need not read them all for one frame)."""
     out = []
@@ -180,7 +180,7 @@ def _shown_at(ass_text: str, t: float) -> str:
         if line.startswith("Dialogue:"):
             try:
                 _, start, end, _ = line.split(",", 3)
-                if not (_ass_seconds(start) - 0.02 <= t <= _ass_seconds(end) + 0.02):
+                if not (_ass_seconds(start) - 0.02 <= t + duration and t <= _ass_seconds(end) + 0.02):
                     continue
             except ValueError:
                 pass
@@ -239,7 +239,7 @@ def preview_clip(ass_text: str, start_ms: int, duration_ms: int, size: tuple[int
     factor = min(1.0, 960 / max(w0, h0))
     w, h = even_size((round(w0 * factor), round(h0 * factor)))
     with tempfile.TemporaryDirectory() as td:
-        Path(td, "k.ass").write_text(ass_text, encoding="utf-8")
+        Path(td, "k.ass").write_text(_shown_at(ass_text, start, dur), encoding="utf-8")
         out = Path(td, "preview.mp4")
         cmd = [ffmpeg_path(), "-v", "error", "-nostdin", "-y"]
         if background is not None and background[1] == "image":
@@ -275,7 +275,7 @@ def preview_clip(ass_text: str, start_ms: int, duration_ms: int, size: tuple[int
         # A source video or background has no authority over the soundtrack: use the
         # project's original song so seeking and subtitle time share one clock.
         cmd += ["-ss", f"{start:.6f}", "-i", str(audio)]
-        vf += f",fps=24,trim=duration={dur:.6f},settb=1/1000,setpts=PTS-STARTPTS+{start:.3f}/TB,{_subtitles_filter('k.ass')}"
+        vf += f",fps=24,trim=duration={dur:.6f},settb=1/1000,setpts=PTS-STARTPTS+{start:.3f}/TB,{_subtitles_filter('k.ass')},setpts=PTS-STARTPTS"
         cmd += ["-filter:v", vf, "-map", "0:v:0", "-map", "1:a:0", "-t", f"{dur:.3f}",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "25", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]

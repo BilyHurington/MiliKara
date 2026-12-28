@@ -667,16 +667,22 @@ def test_sound_preview_clip_is_bounded_and_seekable(tmp_path):
     import subprocess
 
     h = _project(tmp_path)
-    clip = S.karaoke_preview_clip(h, 1500, background="black")
+    clip = S.karaoke_preview_clip(h, 5200, background="black")
     path = tmp_path / "clip.mp4"
     path.write_bytes(clip)
     probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                            "stream=codec_type,width:format=duration", "-of", "json", str(path)],
+                            "stream=codec_type,width,start_time:format=duration", "-of", "json", str(path)],
                            check=True, capture_output=True, text=True)
     info = json.loads(probe.stdout)
     assert {s["codec_type"] for s in info["streams"]} == {"audio", "video"}
     assert max(s.get("width", 0) for s in info["streams"]) <= 960
     assert 4.8 <= float(info["format"]["duration"]) <= 5.1
+    assert all(abs(float(s["start_time"])) < 0.05 for s in info["streams"])
+    # At t=3.3 of the clip (song t=5.3), the second line is already turning blue.
+    frame = subprocess.check_output(["ffmpeg", "-v", "error", "-ss", "3.3", "-i", str(path),
+                                     "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+    r, g, b = np.asarray(Image.open(io.BytesIO(frame)).convert("RGB")).transpose(2, 0, 1)
+    assert ((b > 150) & (r < 120)).sum() > 20
     with pytest.raises(S.ServiceError):
         S.karaoke_preview_clip(h, float("nan"))
 

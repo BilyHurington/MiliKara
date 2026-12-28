@@ -792,6 +792,10 @@ describe('karaoke subtitles page', () => {
         return json(DEFAULT_STYLE);
       }
       if (u.endsWith('/karaoke') && (!init || init.method === 'GET' || !init.method)) return json(DEFAULT_STYLE);
+      if (u.endsWith('/karaoke/preview-clip')) {
+        api.calls.push({ method: 'POST', url: u, body: JSON.parse(String(init!.body)) });
+        return new Response(new Blob(['mp4']), { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+      }
       if (u.endsWith('/karaoke/preview')) {
         api.calls.push({ method: 'POST', url: u, body: JSON.parse(String(init!.body)) });
         return new Response(new Blob(['png']), { status: 200, headers: { 'Content-Type': 'image/png' } });
@@ -982,6 +986,24 @@ describe('karaoke subtitles page', () => {
     await userEvent.click(screen.getByRole('button', { name: /一键烧录/ }));
     await waitFor(() => expect(api.calls.some((c) => c.url.endsWith('/karaoke/burn'))).toBe(true));
     expect(api.calls.find((c) => c.url.endsWith('/karaoke/burn'))!.body).toMatchObject({ pitch_overlay: true });
+  });
+
+  it('plays an independent looping preview and releases it when returning to stills', async () => {
+    seedStore('karaoke');
+    const api = karaokeServer();
+    (URL as any).createObjectURL = vi.fn(() => 'blob:preview');
+    (URL as any).revokeObjectURL = vi.fn();
+    const { KaraokePage } = await import('./Karaoke');
+    renderUI(<KaraokePage />);
+    await userEvent.click(await screen.findByRole('button', { name: /生成有声动态预览/ }));
+    const video = await screen.findByLabelText('有声动态字幕预览') as HTMLVideoElement;
+    expect(video.loop && video.controls).toBe(true);
+    fireEvent.change(screen.getByLabelText('动态预览速度'), { target: { value: '0.5' } });
+    expect(video.playbackRate).toBe(0.5);
+    expect(api.find('POST', '/karaoke/burn')).toHaveLength(0);
+    await userEvent.click(screen.getByRole('button', { name: '返回单帧' }));
+    expect(video).not.toBeInTheDocument();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview');
   });
 
   it('manual splice ranges go into the burn body', async () => {

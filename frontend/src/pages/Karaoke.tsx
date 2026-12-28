@@ -332,7 +332,7 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
   useEffect(() => {
     clipAbort.current?.abort();
     setClipBusy(false);
-    setClipUrl((old) => { if (old) URL.revokeObjectURL(old); return null; });
+    setClipUrl(null);
     setClipError(null);
     return () => { clipAbort.current?.abort(); };
   }, [lookKey, t, bg, refreshKey, picKey, backgroundOffsetS, backgroundStretch]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -416,7 +416,7 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
   return (
     <Card>
       <CardHeader icon={<Subtitles className="size-4" />} title="预览" help={<HelpButton k="karaoke.preview" />}
-        description={`${w}×${h} · ${pictureLabel(pic)} · 和生成的视频完全一样`}
+        description={`${w}×${h} · ${pictureLabel(pic)} · 动态预览使用原曲，画面长边最多 960 px`}
         actions={pic.source !== 'black' ? (
           <Segmented size="sm" label="预览背景" value={bg} onChange={setBg}
             options={[{ value: 'auto', label: pic.source === 'background' ? '背景' : '视频画面' }, { value: 'black', label: '纯黑' }]} />
@@ -426,13 +426,13 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
           {clipUrl ? <video ref={clipRef} src={clipUrl} controls loop playsInline aria-label="有声动态字幕预览" onPlay={() => player.pause()}
             className="absolute inset-0 size-full object-contain" onLoadedMetadata={(e) => { e.currentTarget.playbackRate = Number(clipSpeed); }} />
             : url && <img src={url} alt={`${fmtMs(t)} 的字幕预览`} className="absolute inset-0 size-full object-contain" />}
-          {loading && (
+          {loading && !clipUrl && (
             <div className="absolute top-3 right-3 flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-xs text-white/80">
               <Loader2 className="size-3.5 animate-spin" />渲染中
             </div>
           )}
-          {error && <div className="absolute inset-x-3 bottom-3 rounded-lg bg-danger/90 px-3 py-2 text-xs text-white">{error}</div>}
-          <div className="absolute bottom-3 left-3 rounded-md bg-black/60 px-2 py-0.5 font-mono text-xs text-white/85">{fmtMs(t)}</div>
+          {error && !clipUrl && <div className="absolute inset-x-3 bottom-3 rounded-lg bg-danger/90 px-3 py-2 text-xs text-white">{error}</div>}
+          {!clipUrl && <div className="absolute bottom-3 left-3 rounded-md bg-black/60 px-2 py-0.5 font-mono text-xs text-white/85">{fmtMs(t)}</div>}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -441,6 +441,7 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
           {clipUrl && <Select aria-label="动态预览速度" value={clipSpeed} onChange={(e) => {
             setClipSpeed(e.target.value); if (clipRef.current) clipRef.current.playbackRate = Number(e.target.value);
           }}><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option></Select>}
+          {clipUrl && <Button size="sm" variant="ghost" onClick={() => setClipUrl(null)}>返回单帧</Button>}
           {clipError && <span role="alert" className="text-xs text-danger">{clipError}</span>}
         </div>
 

@@ -1881,7 +1881,9 @@ def karaoke_ass(h: ProjectHandle, style: Optional[dict] = None, *, for_video: bo
 def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, background: str = "auto",
                     trim_background_start: bool = False,
                     background_offset_s: Optional[float] = None,
-                    background_stretch: Optional[float] = None) -> bytes:
+                    background_stretch: Optional[float] = None, *, clip: bool = False) -> bytes:
+    if isinstance(t_ms, bool):
+        raise ServiceError("t_ms 必须是毫秒数")
     try:
         t_ms = int(t_ms)
     except (TypeError, ValueError, OverflowError):
@@ -1925,61 +1927,38 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
             (bg[1], bg[0].kind, bg[0].duration_ms) if bg else None)
         bg_offset = requested_bg_offset if bg is not None and bg[0].kind == "video" else 0.0
         bg_stretch = requested_bg_stretch if bg is not None and bg[0].kind == "video" else 1.0
+        if clip:
+            from .karaoke.render import preview_clip
+
+            original = h.project.asset("original")
+            if original is None or original.duration_ms < 100:
+                raise ServiceError("需要至少 0.1 秒原曲才能生成动态预览")
+            start = min(max(0, t_ms - 1500), max(0, original.duration_ms - 5000))
+            return preview_clip(text, start, min(5000, original.duration_ms), size,
+                                _original_for_ffmpeg(h, original, Path(td)), video=video, audio_offset_s=off,
+                                video_duration_ms=h.project.video.duration_ms if video and h.project.video else None,
+                                background=bg_arg, background_offset_s=bg_offset, background_stretch=bg_stretch)
         return preview_png(text, int(t_ms), size, video=video, audio_offset_s=off, background=bg_arg,
                            background_offset_s=bg_offset, background_stretch=bg_stretch)
+
+
+def _original_for_ffmpeg(h: ProjectHandle, original: AudioAsset, td: Path, cancel=None) -> Path:
+    from .audio.io import is_av3a, load_audio, write_wav
+    from .audio.resample import to_stereo
+
+    source = asset_path(h, original)
+    if original.channels > 2 or is_av3a(source, cancel=cancel):
+        decoded, sr = load_audio(source, cancel=cancel)
+        return write_wav(td / "original-audio.wav", to_stereo(decoded), sr, subtype="FLOAT")
+    return source
 
 
 def karaoke_preview_clip(h: ProjectHandle, t_ms: int, style: Optional[dict] = None,
                          background: str = "auto", background_offset_s: Optional[float] = None,
                          background_stretch: Optional[float] = None) -> bytes:
-    """Render at most five seconds around the requested song time, without an export."""
-    import math
-
-    if isinstance(t_ms, bool) or not isinstance(t_ms, (int, float)) or not math.isfinite(t_ms):
-        raise ServiceError("t_ms 必须是毫秒数")
-    if style is not None and not isinstance(style, dict):
-        raise ServiceError("字幕样式必须是对象")
-    if background not in ("auto", "black"):
-        raise ServiceError("background 只能是 auto 或 black")
-    bg_offset = resolve_background_offset(background_offset_s, False)
-    bg_stretch = resolve_background_stretch(background_stretch)
-    ensure_upright_video(h)
-    from .karaoke.ass import build_ass, resolution
-    from .karaoke.render import even_size, frame_size, preview_clip
-
-    result, karaoke_style = _karaoke_inputs(h, style)
-    original = h.project.asset("original")
-    if original is None:
-        raise ServiceError("请先上传原曲")
-    start_ms = max(0, min(int(t_ms) - 1500, max(0, original.duration_ms - 500)))
-    duration_ms = min(5000, original.duration_ms - start_ms)
-    if duration_ms < 100:
-        raise ServiceError("原曲太短，无法生成动态预览")
-    bg = _background_file(h) if background == "auto" else None
-    video = _video_file(h) if background == "auto" and bg is None else None
-    offset_s = h.project.video.audio_offset_s if video else 0.0
-    size = even_size(frame_size(video, resolution(h.project)) if video else resolution(h.project))
-    with tempfile.TemporaryDirectory() as td:
-        burn_bg = (bg[1], bg[0].kind, bg[0].duration_ms) if bg else None
-        if burn_bg is None and video is None and background == "auto":
-            cover = _cover_jpeg_file(h, karaoke_style.background, Path(td))
-            if cover is not None:
-                burn_bg = (cover, "image", None)
-        split = bg[0].cover == "split" if bg else bool(burn_bg and karaoke_style.background.mode == "split")
-        ass, _ = build_ass(h.project, result, karaoke_style, size=size, split_panel=split)
-        if karaoke_style.pitch.enabled:
-            from .karaoke.pitch import append_pitch_overlay
-
-            analysis = _karaoke_pitch(h)
-            ass = append_pitch_overlay(ass, analysis.times_ms, analysis.frequencies_hz, size=size,
-                                       duration_ms=original.duration_ms, source_label=analysis.source_label,
-                                       style=karaoke_style.pitch)
-        return preview_clip(ass, start_ms, duration_ms, size, asset_path(h, original), video=video,
-                            audio_offset_s=offset_s,
-                            video_duration_ms=h.project.video.duration_ms if video and h.project.video else None,
-                            background=burn_bg,
-                            background_offset_s=bg_offset if bg and bg[0].kind == "video" else 0.0,
-                            background_stretch=bg_stretch if bg and bg[0].kind == "video" else 1.0)
+    """Render a five-second window with the same background, overlay and timebase as the still."""
+    return karaoke_preview(h, t_ms, style, background, background_offset_s=background_offset_s,
+                           background_stretch=background_stretch, clip=True)
 
 
 def karaoke_suggest_background_offset(h: ProjectHandle) -> dict:
@@ -2319,16 +2298,7 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
             if video is not None:
                 use_video_audio = True
             else:
-                from .audio.io import is_av3a, load_audio, write_wav
-                from .audio.resample import to_stereo
-
-                source_audio = asset_path(h, orig)
-                if orig.channels > 2 or is_av3a(source_audio, cancel=cancel):
-                    decoded, sample_rate = load_audio(source_audio, cancel=cancel)
-                    audio_file = write_wav(
-                        Path(td) / "original-audio.wav", to_stereo(decoded), sample_rate, subtype="FLOAT")
-                else:
-                    audio_file = source_audio
+                audio_file = _original_for_ffmpeg(h, orig, Path(td), cancel)
         burn(text, out, size, orig.duration_ms, video=video, audio=audio_file, audio_offset_s=offset_s,
              use_video_audio=use_video_audio, quality=quality, cancel=cancel, progress=progress,
              background=burn_bg, background_offset_s=bg_offset, background_stretch=bg_stretch)
