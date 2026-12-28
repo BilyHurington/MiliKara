@@ -3338,6 +3338,13 @@ def _timing_revision(result: AlignmentResult, lid: str) -> str:
                         for u in result.units if u.line_id == lid])
 
 
+def _bounded_revision(doc: LyricsDoc, result: AlignmentResult, lid: str) -> str:
+    """A force-rerun can replace locks only while its timing and hard constraint are unchanged."""
+    anchor = doc.line(lid).anchor
+    hard = (anchor.abs_ms, anchor.tolerance_ms) if anchor and anchor.hard else None
+    return stable_hash([_timing_revision(result, lid), hard])
+
+
 def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_role: Optional[str] = None,
               line_bounds: Optional[dict[str, tuple[int, int]]] = None,
               force_line_ids: Optional[list[str]] = None, parent_result_id: Optional[str] = None,
@@ -3516,6 +3523,7 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
     result = run_alignment(inp, cancel=cancel, progress=run_progress)
     if force_lines:
         result.stats["force_realign_line_ids"] = sorted(force_lines)
+        result.stats["bounded_revisions"] = {lid: _bounded_revision(snap.lyrics, result, lid) for lid in force_lines}
     if cancel is not None:
         cancel.check()
     if line_ids:
@@ -3631,6 +3639,10 @@ def adopt_lines(h: ProjectHandle, result_id: str, line_ids: list[str], *, from_r
                     raise ServiceError(f"行 {lid} 重跑失败或时间不完整，无法采用")
                 if (override_locked or lid in revisions) and revisions.get(lid) != _timing_revision(target, lid):
                     raise ServiceError(f"行 {lid} 的时间已修改或候选来自旧版本，请重新运行")
+                if lid in src.stats.get("force_realign_line_ids", []):
+                    expected = src.stats.get("bounded_revisions", {}).get(lid)
+                    if expected != _bounded_revision(h.project.lyrics, src, lid):
+                        raise ServiceError(f"行 {lid} 的重排时间或硬锚点已变化，请重新运行")
             src_issues = [i for i in src.issues if i.line_id in line_ids]
             source_units = src.units
             label = f"result:{from_result_id}"
@@ -3658,6 +3670,13 @@ def adopt_lines(h: ProjectHandle, result_id: str, line_ids: list[str], *, from_r
                     raise ServiceError(f"行 {lid} 候选失败、时间不完整或无效，无法采用")
                 prev_end = incoming.end_ms
                 by_id[u.unit_id] = incoming
+            if not override_locked and any(u.locked for u in old):
+                merged = [u if u.locked else v for u, v in zip(old, new)]
+                end = 0
+                for u in merged:
+                    if u.start_ms is None or u.end_ms is None or not end <= u.start_ms < u.end_ms:
+                        raise ServiceError(f"行 {lid} 与人工锁定时间冲突，无法采用")
+                    end = u.end_ms
             if lid in src_lines and (src_lines[lid].start_ms, src_lines[lid].end_ms) != (new[0].start_ms, prev_end):
                 raise ServiceError(f"行 {lid} 重跑时间与单元不一致，无法采用")
         adopted = 0

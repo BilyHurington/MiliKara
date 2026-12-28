@@ -713,3 +713,45 @@ def test_calibrated_overlap_warns_for_untimed_continuation(tmp_path):
     output = S.export(h, "lrc-calibrated")
     assert any("结束标记" in w for w in output.warnings)
     assert parse_lyrics_text(output.content, mode="lrc").doc.sung_lines()[-1].imported_end_ms is None
+
+
+@pytest.mark.parametrize("change", ["move-anchor", "shift-candidate", "edit-tolerance"])
+def test_bounded_rerun_rechecks_source_and_anchor_before_overwriting(tmp_path, change):
+    from kara_align.project import edits
+
+    h = _project(tmp_path, "lrc" if change == "shift-candidate" else "plain")
+    lid = h.project.lyrics.sung_lines()[1].id
+    S.set_line_anchor(h, lid, 3000)
+    target = S.run_align(h)
+    part = S.run_align(h, line_ids=[lid], line_bounds={lid: (2950, 3950)}, force_line_ids=[lid])
+    assert all(u.status == "ok" for u in part.units)
+    if change == "shift-candidate":
+        edits.retime_line(part, lid, 4400, 5300)
+    elif change == "edit-tolerance":
+        S.set_line_anchor(h, lid, 3000, tolerance_ms=60)
+    else:
+        S.set_line_anchor(h, lid, 4000)
+    h.save()
+    before = target.model_dump()
+    with pytest.raises(S.ServiceError, match="硬锚点"):
+        S.adopt_lines(h, target.id, [lid], from_result_id=part.id, override_locked=True)
+    assert S.open_dir(h.dir).project.result().model_dump() == before
+
+
+def test_adoption_validates_result_after_preserving_locks(tmp_path):
+    from kara_align.project import edits
+    from kara_align.models import Candidate
+
+    h = _project(tmp_path, "plain")
+    target = S.run_align(h)
+    last = target.units[-1]
+    edits.set_lock(target, last.unit_id, True)
+    units = [u.model_copy(deep=True, update={"start_ms": u.start_ms + 1200, "end_ms": u.end_ms + 1200})
+             for u in target.units if u.line_id == last.line_id]
+    candidate = Candidate(line_id=last.line_id, label="base", units=units)
+    target.candidates.append(candidate)
+    h.save()
+    before = target.model_dump()
+    with pytest.raises(S.ServiceError, match="锁定时间冲突"):
+        S.adopt_lines(h, target.id, [last.line_id], candidate_id=candidate.id)
+    assert S.open_dir(h.dir).project.result().model_dump() == before

@@ -12,11 +12,14 @@ import { forgetEdits } from '@/store/edits';
 import { Badge, Button, EmptyState, IconButton, Tip } from '@/components/ui';
 import { unitsRange } from './helpers';
 
-function validTimings(parent: AlignmentResult, lineId: string, units: UnitTiming[]) {
+function validTimings(parent: AlignmentResult, lineId: string, units: UnitTiming[], replaceLocked = false) {
   const target = parent.units.filter((u) => u.line_id === lineId);
-  return units.length > 0 && units.length === target.length && units.every((u, i) =>
-    u.line_id === lineId && u.unit_id === target[i].unit_id && u.status === 'ok'
-    && u.start_ms !== null && u.end_ms !== null && u.start_ms >= (units[i - 1]?.end_ms ?? 0) && u.end_ms > u.start_ms);
+  if (units.length === 0 || units.length !== target.length) return false;
+  const merged = units.map((u, i) => !replaceLocked && target[i].manual?.locked ? target[i] : u);
+  const ordered = (items: UnitTiming[]) => items.every((u, i) => u.start_ms !== null && u.end_ms !== null
+    && u.start_ms >= (items[i - 1]?.end_ms ?? 0) && u.end_ms > u.start_ms);
+  return ordered(units) && ordered(merged) && units.every((u, i) =>
+    u.line_id === lineId && u.unit_id === target[i].unit_id && u.status === 'ok');
 }
 
 function listen(units: { start_ms: number | null; end_ms: number | null }[]) {
@@ -114,10 +117,10 @@ function RerunRow({ rid, parent, lineId, comparing, created, stale }: {
   const hasLine = !!lineId && lines.includes(lineId);
   const lineUnits = hasLine ? r.units.filter((u) => u.line_id === lineId) : [];
   const timing = r.lines.find((l) => l.line_id === lineId);
-  const valid = !!lineId && timing?.status === 'ok' && validTimings(parent, lineId, lineUnits)
+  const reassignsLine = !!lineId && (r.stats.force_realign_line_ids as string[] | undefined)?.includes(lineId) === true;
+  const valid = !!lineId && timing?.status === 'ok' && validTimings(parent, lineId, lineUnits, reassignsLine)
     && timing.start_ms === lineUnits[0].start_ms && timing.end_ms === lineUnits.at(-1)?.end_ms;
   const failed = r.units.filter((u) => u.status !== 'ok').length;
-  const reassignsLine = !!lineId && (r.stats.force_realign_line_ids as string[] | undefined)?.includes(lineId) === true;
   return (
     <div className="rounded-xl border border-line px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
@@ -142,7 +145,7 @@ function RerunRow({ rid, parent, lineId, comparing, created, stale }: {
           </span>
           <IconButton size="xs" label="循环试听重跑结果" onClick={() => listen(lineUnits)}><Play className="size-3 fill-current" /></IconButton>
           <Tip content={parent.stale || stale ? '结果已过期，不能采用'
-            : !valid ? timing?.reason || '重跑失败或时间不完整，不能采用'
+            : !valid ? timing?.reason || '重跑失败、时间不完整或与锁定时间冲突，不能采用'
             : reassignsLine ? '用重跑结果替换本行所有单元的时间（含原人工锁定）'
               : '把本行未锁定单元的时间替换为重跑结果'}>
             <span className="ml-auto">
