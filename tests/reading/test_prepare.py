@@ -108,3 +108,27 @@ def test_set_same_surface_readings():
     assert [u.reading for u in other.units] == ["き", "み"]
     # 不存在的表记：0 处
     assert set_same_surface_readings(doc, surface="彼", lang="ja", reading="かれ") == 0
+
+
+def test_same_surface_preserves_confirmed_manual_and_different_readings():
+    from kara_align.reading.prepare import set_same_surface_readings
+
+    doc = LyricsDoc(lines=[Line(text="今日"), Line(text="今日"), Line(text="今日"), Line(text="今日")])
+    prepare_doc(doc)
+    segs = [ln.segments[0] for ln in doc.lines]
+    set_segment_reading(doc.lines[0], segs[0].id, "きょう")
+    set_segment_reading(doc.lines[1], segs[1].id, "こんにち")
+    segs[2].confirmed = True
+    segs[3].reading = "こんにち"
+    assert set_same_surface_readings(doc, surface="今日", lang="ja", reading="きょう", skip_id=segs[0].id) == 0
+    assert [s.reading for s in segs] == ["きょう", "こんにち", "きょう", "こんにち"]
+
+
+def test_same_surface_katakana_matches_hiragana():
+    from kara_align.reading.prepare import set_same_surface_readings
+
+    doc = LyricsDoc(lines=[Line(text="今日"), Line(text="今日")])
+    prepare_doc(doc)
+    first, other = [ln.segments[0] for ln in doc.lines]
+    assert set_same_surface_readings(doc, surface="今日", lang="ja", reading="キョウ", skip_id=first.id) == 1
+    assert other.reading == "きょう"

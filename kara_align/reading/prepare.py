@@ -107,7 +107,8 @@ def _refresh_unprotected(line: Line, lang_hint: Optional[str]) -> None:
 
 def _kana_splittable(seg: Segment) -> bool:
     """A kana segment whose units map 1:1 onto its surface can be cut between units."""
-    return (seg.lang == "ja" and not seg.confirmed and bool(seg.units) and is_kana_text(seg.surface)
+    return (seg.lang == "ja" and not seg.confirmed and seg.reading_source != "manual"
+            and bool(seg.units) and is_kana_text(seg.surface)
             and all(u.surface for u in seg.units) and "".join(u.surface for u in seg.units) == seg.surface)
 
 
@@ -137,6 +138,7 @@ def regroup_words(line: Line) -> bool:
         barrier = (
             not seg.units
             or seg.confirmed
+            or seg.reading_source == "manual"
             or seg.lang != "ja"
             or seg.ruby_script is not None
             or bool((seg.ruby_text or "").strip())
@@ -183,9 +185,9 @@ def regroup_words(line: Line) -> bool:
         sources = {o.reading_source for o in uniq}
         seg = Segment(
             surface=surface, reading=reading, lang="ja", units=units,
-            reading_source=("ai" if "ai" in sources
-                            else ("asr" if "asr" in sources
-                                  else ("manual" if "manual" in sources else "rule"))),
+            reading_source=("manual" if "manual" in sources
+                            else ("ai" if "ai" in sources
+                                  else ("asr" if "asr" in sources else "rule"))),
             uncertain=any(o.uncertain for o in uniq), candidates=cands,
             note="; ".join(dict.fromkeys(o.note for o in uniq if o.note)),
             # display only, carried over: a katakana reading stays katakana, a line break stays before it
@@ -386,7 +388,9 @@ def set_same_surface_readings(doc: LyricsDoc, *, surface: str, lang: str, readin
         if ln.kind not in SUNG_KINDS:
             continue
         for seg in ln.segments:
-            if seg.id == skip_id or seg.hidden or seg.surface != surface or seg.lang not in allowed_langs:
+            if (seg.id == skip_id or seg.hidden or seg.surface != surface or seg.lang not in allowed_langs
+                    or seg.confirmed or seg.reading_source == "manual"
+                    or (seg.reading and to_hiragana(seg.reading) != to_hiragana(reading))):
                 continue
             set_segment_reading(
                 ln, seg.id, reading, units, source="manual", confirm=confirm, ruby=ruby,

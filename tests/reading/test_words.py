@@ -85,6 +85,16 @@ def test_regroup_never_touches_confirmed_or_splits_kanji_readings():
     assert ln2.segments[1].surface == "きになってく"  # confirmed: left exactly as it is
 
 
+def test_regroup_keeps_unconfirmed_manual_segment():
+    ln = _old_style_line("好きになってく")
+    manual = ln.segments[1]
+    manual.reading_source = "manual"
+    manual.confirmed = False
+    regroup_words(ln)
+    assert any(s.id == manual.id and s.surface == manual.surface and s.reading_source == "manual"
+               for s in ln.segments)
+
+
 def test_prepare_reports_regrouped_lines():
     doc = LyricsDoc(lines=[_old_style_line("窓に舞う桜")])
     rep = prepare_doc(doc)

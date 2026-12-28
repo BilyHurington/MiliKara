@@ -528,22 +528,22 @@ describe('interactions', () => {
 
   it('enhance: a reading can be applied to every same word at once', async () => {
     localStorage.removeItem('kara.enhanceTab');
-    seedStore('enhance');  // 夹具里 L0001 与 L0004 是同一行歌词：「君」有两处
+    const pv = fixturePV();
+    const other = pv.project.lyrics.lines.find((l) => l.id === 'L0004')!.segments.find((s) => s.surface === '君')!;
+    other.confirmed = false;
+    other.reading_source = 'rule';
+    seedStore('enhance', pv);
     const api = serverLike();
     renderUI(<EnhancePage />);
     const [chip] = await screen.findAllByRole('button', { name: /^君/ });
     await userEvent.click(chip);
     const dialog = await screen.findByRole('dialog', { name: /修改读音：君/ });
     const same = within(dialog).getByRole('switch', { name: /相同的词一起改（还有 1 处「君」）/ });
-    expect(same).toBeChecked();  // default: update them all
+    expect(same).not.toBeChecked();
+    await userEvent.click(same);
+    expect(within(dialog).getByText(/将更新以下 1 处/)).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole('button', { name: '保存' }));
-    await waitFor(() => expect(api.find('PUT', '/segments/')[0]?.body).toMatchObject({ apply_same: true }));
-    // unchecked: this word only
-    await userEvent.click((await screen.findAllByRole('button', { name: /^君/ }))[0]);
-    const dialog2 = await screen.findByRole('dialog', { name: /修改读音：君/ });
-    await userEvent.click(within(dialog2).getByRole('switch', { name: /相同的词一起改/ }));
-    await userEvent.click(within(dialog2).getByRole('button', { name: '保存' }));
-    await waitFor(() => expect(api.find('PUT', '/segments/').at(-1)?.body).toMatchObject({ apply_same: false }));
+    await waitFor(() => expect(api.find('PUT', '/segments/').at(-1)?.body).toMatchObject({ apply_same: true }));
   });
 
   it('enhance: a reading the lyrics write in katakana, and brackets taken for a reading', async () => {

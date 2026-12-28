@@ -95,7 +95,11 @@ def test_manual_western_reading_mixed_ruby_and_apply_same():
         skip_id=seg1.id,
         match_langs=("en", "ja"),
     )
-    assert n == 1
+    assert n == 0  # the other word has a different English reading
+    other = next(s for s in doc.lines[1].segments if s.surface == "Magica")
+    assert other.reading == "magica"
+    set_segment_reading(doc.lines[1], other.id, "マジカ", confirm=True, ruby="show",
+                        ruby_script="as_written", ruby_text="Magica*", align_mode="auto")
     for ln in doc.lines:
         m = next(s for s in ln.segments if s.surface == "Magica")
         assert (m.lang, m.reading, m.katakana, m.show_ruby, m.ruby_script, m.ruby_text) == (

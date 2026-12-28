@@ -113,6 +113,7 @@ export function parseTime(text: string): number | null {
 
 /** Hiragana → katakana (other characters unchanged): a reading shown as the lyrics write it. */
 export const toKatakana = (s: string) => s.replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60));
+export const toHiragana = (s: string) => s.replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));
 
 /** Whether ``s`` contains any Latin letter (ASCII, full-width, or accented Latin). */
 export const hasLatin = (s: string) => /[A-Za-zＡ-Ｚａ-ｚ\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]/.test(s);

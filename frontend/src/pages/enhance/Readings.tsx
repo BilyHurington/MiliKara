@@ -4,7 +4,7 @@
 import { Headphones, Languages, Lock, Sparkles, Wand2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { api } from '@/lib/api';
-import { cn, hasLatin, isKanaText, toKatakana } from '@/lib/format';
+import { cn, hasLatin, isKanaText, toHiragana, toKatakana } from '@/lib/format';
 import type { AlignMode, Line, ProjectView, Segment, SegmentRubyScript, Unit } from '@/lib/types';
 import { isSung } from '@/lib/types';
 import { ppath, run, setPV, toast, useProject, useView } from '@/store/app';
@@ -320,13 +320,16 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
   const [alignMode, setAlignMode] = useState<AlignMode>(seg.align_mode ?? 'auto');
   const [busy, setBusy] = useState(false);
   // 同样的词在别处出现时（同 surface、同语言，西文词兼容 en/ja 互转），可以一并改掉
-  const sameCount = useMemo(() => project.lyrics.lines
+  const sameMatches = useMemo(() => project.lyrics.lines
     .filter((l) => l.kind === 'lyric' || l.kind === 'harmony')
-    .flatMap((l) => l.segments)
-    .filter((s) => s.id !== seg.id && !s.hidden && s.surface === seg.surface
-      && (isLatinWord ? (s.lang === 'en' || s.lang === 'ja') : s.lang === seg.lang)).length,
-    [project.lyrics.lines, seg, isLatinWord]);
-  const [applySame, setApplySame] = useState(true);
+    .flatMap((l) => l.segments.map((s) => ({ line: l, segment: s })))
+    .filter(({ segment: s }) => s.id !== seg.id && !s.hidden && s.surface === seg.surface
+      && (isLatinWord ? (s.lang === 'en' || s.lang === 'ja') : s.lang === seg.lang)
+      && !s.confirmed && s.reading_source !== 'manual'
+      && (!s.reading || toHiragana(s.reading) === toHiragana(reading.trim()))),
+    [project.lyrics.lines, seg, isLatinWord, reading]);
+  const sameCount = sameMatches.length;
+  const [applySame, setApplySame] = useState(false);
   const unitList = splitUnits(units);
   const joined = unitList.join('');
   const mismatch = unitList.length > 0 && reading.trim() !== '' && joined !== reading.trim();
@@ -444,8 +447,13 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
         )}
         <Switch checked={confirm} onChange={setConfirm} label="确认此读音（锁定，规则与 AI 不再覆盖）" />
         {sameCount > 0 && (
-          <Switch checked={applySame} onChange={setApplySame}
-            label={`相同的词一起改（还有 ${sameCount} 处「${seg.surface}」）`} />
+          <>
+            <Switch checked={applySame} onChange={setApplySame}
+              label={`相同的词一起改（还有 ${sameCount} 处「${seg.surface}」）`} />
+            {applySame && <div className="rounded-lg bg-surface-2 px-3 py-2 text-xs text-subtle">
+              将更新以下 {sameCount} 处：{sameMatches.map(({ line: l }, i) => <div key={i}>「{l.text}」</div>)}
+            </div>}
+          </>
         )}
         <p className="text-xs text-subtle">单元分组改变时会生成新的单元 ID，旧的人工时间不会被误绑到新单元上。</p>
       </div>
