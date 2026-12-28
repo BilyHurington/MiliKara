@@ -10,7 +10,7 @@ import { isSung } from '@/lib/types';
 import { player } from '@/audio/player';
 import { ppath, run, setPV, toast, useProject, useView } from '@/store/app';
 import {
-  Badge, Button, Callout, Card, CardBody, CardHeader, Dialog, EmptyState, Field, IconButton, NumberInput, Select, Switch, Table, Td, Th, Tip,
+  Badge, Button, Callout, Card, CardBody, CardHeader, Dialog, EmptyState, Field, IconButton, Input, NumberInput, Select, Switch, Table, Td, Th, Tip,
 } from '@/components/ui';
 import { DeleteLineButton } from '@/components/DeleteLineButton';
 import { KIND_LABEL } from './PreviewPanel';
@@ -21,6 +21,17 @@ export function LinesTable() {
   const view = useView()!;
   const lines = project.lyrics.lines;
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [voice, setVoice] = useState('和声');
+  const voices = [...new Set(['main', '和声', ...lines.map((l) => l.voice)])];
+  const voiceLines = lines.filter((l) => selected.has(l.id) && isSung(l));
+  const assignVoice = () => run(async () => {
+    const pv = await api.post<ProjectView>(ppath('/lines/voice'), {
+      line_ids: voiceLines.map((l) => l.id), voice: voice.trim(),
+    });
+    setPV(pv);
+    setSelected(new Set());
+    toast('ok', `已设置 ${voiceLines.length} 行声部`, '重新对齐后，可在人工检查中分别调整重叠的歌词。');
+  }, '设置声部失败');
   const [anchorLine, setAnchorLine] = useState<Line | null>(null);
   const [splitLine, setSplitLine] = useState<Line | null>(null);
   const lrc = project.mode === 'lrc';
@@ -81,6 +92,18 @@ export function LinesTable() {
         ) : undefined}
       />
       <CardBody className="space-y-3">
+        {lines.length > 0 && <div className="flex flex-wrap items-center gap-2 rounded-lg bg-surface-2 px-3 py-2 text-xs">
+          <label className="flex items-center gap-2">独立声部
+            <Input className="h-8 w-32" list="voice-names" value={voice} maxLength={32}
+              onChange={(e) => setVoice(e.target.value)} placeholder="输入声部名称" />
+          </label>
+          <datalist id="voice-names">{voices.map((v) => <option key={v} value={v} />)}</datalist>
+          <Button size="sm" variant="soft" disabled={!voice.trim() || !voiceLines.length} onClick={assignVoice}>
+            应用到所选演唱行（{voiceLines.length}）
+          </Button>
+          <Button size="xs" variant="ghost" onClick={() => setVoice('main')}>选用主声部</Button>
+          <span className="text-muted">不同声部可以同时演唱。更改后需重新对齐，歌手分色和和声排版保持不变。</span>
+        </div>}
         {view.mode_notice && <Callout tone="warn">{view.mode_notice}</Callout>}
         {view.capability_warnings.map((w) => <Callout key={w} tone="info">{w}</Callout>)}
 
@@ -95,6 +118,7 @@ export function LinesTable() {
                 <Th className="w-28">{lrc ? '有效句首' : '导入时间'}</Th>
                 <Th>文本</Th>
                 <Th className="w-28">类型</Th>
+                <Th className="w-28">声部</Th>
                 <Th className="w-16">对齐</Th>
                 <Th className="w-24 text-right">操作</Th>
               </tr>
@@ -140,6 +164,10 @@ export function LinesTable() {
                         {Object.entries(KIND_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
                       </Select>
                     </Td>
+                    <Td>{active && <Select aria-label={`第 ${i + 1} 行声部`} className="h-8 text-xs" value={l.voice}
+                      onChange={(e) => patchLine(l.id, { voice: e.target.value })}>
+                      {voices.map((v) => <option key={v} value={v}>{v === 'main' ? '主声部' : v}</option>)}
+                    </Select>}</Td>
                     <Td><Switch checked={l.sing} ariaLabel={`第 ${i + 1} 行参与对齐`} onChange={(v) => patchLine(l.id, { sing: v })} /></Td>
                     <Td className="text-right">
                       <div className="flex justify-end gap-0.5 opacity-60 transition group-hover:opacity-100">

@@ -135,6 +135,8 @@ def merge_lines(doc: LyricsDoc, ids: list[str]) -> LyricsDoc:
     new = doc.model_copy(deep=True)
     parts = new.lines[positions[0]: positions[-1] + 1]
     first = parts[0]
+    if any(p.voice != first.voice for p in parts):
+        raise ValueError("不同声部不能直接合并，请先将所选行设为同一声部")
     text, spaced = first.text, False
     for p in parts[1:]:
         j = _joiner(text, p.text)

@@ -112,6 +112,11 @@ class LineIdsBody(BaseModel):
     line_ids: Optional[list[str]] = None
 
 
+class VoicesBody(BaseModel):
+    line_ids: list[str] = Field(min_length=1)
+    voice: str
+
+
 class KeepVocalBody(BaseModel):
     line_ids: Optional[list[str]] = None
     keep: bool = True
@@ -1164,6 +1169,13 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     def merge(pid: str, body: LineIdsBody):
         h = handle(pid)
         guard(S.merge_lines, h, body.line_ids or [])
+        return view(h)
+
+    @app.post("/api/projects/{pid}/lines/voice")
+    def line_voices(pid: str, body: VoicesBody):
+        h = handle(pid)
+        not_busy(pid)
+        S.set_line_voices(h, body.line_ids, body.voice)
         return view(h)
 
     @app.post("/api/projects/{pid}/lines/keep-vocal")

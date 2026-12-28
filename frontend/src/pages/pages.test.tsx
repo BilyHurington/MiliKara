@@ -436,6 +436,17 @@ describe('interactions', () => {
     await waitFor(() => expect(api.find('POST', '/lyrics/apply')[0]?.body).toEqual({ preview_id: 'pv1' }));
   });
 
+  it('input: assign only selected lines to an independent voice', async () => {
+    seedStore('input');
+    const api = serverLike();
+    renderUI(<InputPage />);
+    await userEvent.click(await screen.findByRole('checkbox', { name: '选择第 1 行' }));
+    await userEvent.click(screen.getByRole('button', { name: /应用到所选演唱行/ }));
+    await waitFor(() => expect(api.find('POST', '/lines/voice')[0]?.body).toEqual({
+      line_ids: [fixturePV().project.lyrics.lines[0].id], voice: '和声',
+    }));
+  });
+
   it('input: selected lines can be marked 不参与分离', async () => {
     seedStore('input');
     const api = serverLike();

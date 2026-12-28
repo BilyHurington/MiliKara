@@ -67,3 +67,22 @@ def test_split_keeps_segments_on_boundary():
     assert [seg.surface for seg in s.lines[1].segments] == ["行目"]
     s2 = split_line(d, "L0001", 2)
     assert s2.lines[0].segments == [] and s2.lines[1].segments == []
+
+
+def test_assign_voice_is_atomic_and_cannot_merge_overlapping_streams(tmp_path):
+    from kara_align import service as S
+    from kara_align.align.calibration import validate_anchors
+
+    h = S.create_dir(tmp_path / "project", "duet", "lrc")
+    h.project.lyrics = d = doc()
+    one, two, three, _ = d.lines
+    two.imported_start_ms = one.imported_start_ms
+    with pytest.raises(S.ServiceError):
+        S.set_line_voices(h, [two.id, "missing"], "合唱")
+    assert two.voice == "main"
+    S.set_line_voices(h, [two.id, three.id], "  合唱 ")
+    assert [l.voice for l in S.open_dir(h.dir).project.lyrics.lines] == ["main", "合唱", "合唱", "main"]
+    assert not validate_anchors(d, h.project.calibration, 30000)
+    with pytest.raises(ValueError, match="不同声部"):
+        merge_lines(d, [one.id, two.id])
+    assert all(l.voice == "合唱" for l in split_line(d, two.id, 1).lines[1:3])

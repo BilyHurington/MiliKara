@@ -799,6 +799,24 @@ def parse_from_song(h: ProjectHandle, platform: str, song_id: str, *, mode: Opti
 # ---------------------------------------------------------------------------
 
 
+def _voice_name(value: str) -> str:
+    name = value.strip()
+    if not name or len(name) > 32 or not name.isprintable():
+        raise ServiceError("声部名称需为 1 到 32 个可显示字符")
+    return name
+
+
+def set_line_voices(h: ProjectHandle, line_ids: list[str], voice: str) -> None:
+    with h.lock:
+        name = _voice_name(voice)
+        lines = [_line(h, lid) for lid in dict.fromkeys(line_ids)]
+        if not lines or not all(line.is_sung for line in lines):
+            raise ServiceError("只能为参与演唱的歌词行设置声部")
+        for line in lines:
+            line.voice = name
+        h.save()
+
+
 def update_line(h: ProjectHandle, line_id: str, **fields: Any) -> None:
     from .lyrics.parse import normalize_text
     from .reading.prepare import prepare_line
@@ -810,6 +828,8 @@ def update_line(h: ProjectHandle, line_id: str, **fields: Any) -> None:
             fields["text"] = normalize_text(str(fields["text"])).replace("\n", " ").strip()
         text_changed = "text" in fields and fields["text"] is not None and fields["text"] != ln.text
         old_text = ln.text
+        if fields.get("voice") is not None:
+            fields["voice"] = _voice_name(fields["voice"])
         for k in ("text", "sing", "kind", "translation", "voice", "keep_vocal"):
             if k in fields and fields[k] is not None:
                 setattr(ln, k, fields[k])
