@@ -1050,3 +1050,44 @@ def test_auto_offset_does_not_silently_accept_an_outlying_first_line(tmp_path, m
     assert sug["shift_ms"] == -500 and not sug["confident"]
     assert "首句" in sug["reason"] and direction + " 500 ms" in sug["reason"]
     assert not h.project.calibration.confirmed
+
+
+def test_failed_replacement_audio_is_retried_even_after_restart(tmp_path, monkeypatch):
+    from kara_align.audio.io import file_sha256
+
+    inputs = []
+    def separate(q, t, *args):
+        inputs.append(q.ws.get(t.project_id).project.asset("original").sha256)
+        return "done"
+
+    monkeypatch.setitem(P.STAGE_FUNCS, "separate", separate)
+    monkeypatch.setitem(P.STAGE_FUNCS, "export", lambda *a: "done")
+    root = tmp_path / "projects"
+    q = P.TaskQueue(S.Workspace(root))
+    bad = _wav(tmp_path / "bad.wav")
+    bad.write_bytes(bad.read_bytes()[:20])
+    try:
+        t = q.add(media=_wav(tmp_path / "s.wav"), filename="song.wav", lyrics="", mode="separate",
+                  audio=bad, audio_filename="song.wav")
+        assert _wait(q, t.id).status == "failed"
+        assert not t.imported_audio_sha256 and t.stage("import").status == "failed"
+    finally:
+        q.shutdown()
+    q = P.TaskQueue(S.Workspace(root))
+    try:
+        t = q.retry(t.id)
+        assert _wait(q, t.id).status == "failed"
+        assert not inputs
+        assert q.media_path(t).exists()
+        replacement = _wav(q.task_audio_path(t), seconds=3)
+        expected = file_sha256(replacement)
+        q.retry(t.id)
+        assert _wait(q, t.id).status == "succeeded", t.error
+        assert inputs == [expected] and t.imported_audio_sha256 == expected
+        assert not replacement.exists()
+        h = q.ws.get(t.project_id)
+        S.add_audio(h, _wav(tmp_path / "changed.wav"), "original")
+        with pytest.raises(S.ServiceError, match="已更换"):
+            P.stage_separate(q, t, AS.load(), CancelToken(), lambda *a: None)
+    finally:
+        q.shutdown()

@@ -45,7 +45,7 @@ from .audio_versions import AudioVersion
 from .interfaces import CancelToken, Cancelled
 from .models import KaraokeStyle, _Base, new_id, utcnow
 from .project.jobs import run_heavy
-from .project.store import atomic_write_text, timestamped
+from .project.store import ProjectError, atomic_write_text, timestamped
 
 try:  # an exclusive lock on the queue's folder: flock on POSIX, msvcrt.locking on Windows
     import fcntl
@@ -166,6 +166,7 @@ class PipelineTask(_Base):
     background_filename: str = ""
     # 只分离人声模式：可选的独立音源（音质更好），代替视频内嵌音轨做分离
     audio_filename: str = ""
+    imported_audio_sha256: str = ""  # final source after successful import, including any replacement
     lyrics_kind: Literal["link", "text"] = "text"
     lyrics_input: str = ""
     status: TaskStatus = "queued"
@@ -761,10 +762,12 @@ class TaskQueue:
                 log.exception("task queue worker error")
                 time.sleep(1.0)
 
-    def _save_during(self, task: PipelineTask) -> None:
+    def _save_during(self, task: PipelineTask) -> bool:
         """Save while a task runs; a failure to write is shown on that task."""
-        if not self._save() and self.save_error:
+        saved = self._save()
+        if not saved and self.save_error:
             _warn(task, f"任务状态无法写入磁盘（{self.save_error}）；服务重启后这个任务可能需要重新添加")
+        return saved
 
     def _run(self, task: PipelineTask, token: CancelToken, keys: Optional[tuple[str, ...]], *,
              done_status: TaskStatus) -> None:
@@ -880,11 +883,12 @@ def run_task(q: TaskQueue, task: PipelineTask, cancel: CancelToken, keys: Option
             cfg.ai = cfg.ai.model_copy(update={"enabled": cfg.ai.enabled and pr.ai_readings})
     last_save = [0.0]
 
-    def save(force: bool = False) -> None:
+    def save(force: bool = False) -> bool:
         now = time.time()
         if force or now - last_save[0] > 1.0:
             last_save[0] = now
-            q._save_during(task)
+            return q._save_during(task)
+        return False
 
     def overall() -> None:
         total = sum(_WEIGHT.get(s.key, 0.05) for s in task.stages) or 1.0  # 只分离人声的任务只有其中几个阶段
@@ -922,7 +926,9 @@ def run_task(q: TaskQueue, task: PipelineTask, cancel: CancelToken, keys: Option
         st.message = "未完成，已跳过" if st.failed_soft else \
             (outcome if isinstance(outcome, str) and outcome not in ("skipped", "done") else "")
         overall()
-        save(True)
+        # A restart can replay both uploads until the completed import is durable.
+        if save(True) and key == "import":
+            shutil.rmtree(q.dir / task.id, ignore_errors=True)
 
 
 def _handle(q: TaskQueue, task: PipelineTask) -> "S.ProjectHandle":
@@ -949,10 +955,18 @@ def stage_import(q, task, cfg, cancel, progress):
     if task.project_id:
         try:
             h = q.ws.get(task.project_id)
-            if h.project.asset("original") is not None:
-                return "done"
-        except Exception:
+        except (S.ServiceError, ProjectError):
             task.project_id = None
+        else:
+            original = h.project.asset("original")
+            if original is not None and original.sha256 == task.imported_audio_sha256:
+                return "done"
+            # Older versions could clean up just before persisting the completed stage.
+            if original is not None and not q.media_path(task).exists() and not task.imported_audio_sha256:
+                _check_separation_source(h, task)
+                apply_task_style(h, task)
+                task.imported_audio_sha256 = original.sha256
+                return "done"
     src = q.media_path(task)
     if not src.exists():
         raise S.ServiceError("上传的文件已不存在，请重新添加任务")
@@ -970,7 +984,7 @@ def stage_import(q, task, cfg, cancel, progress):
 
     with open(src, "rb") as f:
         validate_upload(src.name, f.read(64), src.stat().st_size, 8 * 1024**3)
-    S.add_media(h, src, "original", filename=task.media_filename)
+    asset = S.add_media(h, src, "original", filename=task.media_filename)
     sep_audio = q.task_audio_path(task)
     if sep_audio is not None:
         # 只分离人声模式的独立音源：作为原曲（分离的输入），视频仍只出画面
@@ -987,8 +1001,7 @@ def stage_import(q, task, cfg, cancel, progress):
             h.project.mode = task.mode
         h.save()
     apply_task_style(h, task)
-    # the project keeps its own copy: drop the staged upload (a retry reads the project's assets)
-    shutil.rmtree(q.dir / task.id, ignore_errors=True)
+    task.imported_audio_sha256 = asset.sha256
     return "done"
 
 
@@ -1113,11 +1126,25 @@ def stage_readings(q, task, cfg, cancel, progress):
     return f"更新 {len(applied)} 行"
 
 
+def _check_separation_source(h, task: PipelineTask) -> None:
+    if not task.audio_filename:
+        return
+    original = h.project.asset("original")
+    if original is not None:
+        if task.imported_audio_sha256:
+            if original.sha256 == task.imported_audio_sha256:
+                return
+        elif f"只分离人声：用独立音源 {task.audio_filename} 代替视频音轨做分离" in original.source.notes:
+            return  # legacy completed imports
+    raise S.ServiceError("独立分离音源未导入或已更换，请重新添加任务")
+
+
 def stage_separate(q, task, cfg, cancel, progress):
     h = _handle(q, task)
     if task.mode == "separate":
         # 只分离人声：分离就是任务本身，不跳过、失败即失败
-        if h.project.asset("vocals") is not None and h.project.asset("instrumental") is not None:
+        _check_separation_source(h, task)
+        if _stems_match(h):
             return "已有分轨"
         from .audio.separation import ensure_available
 
@@ -1378,6 +1405,7 @@ def apply_karaoke_settings(h: "S.ProjectHandle", simple: "app_settings.SimpleSet
 def stage_export(q, task, cfg, cancel, progress):
     h = _handle(q, task)
     if task.mode == "separate":
+        _check_separation_source(h, task)
         # 只分离人声：原视频画面 + 分离出的伴奏，不烧字幕（无视频时导出伴奏音频）
         out = run_heavy(lambda: S.offvocal_video(h, cancel=cancel, progress=progress),
                         lambda m: progress(0.0, m), cancel, holder=_holder(task, "合成伴奏"))
