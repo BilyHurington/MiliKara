@@ -423,10 +423,10 @@ def test_check_residuals_follow_every_shift_change(tmp_path):
 
 def test_blank_line_folds_into_previous_line_end():
     doc = parse_lyrics_text("[00:01.00]きみと\nあるいた\n[00:05.00]\n[00:20.00]みち", mode="lrc").doc
-    # LRC 模式：无时间的「あるいた」被忽略；空时间标记并入「きみと」的结束
-    assert [ln.text for ln in doc.lines] == ["きみと", "みち"]
+    # An untimed continuation inherits the end marker and its group's calibration.
+    assert [ln.text for ln in doc.lines] == ["きみと", "あるいた", "みち"]
     ends = C.effective_line_ends(doc, Calibration(user_shift_ms=100))
-    assert ends == {doc.lines[0].id: 5100}
+    assert ends == {doc.lines[1].id: 5100}
 
 
 # --- A-L4 adopting lines updates the issues -------------------------------------------------------

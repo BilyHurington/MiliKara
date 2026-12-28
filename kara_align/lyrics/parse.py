@@ -323,14 +323,16 @@ def _fold_blank_ends(lines: list[Line]) -> tuple[list[Line], int]:
     and the blank line itself is dropped, so the line list has only real lines.  A timed
     non-sung line in between closes the group, exactly as the alignment's end hints do."""
     out: list[Line] = []
+    group_start: Optional[int] = None
     last: Optional[Line] = None  # last sung line of the still-open group
     folded = 0
     for ln in lines:
         if ln.kind == "blank" and ln.imported_start_ms is not None:
             if last is not None and last.imported_end_ms is None \
-                    and last.imported_start_ms is not None \
-                    and ln.imported_start_ms > last.imported_start_ms:
+                    and group_start is not None \
+                    and ln.imported_start_ms > group_start:
                 last.imported_end_ms = ln.imported_start_ms
+            group_start = last = None
             folded += 1
             continue
         if ln.kind == "blank":
@@ -338,9 +340,11 @@ def _fold_blank_ends(lines: list[Line]) -> tuple[list[Line], int]:
             continue
         out.append(ln)
         if ln.is_sung:
+            if ln.imported_start_ms is not None:
+                group_start = ln.imported_start_ms
             last = ln
         elif ln.imported_start_ms is not None:
-            last = None  # a timed non-sung line closes the group
+            group_start = last = None  # a timed non-sung line closes the group
     for i, ln in enumerate(out):
         ln.id = f"L{i + 1:04d}"  # ids are derived from the output position
     return out, folded
