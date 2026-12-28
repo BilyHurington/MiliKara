@@ -40,3 +40,34 @@ def test_percentage_is_timed_separately_from_number_and_punctuation(text):
     assert "".join(c.base_text for c in chunks) == text
     assert chunks[1].base[0].start == 500 and chunks[1].base[0].end == 1000
     assert chunks[1].ruby_text == "パーセント"
+
+
+@pytest.mark.parametrize("lang, text, expected", [
+    ("zh", "45%", "bai fen zhi si shi wu"),
+    ("yue", "４５％", "baak fan zi sei sap ng"),
+    ("en", "45%", "forty five percent"),
+    ("en", "120.5%", "one hundred twenty point five percent"),
+    ("zh", "101", "yi bai ling yi"),
+])
+def test_numeric_reading_order_matches_language(lang, text, expected):
+    from kara_align.reading.prepare import rule_segments_for
+
+    segments = rule_segments_for(text, lang)
+    assert "".join(s.surface for s in segments) == text
+    assert [u.reading for s in segments for u in s.units] == expected.split()
+
+
+def test_symbols_can_be_sung_or_silent_across_rule_refresh():
+    from kara_align.models import Line
+    from kara_align.reading.prepare import prepare_line, set_segment_reading
+
+    line = prepare_line(Line(text="45% + 愛"), "ja")
+    percent = next(s for s in line.segments if s.surface == "%")
+    plus = next(s for s in line.segments if s.surface == "+")
+    set_segment_reading(line, percent.id, "")
+    set_segment_reading(line, plus.id, "plus")
+    prepare_line(line, "ja")
+    assert percent.confirmed and not percent.units
+    assert plus.lang == "en" and plus.units[0].reading == "plus"
+    assert "".join(s.surface for s in line.segments) == line.text
+    assert percent in line.segments and plus in line.segments

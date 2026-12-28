@@ -62,7 +62,8 @@ def segments_with(text: str, lang: str, reader: HanziReader) -> list[Segment]:
             else:
                 segs.append(Segment(surface=run, reading=None, lang=lang, units=[],  # type: ignore[arg-type]
                                     reading_source="none"))
-    return segs
+    from .numbers import split_readable_symbols
+    return split_readable_symbols(segs, lang)
 
 
 def rule_segments(text: str) -> list[Segment]:

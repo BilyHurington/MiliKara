@@ -99,6 +99,9 @@ def _refresh_unprotected(line: Line, lang_hint: Optional[str]) -> None:
         if _is_protected(seg) or seg.reading_source not in ("rule", "none"):
             out.append(seg)
             continue
+        if seg.surface in ("%", "％", ".", "．") and seg.units and seg.lang == lang:
+            out.append(seg)  # the preceding number supplied the reading context
+            continue
         fresh = rule_segments_for(seg.surface, seg.lang if seg.lang in READING_LANGS else lang)
         _reuse_ids([seg], fresh)
         out.extend(fresh)
@@ -330,6 +333,18 @@ def set_segment_reading(line: Line, segment_id: str, reading: str, units: Option
     if seg is None:
         raise KeyError(segment_id)
     raw_reading = reading.strip()
+    sign = bool(re.fullmatch(r"[0-9０-９%％+＋=＝&＆@＠#＃×÷±∞℃°♪♫★♥♡.．]+", seg.surface.strip()))
+    if not raw_reading and sign and source == "manual":
+        seg.units, seg.reading, seg.ruby_text = [], None, None
+        seg.katakana = seg.uncertain = seg.hidden = False
+        seg.reading_source, seg.confirmed = "manual", True
+        return seg
+    if sign and not is_kana_text(raw_reading):
+        if not re.fullmatch(r"[A-Za-züÜ]+(?: +[A-Za-züÜ]+)*", raw_reading):
+            raise ValueError("数字或符号的读音请填假名、英文字母、拼音或粤拼")
+        parts = raw_reading.lower().split()
+        raw_reading = "".join(parts)
+        units = [u.lower() for u in units] if units else parts
     is_kana_in = is_kana_text(raw_reading)
     if is_kana_in:
         preserve = not is_kana_text(seg.surface.strip())
@@ -339,7 +354,7 @@ def set_segment_reading(line: Line, segment_id: str, reading: str, units: Option
         seg.lang = "ja"
         seg.reading = hira
         seg.katakana = katakana
-    elif has_latin(seg.surface):
+    elif has_latin(seg.surface) or (sign and seg.lang not in ("zh", "yue")):
         lower = raw_reading.lower()
         new_units = units_from_spec(lower, units, "en")
         seg.lang = "en"

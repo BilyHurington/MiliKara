@@ -28,4 +28,5 @@ def rule_segments(text: str) -> list[Segment]:
                                 reading_source="rule"))
         else:
             segs.append(Segment(surface=run, reading=None, lang="en", units=[], reading_source="none"))
-    return segs
+    from .numbers import split_readable_symbols
+    return split_readable_symbols(segs, "en")

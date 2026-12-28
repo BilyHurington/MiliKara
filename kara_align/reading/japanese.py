@@ -384,8 +384,12 @@ def rule_segments(text: str) -> list[Segment]:
     # A percentage sign following a number carries sung morae of its own.
     # Keep adjoining punctuation out of its timing box, including full-width forms.
     out: list[Segment] = []
-    for seg in segs:
-        if (not seg.units and seg.surface.startswith(("%", "％")) and out
+    for i, seg in enumerate(segs):
+        if (seg.surface in (".", "．") and out and out[-1].surface.isdigit()
+                and i + 1 < len(segs) and segs[i + 1].surface.isdigit()):
+            out.append(Segment(surface=seg.surface, reading="てん", units=reading_units("てん"),
+                               reading_source="rule", uncertain=True))
+        elif (not seg.units and seg.surface.startswith(("%", "％")) and out
                 and out[-1].surface[-1:].isdigit()):
             out.append(Segment(surface=seg.surface[0], reading="ぱーせんと", lang="ja",
                                units=reading_units("パーセント", preserve_ruby=True),
@@ -394,7 +398,8 @@ def rule_segments(text: str) -> list[Segment]:
                 _punct(out, seg.surface[1:])
         else:
             out.append(seg)
-    return fold_bracket_readings(out)
+    from .numbers import split_readable_symbols
+    return split_readable_symbols(fold_bracket_readings(out), "ja")
 
 
 # a bracketed all-kana note right after a kanji or Western word: the lyric book's own reading

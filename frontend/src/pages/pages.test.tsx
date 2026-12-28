@@ -545,6 +545,25 @@ describe('interactions', () => {
     }));
   });
 
+  it('lets a symbol receive its own singing time or remain silent', async () => {
+    localStorage.removeItem('kara.enhanceTab');
+    const pv = fixturePV();
+    const line = pv.project.lyrics.lines.find(l => l.segments.some(s => s.surface === '君'))!;
+    line.text = '%';
+    line.segments = [{ ...line.segments[0], surface: '%', reading: null, reading_source: 'none', units: [] }];
+    seedStore('enhance', pv);
+    const api = serverLike();
+    renderUI(<EnhancePage />);
+    await userEvent.click(await screen.findByRole('button', { name: /^%/ }));
+    const editor = within(await screen.findByRole('dialog', { name: /修改读音：%/ }));
+    fireEvent.change(editor.getByRole('textbox', { name: /^读音/ }), { target: { value: 'パーセント' } });
+    expect(editor.getByRole('button', { name: '保存' })).toBeEnabled();
+    const mute = editor.getByRole('switch', { name: '仅显示原文，不参与演唱' });
+    await userEvent.click(mute);
+    await userEvent.click(editor.getByRole('button', { name: '保存' }));
+    expect(api.find('PUT', '/segments/')[0].body).toMatchObject({ reading: '', units: null, apply_same: false });
+  });
+
   it('splits a kanji word, validates both readings and submits them together', async () => {
     localStorage.removeItem('kara.enhanceTab');
     const pv = fixturePV();

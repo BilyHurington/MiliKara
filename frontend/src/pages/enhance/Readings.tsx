@@ -40,7 +40,7 @@ const LANGS: { value: string; label: string }[] = [
 ];
 /** Words (letters, digits) still without a reading: shown as chips too, so they can be given one;
  *  punctuation and spaces stay plain text. */
-const readable = (s: Segment) => !s.hidden && (s.units.length > 0 || /[\p{L}\p{N}]/u.test(s.surface));
+const readable = (s: Segment) => !s.hidden && (s.units.length > 0 || /[\p{L}\p{N}%％+＋=＝&＆@＠#＃×÷±∞℃°♪♫★♥♡]/u.test(s.surface));
 /** A reading unit as the lyrics write it (keeps mixed/katakana such as ちょうカワイイ). */
 const shownUnit = (seg: Segment, u: Unit) => u.ruby || (seg.katakana ? toKatakana(u.reading) : u.reading);
 const shownReading = (seg: Segment) =>
@@ -273,7 +273,7 @@ function SegmentChip({ seg, onClick }: { seg: Segment; onClick: () => void }) {
         <span className="flex justify-center divide-x divide-line-strong/60 border-t border-line/70 pt-0.5">
           {seg.units.length ? seg.units.map((u) => (
             <span key={u.id} className="px-1 text-[11px] leading-4 text-muted">{shownUnit(seg, u)}</span>
-          )) : <span className="px-1 text-[11px] leading-4 font-bold text-warn" aria-label="没有读音">？</span>}
+          )) : seg.reading_source === 'manual' ? <span className="text-xs text-muted">不唱</span> : <span className="px-1 text-[11px] leading-4 font-bold text-warn" aria-label="没有读音">？</span>}
         </span>
         {seg.ruby_text && (
           <span className="border-t border-dashed border-accent/40 px-1 text-[10px] leading-4 font-medium text-accent">
@@ -315,6 +315,8 @@ function splitUnits(text: string): string[] {
 function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; onClose: () => void }) {
   const project = useProject()!;
   const isLatinWord = hasLatin(seg.surface);
+  const sign = /^[0-9０-９%％+＋=＝&＆@＠#＃×÷±∞℃°♪♫★♥♡.．]+$/u.test(seg.surface.trim());
+  const [silent, setSilent] = useState(sign && !seg.units.length && seg.reading_source === 'manual');
   const [reading, setReading] = useState(shownReading(seg));
   const [units, setUnits] = useState(seg.units.map((u) => shownUnit(seg, u)).join(' / '));
   const [confirm, setConfirm] = useState(true);
@@ -336,7 +338,8 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
   const [applySame, setApplySame] = useState(false);
   const unitList = splitUnits(units);
   const joined = unitList.join('');
-  const mismatch = unitList.length > 0 && reading.trim() !== '' && toHiragana(joined) !== toHiragana(reading.trim());
+  const normalized = (v: string) => toHiragana(sign ? v.replace(/\s+/g, '').toLowerCase() : v);
+  const mismatch = unitList.length > 0 && reading.trim() !== '' && normalized(joined) !== normalized(reading.trim());
   const kanaReading = isKanaText(reading.trim());
 
   const pick = (cand: string) => {
@@ -354,17 +357,18 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
     setBusy(true);
     try {
       const pv = await api.put<ProjectView & { updated_same?: number }>(ppath(`/lines/${line.id}/segments/${seg.id}`), {
-        reading: reading.trim(),
-        units: unitList.length ? unitList : null,
+        reading: silent ? '' : reading.trim(),
+        units: !silent && unitList.length ? unitList : null,
         confirm,
         ruby,
         ruby_script: rubyScript,
         ruby_text: rubyText.trim(),
         align_mode: isLatinWord && kanaReading ? alignMode : undefined,
-        apply_same: applySame && sameCount > 0,
+        apply_same: !silent && applySame && sameCount > 0,
       });
       setPV(pv);
-      toast('ok', `已更新「${seg.surface}」`, `${reading.trim()}${confirm ? ' · 已确认' : ''}${applySame && sameCount > 0 ? ` · 另更新 ${pv.updated_same ?? sameCount} 处` : ''}`);
+      if (silent) toast('ok', '保留原文，不参与演唱');
+      else toast('ok', `已更新「${seg.surface}」`, `${reading.trim()}${confirm ? ' · 已确认' : ''}${applySame && sameCount > 0 ? ` · 另更新 ${pv.updated_same ?? sameCount} 处` : ''}`);
       onClose();
     } finally {
       setBusy(false);
@@ -380,12 +384,16 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>取消</Button>
-          <Button variant="primary" loading={busy} disabled={!reading.trim() || mismatch} onClick={save}>保存</Button>
+          <Button variant="primary" loading={busy} disabled={!silent && (!reading.trim() || mismatch)} onClick={save}>保存</Button>
         </>
       }
     >
       <div className="space-y-4">
-        <Field label="读音（用于声学对齐）" hint={isLatinWord
+        {sign && <Switch checked={silent} onChange={setSilent} label="仅显示原文，不参与演唱" />}
+        {!silent && <>
+        <Field label="读音（用于声学对齐）" hint={sign
+          ? '填写实际唱法，如 パーセント、forty five、bai fen zhi si shi wu。空格可分隔西文或拼音单元，保存后重新对齐即可逐个调整时间。'
+          : isLatinWord
           ? '西文词可填片假名/平假名（如 マジカ、エトワール）按日语拍对齐，或保留西文原词按西文拼写对齐'
           : seg.lang === 'ja'
             ? '写实际发音，例如助词 は → わ。常用平假名；当て字或特殊唱法写片假名（如 宿敵 → ライバル、ちょうカワイイ），字幕默认照原样显示'
@@ -460,6 +468,7 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
           </>
         )}
         <p className="text-xs text-subtle">单元分组改变时会生成新的单元 ID，旧的人工时间不会被误绑到新单元上。</p>
+        </>}
       </div>
     </Dialog>
   );
