@@ -126,17 +126,21 @@ class TaskProcessing(_Base):
     ai_model: str = ""
     ai_readings: bool = True
     separate: bool = True
-    separation_preset: str = "melband-roformer"
+    separation_preset: str = "karaoke-roformer"
     separation_device: Literal["auto", "cpu"] = "auto"
     # LRC offset: "manual" = the user marks the first line right after adding; "auto" = detected from a
     # trial alignment after separation (asks only when unsure)
     calibration: Literal["manual", "auto"] = "manual"
 
 
-def task_stages(calibration: str) -> list[Stage]:
+def task_stages(calibration: str, mode: str = "lrc") -> list[Stage]:
     """A new task's stages, in the order they run: the automatic offset needs the separated vocals,
-    so it comes after separation instead of right after the lyrics."""
+    so it comes after separation instead of right after the lyrics.  只分离人声（"separate"）的任务
+    没有歌词、对齐和字幕：导入 → 人声分离 → 合成伴奏视频。"""
     order = [(k, label) for k, label, _ in STAGES]
+    if mode == "separate":
+        return [Stage(key=k, label="合成伴奏视频" if k == "export" else label)
+                for k, label in order if k in ("import", "separate", "export")]
     if calibration == "auto":
         cal = next(x for x in order if x[0] == "calibrate")
         order.remove(cal)
@@ -149,10 +153,12 @@ class PipelineTask(_Base):
     created: str = Field(default_factory=utcnow)
     finished: Optional[str] = None
     name: str = ""
-    mode: Literal["plain", "lrc"] = "lrc"
+    mode: Literal["plain", "lrc", "separate"] = "lrc"
     media_filename: str = ""
     # a picture / video (looped) shown behind the subtitles instead of the media's own picture
     background_filename: str = ""
+    # 只分离人声模式：可选的独立音源（音质更好），代替视频内嵌音轨做分离
+    audio_filename: str = ""
     lyrics_kind: Literal["link", "text"] = "text"
     lyrics_input: str = ""
     status: TaskStatus = "queued"
@@ -352,6 +358,10 @@ class TaskQueue:
     def background_path(self, task: PipelineTask) -> Optional[Path]:
         return self.dir / task.id / "background" / task.background_filename if task.background_filename else None
 
+    def task_audio_path(self, task: PipelineTask) -> Optional[Path]:
+        """只分离人声模式上传的独立音源（可选）。"""
+        return self.dir / task.id / "audio" / task.audio_filename if task.audio_filename else None
+
     # ---- public API
     def list(self) -> list[dict]:
         self._refresh()
@@ -392,26 +402,43 @@ class TaskQueue:
 
     def add(self, *, media: Path, filename: str, lyrics: str, mode: str, name: str = "",
             style: Optional[dict] = None, background: Optional[Path] = None,
-            background_filename: str = "") -> PipelineTask:
+            background_filename: str = "", audio: Optional[Path] = None,
+            audio_filename: str = "") -> PipelineTask:
         """``style``: the task's subtitle choices (TaskStyleOptions); None = the last ones used.
         ``background``: a picture or a video (looped) to show behind the subtitles (the media is then
-        usually just the song's audio); checked here, before the task is added."""
+        usually just the song's audio); checked here, before the task is added.
+        ``audio`` (只分离人声模式, optional): a separate audio source to run the separation on
+        instead of the video's own track."""
         self._require_owner()
         lyrics = lyrics.strip()
-        if not lyrics:
+        if mode not in ("plain", "lrc", "separate"):
+            raise S.ServiceError("模式只能是 plain、lrc 或 separate")
+        if not lyrics and mode != "separate":
             raise S.ServiceError("请粘贴音乐链接或歌词")
-        if mode not in ("plain", "lrc"):
-            raise S.ServiceError("模式只能是 plain 或 lrc")
         cfg = app_settings.load()
-        try:
-            opts = app_settings.TaskStyleOptions.model_validate(style) if style is not None else cfg.simple.task_style
-        except Exception as e:
-            raise S.ServiceError(f"字幕样式选项无效：{e}") from e
-        karaoke, label, colors = resolve_task_style(cfg.simple, opts)
-        video = TaskVideo(auto_export=cfg.simple.auto_export, video_audio=opts.video_audio or cfg.simple.video_audio,
-                          vocal_keep_pct=cfg.simple.vocal_keep_pct if opts.vocal_keep_pct is None else opts.vocal_keep_pct,
-                          quality=cfg.simple.quality)
-        karaoke.output.vocal_keep_pct = video.vocal_keep_pct
+        if mode == "separate":
+            # 只做分离：没有字幕样式；导出固定为原视频画面 + 伴奏
+            karaoke, label, colors = None, "", []
+            video = TaskVideo(auto_export=True, video_audio=["instrumental"])
+        else:
+            try:
+                opts = app_settings.TaskStyleOptions.model_validate(style) if style is not None else cfg.simple.task_style
+            except Exception as e:
+                raise S.ServiceError(f"字幕样式选项无效：{e}") from e
+            karaoke, label, colors = resolve_task_style(cfg.simple, opts)
+            video = TaskVideo(auto_export=cfg.simple.auto_export, video_audio=opts.video_audio or cfg.simple.video_audio,
+                              vocal_keep_pct=cfg.simple.vocal_keep_pct if opts.vocal_keep_pct is None else opts.vocal_keep_pct,
+                              quality=cfg.simple.quality)
+            karaoke.output.vocal_keep_pct = video.vocal_keep_pct
+        if audio is not None and mode != "separate":
+            raise S.ServiceError("只有只分离人声模式可以上传独立的分离音源")
+        if background is not None and mode == "separate":
+            raise S.ServiceError("只分离人声模式不需要背景（输出沿用原视频画面）")
+        au_name = ""
+        if audio is not None:
+            au_name = Path(audio_filename or Path(audio).name).name
+            if au_name in ("", ".", ".."):
+                au_name = "audio" + Path(audio).suffix
         safe = Path(filename).name
         if safe in ("", ".", ".."):
             safe = "media"
@@ -429,15 +456,17 @@ class TaskQueue:
             except BackgroundError as e:
                 raise S.ServiceError(str(e)) from e
         t = PipelineTask(name=name.strip(), mode=mode, media_filename=safe, background_filename=bg_name,  # type: ignore[arg-type]
+                         audio_filename=au_name,
                          lyrics_kind="link" if is_music_link(lyrics) else "text", lyrics_input=lyrics,
-                         stages=task_stages(cfg.simple.calibration),
+                         stages=task_stages(cfg.simple.calibration, mode),
                          karaoke=karaoke, video=video, style_label=label, style_colors=colors,
                          processing=TaskProcessing(ai_provider=cfg.ai.provider, ai_model=cfg.ai.model,
-                                                   ai_readings=cfg.ai.enabled, separate=cfg.simple.separate,
+                                                   ai_readings=cfg.ai.enabled and mode != "separate",
+                                                   separate=True if mode == "separate" else cfg.simple.separate,
                                                    separation_preset=cfg.simple.separation_preset,
                                                    separation_device=cfg.simple.separation_device,
                                                    calibration=cfg.simple.calibration))
-        if style is not None:  # the next task starts from these choices
+        if style is not None and mode != "separate":  # the next task starts from these choices
             app_settings.update({"simple": {"task_style": opts.model_dump(mode="json")}})
         if not t.name and t.lyrics_kind == "text":
             t.name = Path(safe).stem
@@ -445,6 +474,9 @@ class TaskQueue:
         dest = self.dir / t.id
         dest.mkdir(parents=True, exist_ok=True)
         shutil.move(str(media), dest / safe)
+        if audio is not None:
+            (dest / "audio").mkdir(exist_ok=True)  # its own folder: the names may be the same
+            shutil.move(str(audio), dest / "audio" / au_name)
         if background is not None:
             (dest / "background").mkdir(exist_ok=True)  # its own folder: the names may be the same
             shutil.move(str(background), dest / "background" / bg_name)
@@ -812,8 +844,9 @@ def run_task(q: TaskQueue, task: PipelineTask, cancel: CancelToken, keys: Option
             q._save_during(task)
 
     def overall() -> None:
+        total = sum(_WEIGHT[s.key] for s in task.stages)  # 只分离人声的任务只有其中几个阶段
         done = sum(_WEIGHT[s.key] * (1.0 if s.status in ("done", "skipped") else s.progress) for s in task.stages)
-        task.progress = round(min(0.999, done / sum(_WEIGHT.values())), 4)
+        task.progress = round(min(0.999, done / total), 4)
 
     for st in list(task.stages):  # the task's own order (see task_stages)
         key = st.key
@@ -879,7 +912,8 @@ def stage_import(q, task, cfg, cancel, progress):
     src = q.media_path(task)
     if not src.exists():
         raise S.ServiceError("上传的文件已不存在，请重新添加任务")
-    h = q.ws.get(task.project_id) if task.project_id else q.ws.create(task.name or Path(src).stem, task.mode)
+    h = q.ws.get(task.project_id) if task.project_id else q.ws.create(
+        task.name or Path(src).stem, "plain" if task.mode == "separate" else task.mode)
     task.project_id = h.project.id
     bg = q.background_path(task)
     if bg is not None:
@@ -893,8 +927,20 @@ def stage_import(q, task, cfg, cancel, progress):
     with open(src, "rb") as f:
         validate_upload(src.name, f.read(64), src.stat().st_size, 8 * 1024**3)
     S.add_media(h, src, "original", filename=task.media_filename)
+    sep_audio = q.task_audio_path(task)
+    if sep_audio is not None:
+        # 只分离人声模式的独立音源：作为原曲（分离的输入），视频仍只出画面
+        if not sep_audio.exists():
+            raise S.ServiceError("上传的分离音源已不存在，请重新添加任务")
+        progress(0.4, "读取分离音源")
+        with open(sep_audio, "rb") as f:
+            validate_upload(sep_audio.name, f.read(64), sep_audio.stat().st_size, 8 * 1024**3)
+        asset = S.add_audio(h, sep_audio, "original", filename=task.audio_filename)
+        asset.source.notes.append(f"只分离人声：用独立音源 {task.audio_filename} 代替视频音轨做分离")
+        h.save()
     with h.lock:
-        h.project.mode = task.mode
+        if task.mode != "separate":
+            h.project.mode = task.mode
         h.save()
     apply_task_style(h, task)
     # the project keeps its own copy: drop the staged upload (a retry reads the project's assets)
@@ -1025,6 +1071,17 @@ def stage_readings(q, task, cfg, cancel, progress):
 
 def stage_separate(q, task, cfg, cancel, progress):
     h = _handle(q, task)
+    if task.mode == "separate":
+        # 只分离人声：分离就是任务本身，不跳过、失败即失败
+        if h.project.asset("vocals") is not None and h.project.asset("instrumental") is not None:
+            return "已有分轨"
+        from .audio.separation import ensure_available
+
+        ensure_available()
+        run_heavy(lambda: S.run_separation(h, cfg.simple.separation_preset, cancel=cancel, progress=progress,
+                                           device=cfg.simple.separation_device),
+                  lambda m: progress(0.0, m), cancel, holder=_holder(task, "人声分离"))
+        return cfg.simple.separation_preset  # 阶段状态里显示用了哪个模型
     if not cfg.simple.separate:
         return "skipped"
     if _stems_match(h):
@@ -1045,7 +1102,7 @@ def stage_separate(q, task, cfg, cancel, progress):
     except Exception as e:
         _warn(task, f"人声分离失败，使用原曲对齐：{e}")
         return SKIPPED_ON_ERROR
-    return "done"
+    return cfg.simple.separation_preset  # 阶段状态里显示用了哪个模型
 
 
 def _stems_match(h) -> bool:
@@ -1226,6 +1283,18 @@ def apply_karaoke_settings(h: "S.ProjectHandle", simple: "app_settings.SimpleSet
 
 def stage_export(q, task, cfg, cancel, progress):
     h = _handle(q, task)
+    if task.mode == "separate":
+        # 只分离人声：原视频画面 + 分离出的伴奏，不烧字幕（无视频时导出伴奏音频）
+        out = run_heavy(lambda: S.offvocal_video(h, cancel=cancel, progress=progress),
+                        lambda m: progress(0.0, m), cancel, holder=_holder(task, "合成伴奏"))
+        entry = {"filename": out["filename"], "url": export_url(h.project.id, out["filename"]),
+                 "label": "伴奏视频" if out["kind"] == "video" else "伴奏音频"}
+        if out["kind"] == "video":
+            task.outputs["video"] = entry
+            task.outputs["videos"] = [entry]
+        else:
+            task.outputs["audio"] = entry
+        return "done"
     if task.karaoke is not None:  # the task's own style (and any edits made to the project since)
         apply_task_style(h, task)
         video = task.video or TaskVideo()

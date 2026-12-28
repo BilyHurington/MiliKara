@@ -317,7 +317,7 @@ def cmd_export(a) -> None:
     out = S.export(h, a.format, a.result)
     for w in out.warnings:
         print(f"注意: {w}", file=sys.stderr)
-    path = Path(a.out) if a.out else h.dir / "exports" / out.filename
+    path = Path(a.out) if a.out else S.exports_dir(h) / out.filename
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(out.content, encoding="utf-8")
     print(f"已写入 {path}", file=sys.stderr)
@@ -333,15 +333,23 @@ def cmd_mix(a) -> None:
 def cmd_video(a) -> None:
     h = S.open_dir(Path(a.project))
     out = S.export_video(h, {"vocal_keep_pct": a.vocal, "instrumental_pct": a.inst, "master": a.master})
-    _print({"file": str(h.dir / "exports" / out["filename"]), "report": out["report"]})
+    _print({"file": str(S.exports_dir(h) / out["filename"]), "report": out["report"]})
 
 
 def cmd_burn(a) -> None:
     h = S.open_dir(Path(a.project))
+    ranges = None
+    if a.splice_range:
+        ranges = []
+        for s in a.splice_range:
+            parts = s.split("-")
+            if len(parts) != 2:
+                raise SystemExit(f"--splice-range 格式应为 开始-结束（如 1:10-1:35）：{s}")
+            ranges.append((parts[0], parts[1]))
     out = S.karaoke_burn(h, background=a.background, audio=a.audio, quality=a.quality, vocal_keep_pct=a.vocal,
-                         progress=_progress)
+                         splice=a.splice or ranges is not None, splice_ranges=ranges, progress=_progress)
     print(file=sys.stderr)
-    _print({"file": str(h.dir / "exports" / out["filename"]), "warnings": out["warnings"]})
+    _print({"file": str(S.exports_dir(h) / out["filename"]), "warnings": out["warnings"]})
 
 
 def cmd_package(a) -> None:
@@ -617,6 +625,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="mix：降低人声（需要分轨），保留比例见 --vocal，默认用字幕样式中的设置；none：无声")
     p.add_argument("--vocal", type=float, help="--audio mix 时的人声保留 p%%（0–100）")
     p.add_argument("--quality", choices=["standard", "high"], default="standard")
+    p.add_argument("--splice", action="store_true",
+                   help="--audio mix 时，无人声段（前奏/间奏/尾奏）保留原曲：被分离模型一并削掉的二胡等乐器得以保留")
+    p.add_argument("--splice-range", action="append", metavar="开始-结束",
+                   help="手动指定 --splice 保留原曲的时间段（秒数或 m:ss，如 1:10-1:35），可重复；"
+                        "给出后不再按歌词自动检测")
 
     p = add("package", cmd_package, "导出便携项目包")
     p.add_argument("out")

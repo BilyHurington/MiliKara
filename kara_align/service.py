@@ -7,10 +7,13 @@ which operate on a :class:`ProjectHandle` (project + its directory).
 from __future__ import annotations
 
 import copy
+import json
 import os
 import shutil
 import tempfile
 import threading
+import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -21,7 +24,7 @@ import numpy as np
 from .interfaces import CancelToken, Emission
 from .models import (
     AiRoundtrip, AlignConfig, AlignmentResult, AudioAsset, AudioSource, Issue, LineAnchor, LyricsDoc,
-    BackgroundAsset, MixSettings, Project, SourceSnapshot, VideoAsset, new_id, stable_hash,
+    BackgroundAsset, MixSettings, Project, SourceSnapshot, UnitTiming, VideoAsset, new_id, stable_hash,
 )
 from .project import store
 from .project.store import ProjectError
@@ -35,6 +38,14 @@ class ServiceError(ValueError):
 class LrcTimesError(ServiceError):
     """The LRC line times cannot be used for alignment (missing, or anchors outside the audio);
     aligning in plain mode is the way out."""
+
+
+@dataclass(frozen=True)
+class _PitchAnalysis:
+    times_ms: np.ndarray
+    frequencies_hz: np.ndarray
+    source_label: str
+    warnings: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -843,16 +854,21 @@ def set_line_anchor(h: ProjectHandle, line_id: str, abs_ms: Optional[int], hard:
 
 
 def set_segment_reading(h: ProjectHandle, line_id: str, segment_id: str, reading: str,
-                        units: Optional[list[str]] = None, confirm: bool = True, ruby: Optional[str] = None) -> None:
-    from .reading.prepare import set_segment_reading as _set
+                        units: Optional[list[str]] = None, confirm: bool = True, ruby: Optional[str] = None,
+                        apply_same: bool = False) -> int:
+    from .reading.prepare import set_same_surface_readings, set_segment_reading as _set
 
     with h.lock:
         ln = _line(h, line_id)
         try:
-            _set(ln, segment_id, reading, units, source="manual", confirm=confirm, ruby=ruby)
+            seg = _set(ln, segment_id, reading, units, source="manual", confirm=confirm, ruby=ruby)
+            n = set_same_surface_readings(h.project.lyrics, surface=seg.surface, lang=seg.lang,
+                                          reading=reading, units=units, confirm=confirm, ruby=ruby,
+                                          skip_id=segment_id) if apply_same else 0
         except (KeyError, ValueError) as e:
             raise ServiceError(str(e)) from e
         h.save()
+    return n
 
 
 def set_segment_hidden(h: ProjectHandle, line_id: str, segment_id: str, hidden: bool) -> None:
@@ -874,10 +890,12 @@ def set_segment_hidden(h: ProjectHandle, line_id: str, segment_id: str, hidden: 
 
 
 def ai_prompt(h: ProjectHandle, line_ids: Optional[list[str]] = None) -> dict:
+    from . import settings as app_settings
     from .reading.ai import build_prompt
 
     with h.lock:
-        bundle = build_prompt(h.project.lyrics, line_ids, lang=h.project.lyrics.language)
+        bundle = build_prompt(h.project.lyrics, line_ids, lang=h.project.lyrics.language,
+                              lang_hint=app_settings.load().ai.lang_hint)
         h.project.ai_roundtrips.append(bundle.roundtrip)
         h.save()
         return {"prompt": bundle.prompt, "snapshot_id": bundle.snapshot_id, "roundtrip_id": bundle.roundtrip.id}
@@ -1117,6 +1135,49 @@ def export_video(h: ProjectHandle, settings: dict, cancel: Optional[CancelToken]
                         cancel=cancel)
     return {"filename": out.name, "report": {**mix["report"], "video": {"container": out.suffix,
             "audio_offset_s": video.audio_offset_s, "video_codec": video.video_codec, "copied_video": True}}}
+
+
+def offvocal_video(h: ProjectHandle, *, cancel: Optional[CancelToken] = None,
+                   progress: Optional[Callable[[float, str], None]] = None) -> dict:
+    """只分离人声模式的产物：原视频画面 + 分离出的伴奏，不烧字幕（与 export_video 不同，这里
+    不要求原曲来自该视频——分离可能用的是上传的独立音源）。没有视频时导出伴奏音频（m4a）。"""
+    import subprocess
+    import tempfile
+
+    from .audio.io import ffmpeg_path
+    from .audio.video import mux_audio
+
+    inst = h.project.asset("instrumental")
+    if inst is None:
+        raise ServiceError("请先进行人声分离")
+    if progress:
+        progress(0.1, "读取伴奏")
+    stem = _export_stem(h)
+    video = h.project.video
+    if video is not None:
+        vpath = store.asset_abspath(h.dir, video.path)
+        if vpath is None or not vpath.exists():
+            raise ServiceError("视频文件缺失，请重新上传视频")
+        named = export_path(h, f"{stem}-offvocal", video.container or ".mp4")
+        base = named.with_name(named.name[: -len(video.container or ".mp4")])
+        out = mux_audio(vpath, asset_path(h, inst), base, offset_s=video.audio_offset_s,
+                        container=video.container, cancel=cancel)
+        return {"kind": "video", "filename": out.name}
+    with tempfile.TemporaryDirectory() as td:
+        part = Path(td) / "offvocal.m4a"
+        out = export_path(h, f"{stem}-offvocal", ".m4a")
+        proc = subprocess.run(
+            [ffmpeg_path(), "-y", "-v", "error", "-i", str(asset_path(h, inst)),
+             "-vn", "-c:a", "aac", "-b:a", "192k", str(part)],
+            capture_output=True, text=True)
+        if cancel is not None:
+            cancel.check()
+        if proc.returncode != 0 or not part.exists():
+            raise ServiceError(f"伴奏音频导出失败：{(proc.stderr or '').strip()[:200]}")
+        shutil.move(str(part), out)
+    if progress:
+        progress(1.0, "完成")
+    return {"kind": "audio", "filename": out.name}
 
 
 # ---------------------------------------------------------------------------
@@ -1605,7 +1666,8 @@ def karaoke_ass(h: ProjectHandle, style: Optional[dict] = None, *, for_video: bo
     return text, warnings
 
 
-def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, background: str = "auto") -> bytes:
+def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, background: str = "auto",
+                    trim_background_start: bool = False) -> bytes:
     try:
         t_ms = int(t_ms)
     except (TypeError, ValueError, OverflowError):
@@ -1615,6 +1677,8 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
         raise ServiceError("字幕样式必须是对象")
     if background not in ("auto", "black"):
         raise ServiceError("background 只能是 auto 或 black")
+    if not isinstance(trim_background_start, bool):
+        raise ServiceError("trim_background_start 必须是布尔值")
     ensure_upright_video(h)
     from .karaoke.ass import build_ass, resolution
     from .karaoke.render import preview_png
@@ -1634,17 +1698,96 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
         off = h.project.video.audio_offset_s if video else 0.0
         bg_arg = (auto, "image", None) if auto is not None else (
             (bg[1], bg[0].kind, bg[0].duration_ms) if bg else None)
-        return preview_png(text, int(t_ms), size, video=video, audio_offset_s=off, background=bg_arg)
+        bg_offset = 0.5 if trim_background_start and bg is not None and bg[0].kind == "video" else 0.0
+        return preview_png(text, int(t_ms), size, video=video, audio_offset_s=off, background=bg_arg,
+                           background_offset_s=bg_offset)
+
+
+def _trim_gaps_by_vocals(h: ProjectHandle, gaps: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """Cross-check candidate vocal-free gaps against the vocals stem (a high held note the
+    aligner ended early looks like an interlude).  No / stale stems: gaps pass through."""
+    from .audio.io import load_audio
+    from .audio.splice import trim_audible_gaps
+
+    v = h.project.asset("vocals")
+    if not gaps or v is None or not stems_current(h.project):
+        return gaps, []
+    try:
+        samples, sr = load_audio(asset_path(h, v), mono=True)
+    except Exception:
+        return gaps, []  # a stem that cannot be read must not block the burn
+    return trim_audible_gaps(gaps, samples, sr)
+
+
+def karaoke_splice_gaps(h: ProjectHandle) -> dict:
+    """The auto-detected vocal-free stretches the burn's splice would use: ``gaps``
+    (``[{start, end, label}]``, seconds + ``m:ss–m:ss``; the manual editor starts from these)
+    and ``rejected`` (same shape): stretches that looked vocal-free from the lyrics but still
+    have singing in the vocals stem, so they are left to the separated instrumental."""
+    from .audio.splice import fmt_gap, vocal_free_gaps
+
+    r, _ = _karaoke_inputs(h, None)
+    orig = h.project.asset("original") or h.project.asset("instrumental")
+    if orig is None:
+        raise ServiceError("请先上传原曲")
+    total_s = orig.duration_ms / 1000.0
+    gaps, rejected = _trim_gaps_by_vocals(h, vocal_free_gaps(r.lines, total_s))
+    entry = lambda a, b: {"start": round(a, 3), "end": round(b, 3), "label": fmt_gap(a, b)}
+    return {"gaps": [entry(a, b) for a, b in gaps], "rejected": [entry(a, b) for a, b in rejected]}
+
+
+def _analyze_karaoke_pitch(h: ProjectHandle, *, cancel: Optional[CancelToken] = None,
+                           progress: Optional[Callable[[float, str], None]] = None) -> _PitchAnalysis:
+    from .audio.io import load_audio
+    from .audio.pitch import estimate_pitch_track
+
+    original = h.project.asset("original")
+    if original is None:
+        raise ServiceError("请先上传原曲")
+    vocal = h.project.asset("vocals")
+    warnings: list[str] = []
+    if vocal is not None and vocal.source.parent_sha256 in (None, original.sha256):
+        source, source_label = vocal, "人声分轨"
+    else:
+        source, source_label = original, "原曲（可能误判）"
+        warnings.append("没有可用的当前人声分轨，音高分析改用原曲；伴奏或和声可能造成误判")
+
+    if progress is not None:
+        progress(0.0, "正在解码并分析音高")
+    samples, sample_rate = load_audio(asset_path(h, source), target_sr=22050, mono=True, cancel=cancel)
+
+    def report(fraction: float) -> None:
+        if progress is not None:
+            progress(0.1 * fraction, f"正在分析音高（{int(fraction * 100)}%）")
+
+    track = estimate_pitch_track(samples[0], sample_rate, cancel=cancel, progress=report)
+    origin_ms = source.origin_offset_samples * 1000.0 / source.sample_rate
+    times_ms = track.times_ms + origin_ms
+    if not np.any(track.frequencies_hz > 0):
+        warnings.append("未检测到稳定音高，导出视频中的曲线或音名可能为空")
+    if progress is not None:
+        progress(0.1, "音高分析完成，开始烧录")
+    return _PitchAnalysis(times_ms, track.frequencies_hz, source_label, tuple(warnings))
 
 
 def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "original", quality: str = "standard",
-                 vocal_keep_pct: Optional[float] = None,
+                 vocal_keep_pct: Optional[float] = None, splice: bool = False,
+                 splice_ranges: Optional[Sequence] = None,
+                 pitch_overlay: bool = False, trim_background_start: bool = False,
+                 _pitch_analysis: Optional[_PitchAnalysis] = None,
                  cancel: Optional[CancelToken] = None, progress: Optional[Callable[[float, str], None]] = None) -> dict:
     """Burn the karaoke subtitles into a video (the background, the source video, or black).
 
     ``audio="mix"`` keeps the vocals at ``vocal_keep_pct`` (default: the karaoke
     style's own setting) over the full instrumental; the Export page's mix
-    settings are neither used nor changed.
+    settings are neither used nor changed.  ``splice`` (only for ``audio="mix"``)
+    keeps the original sound where nobody sings – intro, interludes, outro – so
+    instruments the separation took out with the vocals (erhu & co.) survive.
+    With ``splice_ranges`` the stretches are chosen by hand (``[(start, end), …]``,
+    seconds or ``m:ss``) instead of detected from the lyrics; an empty list means
+    the plain instrumental everywhere. ``pitch_overlay`` adds a pitch curve and
+    estimated note names to the video only, preferring current vocals and warning
+    when it must fall back to the original mix.
     """
     ensure_upright_video(h)
     import tempfile
@@ -1652,6 +1795,8 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     from .karaoke.ass import build_ass, resolution
     from .karaoke.render import burn, even_size, frame_size
 
+    if not isinstance(trim_background_start, bool):
+        raise ServiceError("trim_background_start 必须是布尔值")
     r, k = _karaoke_inputs(h, None)
     orig = h.project.asset("original")
     if orig is None:
@@ -1659,11 +1804,20 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     # a background (picture / looped video) comes first, then the song's own video, then black
     bg = _background_file(h) if background != "black" else None
     video = _video_file(h) if background != "black" and bg is None else None
+    bg_offset = 0.5 if trim_background_start and bg is not None and bg[0].kind == "video" else 0.0
     offset_s = h.project.video.audio_offset_s if video else 0.0
     # the frame the subtitles are drawn on: the video as shown (square pixels), both sides even (yuv420p);
     # the ASS is laid out for exactly that frame
     size = even_size(frame_size(video, resolution(h.project)) if video else resolution(h.project))
     text, warnings = build_ass(h.project, r, k, time_offset_ms=offset_s * 1000, size=size)
+    if pitch_overlay:
+        from .karaoke.pitch import append_pitch_overlay
+
+        analysis = _pitch_analysis or _analyze_karaoke_pitch(h, cancel=cancel, progress=progress)
+        warnings.extend(w for w in analysis.warnings if w not in warnings)
+        text = append_pitch_overlay(text, analysis.times_ms, analysis.frequencies_hz, size=size,
+                                    duration_ms=orig.duration_ms, offset_ms=offset_s * 1000,
+                                    source_label=analysis.source_label)
     stem = Path(h.project.video.filename).stem if video and h.project.video.filename else _export_stem(h)
     pct = float(k.output.vocal_keep_pct if vocal_keep_pct is None else vocal_keep_pct)
     if not 0.0 <= pct <= 100.0:
@@ -1677,12 +1831,21 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
         if audio == "mix":
             require_stems(h, "降低人声")
             mix = MixSettings(vocal_keep_pct=pct, instrumental_pct=100.0).model_dump()
-            audio_file = Path(export_mix(h, mix, Path(td) / "mix.wav", save=False)["path"])
+            audio_file = _burn_mix(h, r, mix, splice, Path(td), warnings, cancel, splice_ranges)
         elif audio == "original":
             if video is not None:
                 use_video_audio = True
             else:
-                audio_file = asset_path(h, orig)
+                from .audio.io import is_av3a, load_audio, write_wav
+                from .audio.resample import to_stereo
+
+                source_audio = asset_path(h, orig)
+                if orig.channels > 2 or is_av3a(source_audio, cancel=cancel):
+                    decoded, sample_rate = load_audio(source_audio, cancel=cancel)
+                    audio_file = write_wav(
+                        Path(td) / "original-audio.wav", to_stereo(decoded), sample_rate, subtype="FLOAT")
+                else:
+                    audio_file = source_audio
         # with no video or picture, the style's "background" (blurred / split cover) fills the frame
         burn_bg = (bg[1], bg[0].kind) if bg else None
         if burn_bg is None and background != "black" and video is None:
@@ -1691,17 +1854,66 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
                 burn_bg = (auto, "image")
         burn(text, out, size, orig.duration_ms, video=video, audio=audio_file, audio_offset_s=offset_s,
              use_video_audio=use_video_audio, quality=quality, cancel=cancel, progress=progress,
-             background=burn_bg)
+             background=burn_bg, background_offset_s=bg_offset)
     return {"filename": out.name, "warnings": warnings}
+
+
+def _burn_mix(h: ProjectHandle, r, mix: dict, splice: bool, td: Path, warnings: list[str],
+              cancel: Optional[CancelToken], splice_ranges: Optional[Sequence] = None) -> Path:
+    """The burn's mix.wav.  With ``splice`` (无人声段保留原曲) the instrumental keeps the
+    original sound where nobody sings, so instruments the separation removed together with
+    the vocals survive in the intro / interludes / outro; under the vocals the separated
+    instrumental is kept.  ``splice_ranges`` picks those stretches by hand instead of
+    detecting them from the lyrics (lyrics miss backing vocals that have no lines)."""
+    if not splice:
+        return Path(export_mix(h, mix, td / "mix.wav", save=False, cancel=cancel)["path"])
+    from .audio.mix import export_mix_wav
+    from .audio.splice import fmt_gap, normalize_ranges, splice_instrumental, vocal_free_gaps
+
+    v, i = require_stems(h, "降低人声")
+    orig = h.project.asset("original")
+    total_s = (orig.duration_ms if orig is not None else i.duration_ms) / 1000.0
+    if splice_ranges is None:
+        gaps, rejected = _trim_gaps_by_vocals(h, vocal_free_gaps(r.lines, total_s))
+        if rejected:
+            warnings.append("这些段落人声分轨里仍有歌声（高音长音可能让对齐提前结束行），未替换为原曲："
+                            + "、".join(fmt_gap(a, b) for a, b in rejected))
+        where = ""
+    else:
+        try:
+            gaps = normalize_ranges(splice_ranges, total_s)
+        except (ValueError, TypeError, IndexError) as e:
+            raise ServiceError(f"拼接时间段无效：{e}") from e
+        where = "（手动指定）"
+    inst = asset_path(h, i)
+    if gaps:
+        spliced = td / "instrumental-splice.wav"
+        splice_instrumental(asset_path(h, orig), inst, spliced, gaps, cancel=cancel)
+        inst = spliced
+        warnings.append(f"无人声段保留原曲{where}：" + "、".join(fmt_gap(a, b) for a, b in gaps))
+    elif splice_ranges is None:
+        warnings.append("没有找到长于 8 秒的无人声段：伴唱未做原曲拼接")
+    else:
+        warnings.append("手动指定了拼接但没有有效时间段：全曲使用分离伴唱")
+    s = mix_settings(h.project.mix, mix)
+    out = td / "mix.wav"
+    original_n = orig.num_samples if orig is not None and orig.sample_rate == v.sample_rate else None
+    export_mix_wav(asset_path(h, v), inst, out, s.vocal_keep_pct, s.instrumental_pct,
+                   s.master, limiter="normalize_peak" if s.limiter == "normalize_peak" else "none",
+                   original_num_samples=original_n, cancel=cancel)
+    return out
 
 
 def karaoke_burn_versions(h: ProjectHandle, versions: Sequence[str], *, background: str = "auto",
                           quality: str = "standard", vocal_keep_pct: Optional[float] = None,
+                          splice: bool = False, splice_ranges: Optional[Sequence] = None,
+                          pitch_overlay: bool = False, trim_background_start: bool = False,
                           cancel: Optional[CancelToken] = None,
                           progress: Optional[Callable[[float, str], None]] = None) -> dict:
     """Several videos with the same subtitles and different sound (原唱, 伴唱, 人声 20 %, 无声; see
     :mod:`audio_versions`), one after another: ``{"videos": [{filename, label, version}], "warnings"}``.
-    Versions that need separated stems are left out, with a warning, when there are none."""
+    Versions that need separated stems are left out, with a warning, when there are none.
+    If pitch visualization is enabled, analyze its source once and reuse the track for every video."""
     from . import audio_versions as AV
 
     _, k = _karaoke_inputs(h, None)
@@ -1711,16 +1923,22 @@ def karaoke_burn_versions(h: ProjectHandle, versions: Sequence[str], *, backgrou
     except ValueError as e:
         raise ServiceError(str(e)) from e
     todo, warnings = AV.plan(chosen, pct, stems_current(h.project))
+    pitch_analysis = (_analyze_karaoke_pitch(h, cancel=cancel, progress=progress)
+                      if pitch_overlay else None)
     videos: list[dict] = []
     for i, v in enumerate(todo):
         tag = f"（{v['label']}，{i + 1}/{len(todo)}）" if len(todo) > 1 else ""
 
         def sub(frac: float, msg: str = "", i: int = i, tag: str = tag) -> None:
             if progress is not None:
-                progress((i + frac) / len(todo), f"{msg}{tag}")
+                base = 0.1 if pitch_overlay else 0.0
+                progress(base + (1.0 - base) * (i + frac) / len(todo), f"{msg}{tag}")
 
         out = karaoke_burn(h, background=background, audio=v["audio"], quality=quality,
-                           vocal_keep_pct=v["vocal_keep_pct"], cancel=cancel, progress=sub)
+                           vocal_keep_pct=v["vocal_keep_pct"], splice=splice, splice_ranges=splice_ranges,
+                           pitch_overlay=pitch_overlay, trim_background_start=trim_background_start,
+                           _pitch_analysis=pitch_analysis,
+                           cancel=cancel, progress=sub)
         videos.append({"filename": out["filename"], "label": v["label"], "version": v["version"]})
         warnings += [w for w in out["warnings"] if w not in warnings]
     return {"videos": videos, "warnings": warnings}
@@ -1890,6 +2108,351 @@ def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] 
     return {"report": report, "assets": [a.id for a in assets]}
 
 
+RANGE_PREVIEW_TTL_S = 24 * 60 * 60
+RANGE_CONTEXT_MS = 1200
+MAX_RANGE_SEPARATIONS = 20
+
+
+def _range_preview_roots(h: ProjectHandle) -> tuple[Path, Path]:
+    root = store.cache_dir("separation") / "range-previews"
+    project_root = root / h.project.id
+    if not store.inside(root, project_root):
+        raise ServiceError("局部分离预览路径无效")
+    return root, project_root
+
+
+def _range_preview_dir(h: ProjectHandle, preview_id: str) -> Path:
+    if len(preview_id) != 32 or any(c not in "0123456789abcdef" for c in preview_id):
+        raise ServiceError("局部分离预览编号无效")
+    root, project_root = _range_preview_roots(h)
+    path = project_root / preview_id
+    if not store.inside(root, path):
+        raise ServiceError("局部分离预览路径无效")
+    return path
+
+
+def _prune_range_previews(project_root: Path) -> None:
+    if not project_root.exists():
+        return
+    now = time.time()
+    for path in project_root.iterdir():
+        if (not path.is_symlink() and path.is_dir() and store.inside(project_root, path)
+                and now - path.stat().st_mtime > RANGE_PREVIEW_TTL_S):
+            shutil.rmtree(path)
+
+
+def _read_range_preview(h: ProjectHandle, preview_id: str) -> tuple[Path, dict]:
+    preview_dir = _range_preview_dir(h, preview_id)
+    manifest_path = preview_dir / "manifest.json"
+    if not store.inside(preview_dir, manifest_path) or not manifest_path.is_file():
+        raise ServiceError("局部分离试听结果不存在或已过期，请重新处理")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ServiceError("局部分离试听结果无法读取，请重新处理") from exc
+    if not isinstance(manifest, dict) or manifest.get("project_id") != h.project.id:
+        raise ServiceError("局部分离试听结果与当前项目不匹配")
+    created = manifest.get("created_at")
+    if not isinstance(created, (int, float)) or time.time() - created > RANGE_PREVIEW_TTL_S:
+        shutil.rmtree(preview_dir, ignore_errors=True)
+        raise ServiceError("局部分离试听结果已过期，请重新处理")
+    entries = manifest.get("entries")
+    if not isinstance(entries, list) or not entries or len(entries) > MAX_RANGE_SEPARATIONS:
+        raise ServiceError("局部分离试听结果格式无效")
+    return preview_dir, manifest
+
+
+def _range_file(preview_dir: Path, entry_index: int, role: str, entry: dict, *, preview: bool = False) -> Path:
+    if role not in ("vocals", "instrumental") or not 0 <= entry_index < MAX_RANGE_SEPARATIONS:
+        raise ServiceError("局部分离试听音轨无效")
+    filename = entry.get(f"{role}_preview_file") if preview else entry.get(f"{role}_file")
+    if filename is None:
+        filename = entry.get(f"{role}_file")
+    allowed = (f"{role}-preview.flac", f"{role}-preview.wav")
+    if not preview:
+        allowed += (f"{role}-raw.flac", f"{role}-raw.wav")
+    if filename not in allowed:
+        raise ServiceError("局部分离试听文件名无效")
+    path = preview_dir / str(entry_index) / filename
+    if not store.inside(preview_dir, path) or not path.is_file():
+        raise ServiceError("局部分离试听文件不存在，请重新处理")
+    return path
+
+
+def separation_range_preview_file(h: ProjectHandle, preview_id: str, entry_index: int, role: str) -> Path:
+    preview_dir, manifest = _read_range_preview(h, preview_id)
+    entries = manifest["entries"]
+    if not isinstance(entry_index, int) or not 0 <= entry_index < len(entries):
+        raise ServiceError("局部分离试听区间无效")
+    entry = entries[entry_index]
+    if not isinstance(entry, dict):
+        raise ServiceError("局部分离试听结果格式无效")
+    return _range_file(preview_dir, entry_index, role, entry, preview=True)
+
+
+def _validate_range_items(h: ProjectHandle, items: Sequence[dict], device: str) -> tuple[AudioAsset, list[dict]]:
+    from .audio.separation import is_known_preset
+
+    if device not in ("auto", "cpu"):
+        raise ServiceError("分离设备只能是 auto 或 cpu")
+    if not items or len(items) > MAX_RANGE_SEPARATIONS:
+        raise ServiceError(f"局部分离需要 1–{MAX_RANGE_SEPARATIONS} 个区间")
+    original = h.project.asset("original")
+    if original is None:
+        raise ServiceError("请先上传原曲")
+    if not store.is_sha256(original.sha256):
+        raise ServiceError("原曲的内容校验值无效，请重新上传原曲")
+    require_stems(h, "局部二次分离")
+    normalized = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ServiceError(f"第 {index + 1} 个区间格式无效")
+        start_ms, end_ms = item.get("start_ms"), item.get("end_ms")
+        if (isinstance(start_ms, bool) or not isinstance(start_ms, int)
+                or isinstance(end_ms, bool) or not isinstance(end_ms, int)
+                or start_ms < 0 or end_ms <= start_ms):
+            raise ServiceError(f"第 {index + 1} 个区间的开始 / 结束时间无效")
+        if round(end_ms * original.sample_rate / 1000) > original.num_samples:
+            raise ServiceError(f"第 {index + 1} 个区间超出原曲时长")
+        source = item.get("source")
+        if source not in ("original", "vocals", "instrumental"):
+            raise ServiceError(f"第 {index + 1} 个区间的输入音轨无效")
+        if h.project.asset(source) is None:
+            raise ServiceError(f"第 {index + 1} 个区间选择的{source}音轨不存在")
+        preset = item.get("preset")
+        if not is_known_preset(preset):
+            raise ServiceError(f"第 {index + 1} 个区间的分离预设无效")
+        normalized.append({"start_ms": start_ms, "end_ms": end_ms, "source": source, "preset": preset})
+    return original, normalized
+
+
+def validate_separation_ranges(h: ProjectHandle, items: Sequence[dict], device: str = "auto") -> None:
+    _validate_range_items(h, items, device)
+
+
+def _timeline_audio(h: ProjectHandle, asset: AudioAsset, sample_rate: int, num_samples: int,
+                    *, stereo: bool = False) -> tuple[np.ndarray, tuple[int, int]]:
+    from .audio.io import load_audio
+    from .audio.resample import to_stereo
+
+    audio, _ = load_audio(asset_path(h, asset), target_sr=sample_rate)
+    if stereo:
+        audio = to_stereo(audio)
+    offset = int(round(asset.origin_offset_samples * sample_rate / asset.sample_rate))
+    available_start = max(0, offset)
+    available_end = min(num_samples, offset + audio.shape[1])
+    timeline = np.zeros((audio.shape[0], num_samples), dtype=np.float32)
+    if available_end > available_start:
+        timeline[:, available_start:available_end] = audio[:, available_start - offset:available_end - offset]
+    return timeline, (available_start, available_end)
+
+
+def preview_separation_ranges(
+    h: ProjectHandle, items: Sequence[dict], cancel: Optional[CancelToken] = None,
+    progress: Optional[Callable[[float, str], None]] = None, device: str = "auto",
+) -> dict:
+    """Keep raw replacement stems and audition tracks matching the resulting applied stems."""
+    from .audio.io import load_audio, write_stem, write_wav
+    from .audio.separation import separate
+    from .audio.resample import to_stereo
+
+    original, normalized = _validate_range_items(h, items, device)
+    vocals, instrumental = require_stems(h, "局部二次分离")
+    assets = {asset.role: asset for asset in h.project.audio}
+    sources: dict[str, tuple[np.ndarray, tuple[int, int]]] = {}
+    _, project_root = _range_preview_roots(h)
+    project_root.mkdir(parents=True, exist_ok=True)
+    _prune_range_previews(project_root)
+    preview_id = uuid.uuid4().hex
+    preview_dir = _range_preview_dir(h, preview_id)
+    preview_dir.mkdir(parents=True, exist_ok=False)
+    complete = False
+    try:
+        sr, num_samples = original.sample_rate, original.num_samples
+        rows = []
+        for index, item in enumerate(normalized):
+            if cancel is not None:
+                cancel.check()
+            source_asset = assets[item["source"]]
+            if item["source"] not in sources:
+                sources[item["source"]] = _timeline_audio(h, source_asset, sr, num_samples)
+            source_audio, (available_start, available_end) = sources[item["source"]]
+            start_sample = int(round(item["start_ms"] * sr / 1000))
+            end_sample = int(round(item["end_ms"] * sr / 1000))
+            if start_sample < available_start or end_sample > available_end:
+                raise ServiceError(f"第 {index + 1} 个区间超出了所选音轨的有效时长")
+            context = int(round(RANGE_CONTEXT_MS * sr / 1000))
+            process_start = max(0, start_sample - context)
+            process_end = min(num_samples, end_sample + context)
+            row_dir = preview_dir / str(index)
+            row_dir.mkdir()
+            input_path = row_dir / "segment.wav"
+            write_wav(input_path, source_audio[:, process_start:process_end], sr, subtype="FLOAT")
+
+            def row_progress(value: float, message: str, row: int = index) -> None:
+                if progress:
+                    frac = min(1.0, max(0.0, float(value)))
+                    progress((row + frac) / len(normalized),
+                             f"区间 {row + 1}/{len(normalized)} · {message}")
+
+            result = separate(input_path, row_dir, item["preset"], cancel=cancel, progress=row_progress,
+                              stall_s=SEPARATION_STALL_S, device=device)
+            crop_start, crop_end = start_sample - process_start, end_sample - process_start
+            raw_files: dict[str, str] = {}
+            row_preview_files: dict[str, str] = {}
+            for role, result_path in (("vocals", result.vocals_path), ("instrumental", result.instrumental_path)):
+                stem, stem_sr = load_audio(result_path, target_sr=sr)
+                if stem_sr != sr or crop_end > stem.shape[1]:
+                    raise ServiceError(f"第 {index + 1} 个区间的{role}分轨长度不完整")
+                cropped = stem[:, crop_start:crop_end]
+                raw_dest = write_stem(row_dir / f"{role}-raw", cropped, sr)
+                raw_files[role] = raw_dest.name
+                audition = to_stereo(cropped)
+                if item["source"] != "original" and role != item["source"]:
+                    if role not in sources:
+                        sources[role] = _timeline_audio(h, assets[role], sr, num_samples)
+                    audition = to_stereo(sources[role][0][:, start_sample:end_sample])
+                preview_dest = write_stem(row_dir / f"{role}-preview", audition, sr)
+                row_preview_files[role] = preview_dest.name
+                if Path(result_path).exists():
+                    Path(result_path).unlink()
+            shutil.rmtree(row_dir / "raw", ignore_errors=True)
+            input_path.unlink(missing_ok=True)
+            rows.append({
+                **item, **{f"{role}_file": name for role, name in raw_files.items()},
+                **{f"{role}_preview_file": name for role, name in row_preview_files.items()},
+                "report": {
+                    "model_filename": result.report.get("model_filename"),
+                    "input_channels": result.report.get("config", {}).get("input_channels"),
+                    "channel_conversion": result.report.get("config", {}).get("channel_conversion"),
+                },
+            })
+        manifest = {
+            "project_id": h.project.id, "created_at": time.time(), "device": device,
+            "sample_rate": sr, "num_samples": num_samples,
+            "original_sha256": original.sha256, "vocals_sha256": vocals.sha256,
+            "instrumental_sha256": instrumental.sha256, "entries": rows,
+        }
+        store.atomic_write_text(preview_dir / "manifest.json", json.dumps(manifest, ensure_ascii=False))
+        complete = True
+        if progress:
+            progress(1.0, "所有区间已完成，可试听后应用")
+        return {
+            "preview_id": preview_id, "device": device,
+            "base_sha256": {
+                "original": original.sha256, "vocals": vocals.sha256, "instrumental": instrumental.sha256,
+            },
+            "entries": rows,
+        }
+    finally:
+        if not complete:
+            shutil.rmtree(preview_dir, ignore_errors=True)
+
+
+def _verify_range_preview_assets(h: ProjectHandle, manifest: dict) -> tuple[AudioAsset, AudioAsset, AudioAsset]:
+    original = h.project.asset("original")
+    vocals, instrumental = require_stems(h, "应用局部二次分离")
+    if (original is None or manifest.get("original_sha256") != original.sha256
+            or manifest.get("vocals_sha256") != vocals.sha256
+            or manifest.get("instrumental_sha256") != instrumental.sha256
+            or manifest.get("sample_rate") != original.sample_rate
+            or manifest.get("num_samples") != original.num_samples):
+        raise ServiceError("预览后原曲或分轨已变化，请重新处理这些区间")
+    return original, vocals, instrumental
+
+
+def validate_separation_range_preview(h: ProjectHandle, preview_id: str) -> None:
+    _, manifest = _read_range_preview(h, preview_id)
+    _verify_range_preview_assets(h, manifest)
+
+
+def apply_separation_ranges(
+    h: ProjectHandle, preview_id: str, cancel: Optional[CancelToken] = None,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> dict:
+    """Apply preview rows in list order; later rows replace earlier overlapping samples."""
+    from .audio.io import import_asset, load_audio, write_stem
+    from .audio.resample import to_stereo
+
+    if cancel is not None:
+        cancel.check()
+    preview_dir, manifest = _read_range_preview(h, preview_id)
+    original, vocals, instrumental = _verify_range_preview_assets(h, manifest)
+    sample_rate, num_samples = original.sample_rate, original.num_samples
+    if progress:
+        progress(0.05, "加载现有分轨")
+    base_vocals, _ = _timeline_audio(h, vocals, sample_rate, num_samples, stereo=True)
+    base_instrumental, _ = _timeline_audio(h, instrumental, sample_rate, num_samples, stereo=True)
+    new_vocals, new_instrumental = base_vocals.copy(), base_instrumental.copy()
+    entries = manifest["entries"]
+    for index, entry in enumerate(entries):
+        if cancel is not None:
+            cancel.check()
+        if not isinstance(entry, dict):
+            raise ServiceError("局部分离试听结果格式无效")
+        start_ms, end_ms = entry.get("start_ms"), entry.get("end_ms")
+        if (not isinstance(start_ms, int) or not isinstance(end_ms, int)
+                or start_ms < 0 or end_ms <= start_ms):
+            raise ServiceError("局部分离试听区间无效")
+        start_sample = int(round(start_ms * sample_rate / 1000))
+        end_sample = int(round(end_ms * sample_rate / 1000))
+        if end_sample > num_samples:
+            raise ServiceError("局部分离试听区间超出原曲时长")
+        replacement_vocals, preview_sr = load_audio(_range_file(preview_dir, index, "vocals", entry),
+                                                    target_sr=sample_rate)
+        replacement_instrumental, preview_sr = load_audio(
+            _range_file(preview_dir, index, "instrumental", entry), target_sr=sample_rate)
+        if preview_sr != sample_rate:
+            raise ServiceError("试听分轨采样率与原曲不匹配")
+        replacement_vocals = to_stereo(replacement_vocals)
+        replacement_instrumental = to_stereo(replacement_instrumental)
+        expected = end_sample - start_sample
+        if replacement_vocals.shape[1] != expected or replacement_instrumental.shape[1] != expected:
+            raise ServiceError(f"第 {index + 1} 个区间的试听分轨长度不匹配")
+        if entry.get("source") == "original":
+            new_vocals[:, start_sample:end_sample] = replacement_vocals
+            new_instrumental[:, start_sample:end_sample] = replacement_instrumental
+        elif entry.get("source") == "vocals":
+            new_vocals[:, start_sample:end_sample] = replacement_vocals
+        elif entry.get("source") == "instrumental":
+            new_instrumental[:, start_sample:end_sample] = replacement_instrumental
+        else:
+            raise ServiceError(f"第 {index + 1} 个区间的输入音轨无效")
+        if progress:
+            progress(0.1 + 0.65 * (index + 1) / len(entries), f"应用区间 {index + 1}/{len(entries)}")
+
+    adjustment_config = {
+        "method": "range-reseparation", "device": manifest.get("device"),
+        "ranges": [{key: entry[key] for key in ("start_ms", "end_ms", "source", "preset")}
+                   for entry in entries],
+    }
+    output_paths = []
+    for role, data in (("vocals", new_vocals), ("instrumental", new_instrumental)):
+        output_paths.append(write_stem(preview_dir / f"applied-{role}", data, sample_rate))
+    source = AudioSource(kind="separation", model="局部二次分离",
+                         config=adjustment_config, parent_sha256=original.sha256)
+    if cancel is not None:
+        cancel.check()
+    if progress:
+        progress(0.8, "保存并更新分轨")
+    with h.lock:
+        _verify_range_preview_assets(h, manifest)
+        updated = [
+            import_asset(output_paths[0], "vocals", h.assets_dir, source, project_dir=h.dir),
+            import_asset(output_paths[1], "instrumental", h.assets_dir, source, project_dir=h.dir),
+        ]
+        replaced = [a.path for a in h.project.audio if a.role in ("vocals", "instrumental")]
+        h.project.audio = [a for a in h.project.audio if a.role not in ("vocals", "instrumental")]
+        for asset in updated:
+            asset.sync_checked = False
+            asset.sync_report = None
+            h.project.audio.append(asset)
+        h.save()
+        drop_replaced(h, replaced)
+    shutil.rmtree(preview_dir, ignore_errors=True)
+    return {"assets": [a.id for a in updated], "ranges_applied": len(entries), "preview_id": preview_id}
+
+
 def stems_current(p: Project) -> bool:
     """Vocals and instrumental exist and belong to the current original (separated from it, or
     imported without a known source).  Stems of a replaced original must not be used."""
@@ -1921,13 +2484,24 @@ def mix_bus_gain(h: ProjectHandle, settings: dict) -> dict:
     return {"bus_gain": rep.bus_gain, "peak_before": rep.peak_before}
 
 
+def exports_dir(h: ProjectHandle) -> Path:
+    """Where exports are written and listed: the app-wide custom folder (settings export_dir) when
+    set, else the project's own exports folder."""
+    from . import settings as app_settings
+
+    d = app_settings.load().export_dir
+    if d:
+        return Path(d)
+    return h.dir / "exports"
+
+
 def export_path(h: ProjectHandle, base: str, ext: str) -> Path:
     """A new file in the project's exports folder, never an earlier export's name: ``base`` (song and
     kind, e.g. "わたぐも-karaoke-vocal40") + the local time it was made + ``ext``; ``-2``, ``-3`` …
     when another one was made in the same second.  Sorted by name, they are sorted by time."""
     import datetime as dt
 
-    folder = h.dir / "exports"
+    folder = exports_dir(h)
     folder.mkdir(parents=True, exist_ok=True)
     stem = f"{base}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     path, n = folder / f"{stem}{ext}", 1
@@ -2003,6 +2577,8 @@ def _load_for_backend(h: ProjectHandle, asset: AudioAsset, sr: int) -> np.ndarra
 
 
 def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_role: Optional[str] = None,
+              line_bounds: Optional[dict[str, tuple[int, int]]] = None,
+              force_line_ids: Optional[list[str]] = None,
               config: Optional[dict] = None, cancel: Optional[CancelToken] = None,
               progress: Optional[Callable[[float, str], None]] = None, backend=None) -> AlignmentResult:
     """Run an alignment on a snapshot of the current inputs.
@@ -2033,6 +2609,17 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
             prepare_doc(h.project.lyrics, overwrite_rule=False)
             h.save()
         snap: Project = copy.deepcopy(h.project)
+    force_lines = set(force_line_ids or [])
+    bounds = line_bounds or {}
+    if force_lines:
+        if line_ids is None or set(line_ids) != force_lines or set(bounds) != force_lines:
+            raise ServiceError("按时间范围重排时，必须为每个重排行提供行首和行尾")
+        known_lines = {ln.id for ln in snap.lyrics.sung_lines()}
+        unknown = force_lines - known_lines
+        if unknown:
+            raise ServiceError(f"不能重排不存在或不参与演唱的行：{sorted(unknown)}")
+    elif bounds:
+        raise ServiceError("未指定重排行，不能传入行首/行尾范围")
     cfg = snap.config
     if config:
         cfg = AlignConfig.model_validate(_deep_merge(cfg.model_dump(mode="json"), config))
@@ -2063,6 +2650,10 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
     original = snap.asset("original")
     if original is None:
         raise ServiceError("请先上传原曲")
+    for lid in force_lines:
+        start_ms, end_ms = bounds[lid]
+        if start_ms < 0 or end_ms <= start_ms or end_ms > original.duration_ms:
+            raise ServiceError(f"行 {lid} 的行首/行尾范围无效")
     # stems of a replaced original are never used (not as input, not for singing / rest detection)
     roles = ["original"] + (["vocals"] if stems_current(snap) else [])
     if cfg.audio_role not in roles:
@@ -2139,6 +2730,7 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
         tokenize=backend.tokenize, profile=profile, emission_for=emission_for, available_roles=roles,
         audio_assets={r: a for r, a in assets.items() if a is not None}, audio_duration_ms=original.duration_ms,
         energy_for=energy_for, previous=previous, line_ids=line_ids,
+        line_bounds=bounds, force_line_ids=force_lines,
         skip_line_ids=[x for x in skip_line_ids if line_ids is None or x in line_ids],
         original_sha256=original.sha256,
     )
@@ -2147,6 +2739,8 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
         progress(0.65 + 0.35 * frac, msg or "解码")
 
     result = run_alignment(inp, cancel=cancel, progress=run_progress)
+    if force_lines:
+        result.stats["force_realign_line_ids"] = sorted(force_lines)
     if cancel is not None:
         cancel.check()
     if line_ids:
@@ -2175,12 +2769,31 @@ def activate_result(h: ProjectHandle, result_id: str) -> None:
         h.save()
 
 
+def align_line_sequence(h: ProjectHandle, result_id: str, line_id: str, start_ms: int) -> list[UnitTiming]:
+    """Save a non-overlapping sequential timing correction for one line."""
+    from .project.edits import EditError, align_line_sequence as align
+
+    with h.lock:
+        target = get_result(h, result_id)
+        source_issues = [i for i in target.issues if i.line_id == line_id]
+        original = h.project.asset("original")
+        try:
+            units = align(target, line_id, start_ms, duration_ms=original.duration_ms if original else None)
+        except EditError as e:
+            raise ServiceError(str(e)) from e
+        _recheck_adopted(h.project, target, [line_id], source_issues)
+        h.save()
+        return units
+
+
 def adopt_lines(h: ProjectHandle, result_id: str, line_ids: list[str], *, from_result_id: Optional[str] = None,
-                candidate_id: Optional[str] = None) -> AlignmentResult:
-    """Copy non-locked unit times of ``line_ids`` from a rerun / candidate into ``result_id``."""
+                candidate_id: Optional[str] = None, override_locked: bool = False) -> AlignmentResult:
+    """Copy unit times of ``line_ids`` from a rerun / candidate into ``result_id``."""
     with h.lock:
         target = get_result(h, result_id)
         if candidate_id:
+            if override_locked:
+                raise ServiceError("候选结果不能覆盖人工锁定单元")
             cand = next((c for r in h.project.results for c in r.candidates if c.id == candidate_id), None)
             if cand is None:
                 raise ServiceError("没有该候选")
@@ -2193,6 +2806,8 @@ def adopt_lines(h: ProjectHandle, result_id: str, line_ids: list[str], *, from_r
             no_anchor = cand.label == PLAIN_CHECK_LABEL
         elif from_result_id:
             src = get_result(h, from_result_id)
+            if override_locked and not set(line_ids).issubset(set(src.stats.get("force_realign_line_ids", []))):
+                raise ServiceError("该重跑结果未按行首/行尾重排，不能覆盖人工锁定单元")
             source_units = src.units
             label = f"result:{from_result_id}"
             no_anchor = False
@@ -2204,9 +2819,13 @@ def adopt_lines(h: ProjectHandle, result_id: str, line_ids: list[str], *, from_r
             raise ServiceError("单元不一致（读音分组已变化），无法直接采用；请完整重跑")
         adopted = 0
         for i, u in enumerate(target.units):
-            if u.unit_id in by_id and not u.locked:
+            if u.unit_id in by_id and (override_locked or not u.locked):
                 newu = by_id[u.unit_id].model_copy(deep=True)
-                newu.manual, newu.manual_history = u.manual, u.manual_history
+                if override_locked:
+                    newu.manual = None
+                    newu.flags = [f for f in newu.flags if f != "manual" and not f.startswith("manual-resolved:")]
+                else:
+                    newu.manual, newu.manual_history = u.manual, u.manual_history
                 newu.flags = [f for f in newu.flags if f != "adopted"] + ["adopted"]
                 target.units[i] = newu
                 adopted += 1

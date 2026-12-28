@@ -8,6 +8,7 @@ import { cn } from '@/lib/format';
 import { isEnter, isEscape } from '@/lib/keys';
 import type { Mode, ProjectView } from '@/lib/types';
 import { loadProjects, ppath, run, setPV, setStep, toast, useProject, useView } from '@/store/app';
+import { saveSettings, setUi } from '@/store/simple';
 import { arrowNav, Button, Callout, Card, CardBody, CardHeader, Input, PageHeader } from '@/components/ui';
 import { INTRO } from '@/lib/guide';
 import { HelpButton } from '@/components/guide/Help';
@@ -25,11 +26,17 @@ const MODES: { value: Mode; title: string; icon: typeof Type; points: string[] }
     icon: Timer,
     points: ['音频 + 带行时间的歌词（LRC）', '先标出第一句开始唱的位置', '用每行的时间帮助定位，长前奏、间奏、重复副歌更稳'],
   },
+  {
+    value: 'separate',
+    title: '只分离人声',
+    icon: Check,
+    points: ['只需要视频，不需要歌词', '自动分离人声，把伴奏合进原视频画面', '不做字幕：适合画面已带卡拉OK字幕、只缺伴奏版的视频'],
+  },
 ];
 
 export function ModeChoice({ value, onChange }: { value: Mode; onChange: (m: Mode) => void }) {
   return (
-    <div className="grid gap-3 sm:grid-cols-2" role="radiogroup" aria-label="对齐模式" onKeyDown={(e) => arrowNav(e)}>
+    <div className="grid gap-3 sm:grid-cols-3" role="radiogroup" aria-label="对齐模式" onKeyDown={(e) => arrowNav(e)}>
       {MODES.map((m) => {
         const Icon = m.icon;
         const on = value === m.value;
@@ -71,6 +78,15 @@ export function ModePage() {
   const [name, setName] = useState(project.name);
 
   const setMode = (mode: Mode) => {
+    if (mode === 'separate') {
+      // 只分离人声不是项目模式（没有歌词和对齐）：转到极简模式的同名单步流程
+      void run(async () => {
+        await saveSettings({ simple: { default_mode: 'separate' } });
+        setUi('simple');
+        toast('ok', '已切换到极简模式的“只分离人声”', '放入视频即可开始；也可以随时切回详细模式');
+      }, '切换失败');
+      return;
+    }
     if (mode === project.mode) return;
     void run(async () => {
       setPV(await api.patch<ProjectView>(ppath(''), { mode }));

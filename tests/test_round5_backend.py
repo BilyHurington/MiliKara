@@ -227,7 +227,7 @@ def test_settings_keep_valid_fields_and_broken_copies_are_never_overwritten():
     s = AS.load()
     assert (s.ai.api_key, s.ai.model, s.simple.quality) == ("sk-keep", "m", "high")
     assert s.ai.api_key_env == "OPENAI_API_KEY" and s.ai.base_url.startswith("https://")
-    assert s.simple.separation_preset == "melband-roformer" and s.simple.vocal_keep_pct == 20.0
+    assert s.simple.separation_preset == "karaoke-roformer" and s.simple.vocal_keep_pct == 20.0
     for _ in range(2):
         p.write_text("{ not json", encoding="utf-8")
         assert AS.load() == AS.AppSettings()

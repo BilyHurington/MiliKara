@@ -996,3 +996,24 @@ def test_audio_with_lyrics_from_a_link_gets_the_cover_as_its_picture(tmp_path, m
     assert t2.status == "succeeded" and any("没能用歌曲封面做背景" in w for w in t2.warnings)
     assert q.ws.get(t2.project_id).project.background is None
     q.shutdown()
+
+
+@needs_ffmpeg
+def test_separate_only_mode(tmp_path, monkeypatch):
+    """只分离人声：导入 → 人声分离 → 合成伴奏，不需要歌词；分离开关不影响它。"""
+    AS.update({"simple": {"separate": False}})
+    monkeypatch.setitem(P.STAGE_FUNCS, "separate", lambda q, t, c, cn, p: "done")
+    monkeypatch.setattr(P.S, "offvocal_video", lambda h, cancel=None, progress=None: {"kind": "audio", "filename": "s-offvocal.m4a"})
+    q = P.TaskQueue(S.Workspace(tmp_path / "projects"))
+    with pytest.raises(S.ServiceError):
+        q.add(media=_wav(tmp_path / "x.wav"), filename="x.wav", lyrics="", mode="plain")  # 歌词仍必填
+    t = q.add(media=_wav(tmp_path / "s.wav"), filename="s.wav", lyrics="", mode="separate", name="我的歌",
+              audio=_wav(tmp_path / "src.wav"), audio_filename="src.wav")
+    assert [s.key for s in t.stages] == ["import", "separate", "export"]
+    assert t.audio_filename == "src.wav" and t.karaoke is None and t.style_label == ""
+    t = _wait(q, t.id)
+    assert t.status == "succeeded", (t.error, t.detail)
+    assert t.progress == 1.0 and t.outputs["audio"]["label"] == "伴奏音频"
+    h = q.ws.get(t.project_id)
+    assert h.project.mode == "plain"  # 项目模式不变（没有歌词与对齐）
+    q.shutdown()

@@ -158,32 +158,19 @@ function Transport({ hasAudio }: { hasAudio: boolean }) {
 /** Current time; click to type a time and jump there (e.g. 0:48.990). */
 function TimeJump({ ms, disabled }: { ms: number; disabled: boolean }) {
   const [draft, setDraft] = useState<string | null>(null);
-  if (draft === null) {
-    return (
-      <Tip content="点击输入时间跳转（如 0:48.990 或 48990）">
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => setDraft(fmtMs(ms))}
-          className="focus-ring cursor-text rounded-md px-1 font-semibold text-fg hover:bg-surface-2 disabled:cursor-default"
-          aria-label="当前时间（点击输入跳转）"
-        >
-          {fmtMs(ms)}
-        </button>
-      </Tip>
-    );
-  }
-  const go = (text: string) => {
-    const t = parseTime(text);
-    setDraft(null);
-    if (t === null) {
-      toast('warn', '无法识别的时间', '示例：0:48.990、48.99 或 48990（毫秒）');
-      return;
-    }
-    player.seek(t);
-    waveformRef.current?.reveal(Math.max(0, t - 1500), t + 3000);
-  };
-  return (
+  const control = draft === null ? (
+    <Tip content="点击输入时间跳转（如 0:48.990 或 48990）">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => setDraft(fmtMs(ms))}
+        className="focus-ring cursor-text rounded-md px-1 font-semibold text-fg hover:bg-surface-2 disabled:cursor-default"
+        aria-label="当前时间（点击输入跳转）"
+      >
+        {fmtMs(ms)}
+      </button>
+    </Tip>
+  ) : (
     <input
       autoFocus
       aria-label="跳转到时间"
@@ -197,6 +184,27 @@ function TimeJump({ ms, disabled }: { ms: number; disabled: boolean }) {
         if (isEscape(e)) setDraft(null);
       }}
     />
+  );
+  const parsedDraft = draft === null ? Math.round(ms) : parseTime(draft);
+
+  function go(text: string) {
+    const t = parseTime(text);
+    setDraft(null);
+    if (t === null) {
+      toast('warn', '无法识别的时间', '示例：0:48.990、48.99 或 48990（毫秒）');
+      return;
+    }
+    player.seek(t);
+    waveformRef.current?.reveal(Math.max(0, t - 1500), t + 3000);
+  }
+
+  return (
+    <div className="flex flex-col items-start leading-tight">
+      {control}
+      <span className="px-1 text-[10px] font-sans font-normal text-subtle" aria-label="跳转时间毫秒">
+        {parsedDraft === null ? '—' : `${parsedDraft} ms`}
+      </span>
+    </div>
   );
 }
 

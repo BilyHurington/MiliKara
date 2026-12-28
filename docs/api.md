@@ -14,6 +14,7 @@ pydantic models in `kara_align/models.py`, serialized as-is. `AppSettings` / `Ta
 下面是用脚本驱动极简模式的完整流程（服务默认在 `http://127.0.0.1:8765`；脚本请求不需要浏览器的 `Origin` 头，只要发往本机地址）。完整的接口说明在后面的英文参考里。
 
 **1. 添加任务**：`file` 是视频或音频；`lyrics` 是网易云 / QQ 音乐的歌曲链接或 LRC / 纯文本歌词；`background`（可选）是背景图片或循环播放的背景视频；`style`（可选）是这首歌的字幕选项（JSON，不给则用上次的选择）。
+`mode` 除 `plain` / `lrc` 外还可以是 `separate`（只分离人声）：不需要歌词和字幕样式，只做 导入 → 人声分离 → 合成伴奏视频（原视频画面 + 伴奏，无字幕；输入只有音频时导出伴奏音频）。可选 `audio` 上传一个独立音源（如无损音频）代替视频内嵌音轨做分离，时长内容需与视频一致。
 
 ```bash
 curl -F file=@song.mp3 -F background=@cover.jpg \
@@ -193,7 +194,10 @@ and the last `PatchReport`.
 | POST | `/api/projects/{pid}/audio` | multipart `file`, form `role: original\|vocals\|instrumental` | `ProjectView` (+ stems get `sync_report`). The file may be a **video**: its first audio track is extracted losslessly (FLAC) and used; a video uploaded as the original is kept as `project.video` (with `audio_offset_s`) for re-muxing. |
 | GET | `/api/projects/{pid}/audio/{asset_id}/playback.wav` | – | decoded PCM WAV (same decoder as alignment → identical time origin). Supports Range. |
 | GET | `/api/projects/{pid}/audio/{asset_id}/peaks?per_second=200` | – | `{sample_rate, duration_ms, per_second, mins: [float], maxs: [float]}` (mono, first peak at 0 ms) |
-| POST | `/api/projects/{pid}/separate` | `{preset, device?: "auto"\|"cpu"}` | `Job` (on success adds vocals + instrumental assets). `preset` must be one of `/api/info.separation_presets` (`melband-roformer`, `bs-roformer`, `mdx-fast`, `demucs-htdemucs`), else 400. Stopped after duration × 5 + 10 min |
+| POST | `/api/projects/{pid}/separate` | `{preset, device?: "auto"\|"cpu"}` | `Job` (on success adds vocals + instrumental assets). `preset` must be one of `/api/info.separation_presets` (`melband-roformer`, `karaoke-roformer`, `bs-roformer`, `mdx-fast`, `demucs-htdemucs`; 高音针对性: `mdx23c-instvoc`, `kim-vocal-2`, `instvoc-duality-v2`; 高音增强（降调分离 / 二次清理）: `melband-roformer-hi`, `karaoke-roformer-hi`), else 400. Stopped after duration × 5 + 10 min |
+| POST | `/api/projects/{pid}/separation-ranges/preview` | `{items: [{start_ms, end_ms, source: "original"\|"vocals"\|"instrumental", preset}], device?: "auto"\|"cpu"}` | `Job` (`separation-range-preview`); requires current vocals + instrumental stems. Up to 20 ranges; each is separately re-separated with 1.2 s context and cropped back to the requested timeline for audition. |
+| GET | `/api/projects/{pid}/separation-ranges/{preview_id}/{index}/{role}` | – | One audition stem (`role`: `vocals` or `instrumental`) from a successful preview. Preview files expire after 24 hours. |
+| POST | `/api/projects/{pid}/separation-ranges/apply` | `{preview_id}` | `Job` (`separation-range-apply`); applies rows in order and updates both stem assets. Later rows replace earlier rows in overlapping ranges. A preview is rejected if its original or current stems have changed. |
 | POST | `/api/projects/{pid}/mix/preview-gain` | `MixSettings` | `{bus_gain, peak_before}` |
 | POST | `/api/projects/{pid}/mix/export` | `MixSettings` | `Job` (kind `mix`); output `{filename, url, report}`; `url` downloads the WAV |
 | POST | `/api/projects/{pid}/video/export` | `MixSettings` | `Job` (kind `video`); output `{filename, url, report}`: the original video's picture copied unchanged, the mix as its only soundtrack, at the original audio offset. Needs `project.video` and current stems. |
@@ -228,7 +232,7 @@ Every `url` returned for an exported file (mix, video, burn, task video, this li
 
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
-| POST | `/api/projects/{pid}/align` | `{line_ids?: [str], audio_role?: "original"\|"vocals", config?: partial AlignConfig}` | `Job` (output `{result_id}`) |
+| POST | `/api/projects/{pid}/align` | `{line_ids?: [str], line_bounds?: {line_id: [start_ms, end_ms]}, force_line_ids?: [str], audio_role?: "original"\|"vocals", config?: partial AlignConfig}` | `Job` (output `{result_id}`) |
 | GET | `/api/projects/{pid}/results/{rid}` | – | `AlignmentResult` (with fresh `stale`) |
 | POST | `/api/projects/{pid}/results/import` | `{text}` (alignment.json content) | `ProjectView` + `result_id` (non-active; staleness recomputed) |
 | POST | `/api/projects/{pid}/results/{rid}/activate` | – | `ProjectView` |
@@ -237,11 +241,16 @@ Every `url` returned for an exported file (mix, video, burn, task video, this li
 | POST | `/api/projects/{pid}/results/{rid}/units/{uid}/lock` | `{locked}` | `UnitTiming`; 400 when the unit has no times to lock |
 | POST | `/api/projects/{pid}/results/{rid}/units/{uid}/restore` | `{manual: ManualEdit\|null}` | `UnitTiming` (undo/redo support) |
 | POST | `/api/projects/{pid}/results/{rid}/lines/{lid}/retime` | `{start_ms?, end_ms?}` | `{units: [UnitTiming]}`: the line's timed units shifted so the first starts at `start_ms`, or with `end_ms` too mapped onto `[start_ms, end_ms)` (proportions kept; `end_ms` alone moves only the end); each becomes a locked manual edit. 400 when the line has no timed units or the times are out of order / past the audio |
+| POST | `/api/projects/{pid}/results/{rid}/lines/{lid}/align-sequence` | `{start_ms}` | `{units: [UnitTiming]}`: align the first unit to `start_ms`, preserve each unit's duration and existing pauses, and close overlaps; every updated unit is saved as a manual edit |
 | POST | `/api/projects/{pid}/results/{rid}/units/retime` | `{unit_ids, start_ms?, end_ms?}` | `{units: [UnitTiming]}`: the same for any set of timed units (may span lines), taken together by their outer edges |
-| POST | `/api/projects/{pid}/results/{rid}/adopt` | `{from_result_id?, candidate_id?, line_ids: [str]}` | `AlignmentResult` (copies non-locked unit times of the lines from a local rerun or a candidate; locked units untouched) |
+| POST | `/api/projects/{pid}/results/{rid}/adopt` | `{from_result_id?, candidate_id?, line_ids: [str], override_locked?: bool}` | `AlignmentResult` (copies unit times of the lines from a local rerun or candidate; locked units are untouched unless `override_locked` is true for lines marked as bounded re-alignments) |
 
 A local rerun (`align` with `line_ids`) creates a new partial result with `parent_result_id`; it never overwrites the parent.
 In plain mode it decodes only the stretch between the neighbouring lines' times in the previous result. The UI compares and adopts per line.
+For a bounded re-alignment, `line_bounds` maps each `force_line_ids` entry to its selected `[start_ms, end_ms]` window.
+It decodes that line independently without carrying its previous manual times; adopting with `override_locked: true`
+replaces every unit time on that line while retaining the manual edit history. This override is refused for ordinary
+reruns and candidates.
 
 Two hints of a full run (never changing a time by themselves; not on local reruns). In LRC mode the main voice is decoded once
 more without the lyrics' times (`config.checks.cross_check_ms`, default 1000; 0 = off): a line placed that differently gets
@@ -299,7 +308,8 @@ Warnings say when the result is stale or partial and how many lines were skipped
 | GET | `/api/projects/{pid}/singers/markers` | – | `{lines: [{line_id, text, prefix, names, everyone}], names, existing}`: lines that start with singer names (“A：”, “（XX）”, “【XX】”; a name must start at least two lines) |
 | POST | `/api/projects/{pid}/singers/markers` | `{names?: [str], strip?: true}` | `ProjectView` + `messages`: those lines assigned to the named singers (new names added to the style; “全员 / 合 / ALL …” = every one of them); `strip` takes the names out of the lyrics (the text changes: results become outdated) |
 | POST | `/api/projects/{pid}/karaoke/preview` | `{t_ms, style?, background?: "auto"\|"black"}` | `image/png` of the whole frame at `t_ms` (libass, the video's displayed size) |
-| POST | `/api/projects/{pid}/karaoke/burn` | `{background?: "auto"\|"black", audios?: ["original"\|"instrumental"\|"mix"\|"none", …], quality?: "standard"\|"high", vocal_keep_pct?: 0–100}`（每种声音一个视频；`instrumental` 去掉人声，`mix` 保留 `vocal_keep_pct`；旧的单个 `audio` 仍可用） | `Job` (kind `burn`); output `{filename, url, videos: [{filename, url, label, version}], warnings}`（`filename` / `url` 是第一个） |
+| POST | `/api/projects/{pid}/karaoke/burn` | `{background?: "auto"\|"black", audios?: ["original"\|"instrumental"\|"mix"\|"none", …], quality?: "standard"\|"high", vocal_keep_pct?: 0–100, splice?: bool, splice_ranges?: [[start, end], …], pitch_overlay?: bool}`（每种声音一个视频；`instrumental` 去掉人声，`mix` 保留 `vocal_keep_pct`；旧的单个 `audio` 仍可用。`splice`（只影响 `instrumental` / `mix`）：无人声段（前奏/间奏/尾奏，按对齐行时间轴找）直接保留原曲，人声段才用消音伴奏——分离模型连同人声一起削掉的二胡等器乐因此保留；`splice_ranges`（秒数或 `"m:ss"`）改为手动指定保留原曲的段落（歌词里没有的和声段自动检测会漏），空数组 = 全曲消音；`pitch_overlay` 默认 `false`，设为 `true` 时在烧录视频上叠加音高曲线和实时估算音名；优先使用当前有效的人声分轨，没有时回退原曲并在 `warnings` 提示） | `Job` (kind `burn`); output `{filename, url, videos: [{filename, url, label, version}], warnings}`（`filename` / `url` 是第一个） |
+| GET | `/api/projects/{pid}/karaoke/splice-gaps` | — | `{gaps: [{start, end, label}], rejected: [{start, end, label}]}`：按对齐行时间轴自动检测出的无人声段（秒 + `m:ss–m:ss`），手动拼接编辑器用它做初始值；`rejected` 是按歌词看似无人声、但人声分轨里仍有歌声而被跳过的段落（不替换为原曲） |
 
 **Countdown** (开唱倒计时): `KaraokeStyle.countdown = {intro: true, interlude: true, min_gap_ms: 6000 (2000–30000), dots: 3 (2–5)}`:
 dots above the start of the first line (`intro`) and of a line after a pause of at least `min_gap_ms` since everything before it
@@ -366,7 +376,7 @@ unknown values → default).
 | POST | `/api/storage/clean` | `{cache?, leftovers?}` | the same view plus `freed`. The cache is refused (409) while a task or operation runs; leftovers skip projects something is working on |
 | POST | `/api/projects/{pid}/storage/clean` | `{exports?: true \| [filename…], stems?: true}` | the same view plus `freed`: exported files (all or the ones named), the separated stems (their entries and files). 409 while a task or operation works on the project |
 | GET | `/api/diagnostics` | `?task=&job=` | `{text}`: a report to paste into a bug report (version, system, Python, torch / GPU, ffmpeg + libass, the video encoder, the main settings, the task's / job's error, stages and traceback when given, the end of `~/.kara_align/logs/milikara.log`); the home folder is shown as `~`, never an API key |
-| GET | `/api/settings` | – | `AppSettings` (`check_updates`: look for a newer version when the app is opened; `hardware_encoding` (default true): burn videos with a working GPU encoder, falling back to libx264; `ai.api_key` is never returned; `ai.has_api_key`, `ai.env_key_present` instead). `ai.enabled`: AI readings on / off (simple-mode tasks); `ai.provider`: `manual` (copy the prompt into any web chat and paste the reply) \| `claude` \| `codex` \| `openai`. Settings from before the switch are read as: `provider: "none"` → off + `manual`; a CLI / API provider → on, unless the old `simple.ai_readings` was false |
+| GET | `/api/settings` | – | `AppSettings` (`check_updates`: look for a newer version when the app is opened; `hardware_encoding` (default true): burn videos with a working GPU encoder, falling back to libx264; `ai.api_key` is never returned; `ai.has_api_key`, `ai.env_key_present` instead). `ai.enabled`: AI readings on / off (simple-mode tasks); `ai.provider`: `manual` (copy the prompt into any web chat and paste the reply) \| `claude` \| `codex` \| `openai`; `ai.lang_hint`: free-text language / dialect note appended to the readings prompt (e.g. 琉球语), honoured ahead of the built-in rules. Settings from before the switch are read as: `provider: "none"` → off + `manual`; a CLI / API provider → on, unless the old `simple.ai_readings` was false |
 | PUT | `/api/settings` | partial `{ai?, simple?}` (nested merge); `ai.api_key` replaces the key only when non-empty, `ai.clear_api_key: true` removes it, `simple.reset_karaoke: true` resets the simple mode's style to the built-in 暖阳 | `AppSettings`; 400 `设置无效：…` for an invalid value |
 | GET | `/api/ai/providers?refresh=0` | – | `[{id: "claude"\|"codex"\|"openai", label, available, version, detail}]`; for the CLIs also `locations: [{source: "path"\|"app"\|"wsl"\|"custom", program, distro, version, where, label}]` (every place found: PATH, a desktop app's own copy — the Claude app's `…/Claude/claude-code/<version>/`, the ChatGPT / Codex app's `codex-cli` — and, on Windows, each WSL distribution, probed with the user's login shell), `where` (the setting) and `chosen` (the one used, or null with the reason in `detail`). WSL results are cached 10 min; `refresh=1` looks again. Settings: `ai.claude_cli` / `ai.codex_cli` = `{where: "auto"\|"path"\|"app"\|"wsl:<distro>"\|"custom", path}`; "auto" tries PATH, the app's copy, then WSL |
 | POST | `/api/ai/test` | optional overrides of the AI settings | `{ok, reply?, model?, elapsed_s?, cost_usd?, error?}` |

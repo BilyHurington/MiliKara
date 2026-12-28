@@ -112,12 +112,15 @@ export function ReviewPage() {
     return n;
   });
 
-  const rerun = () => {
-    if (!rerunIds.length) return toast('info', '请先在左侧勾选要重跑的行');
+  const startRerun = (lineIds: string[], lineBounds?: Record<string, [number, number]>) => {
+    if (!lineIds.length) return toast('info', '请先在左侧勾选要重跑的行');
     void run(async () => {
-      const job = await api.post<Job>(ppath('/align'), { line_ids: rerunIds });
+      const body = lineBounds
+        ? { line_ids: lineIds, force_line_ids: lineIds, line_bounds: lineBounds }
+        : { line_ids: lineIds };
+      const job = await api.post<Job>(ppath('/align'), body);
       trackJob(job, {
-        label: '局部重跑',
+        label: lineBounds ? '按边界重排' : '局部重跑',
         onDone: async (j) => {
           if (!isOpenProject(j.project_id)) return;  // another project is open now
           await refreshProject();
@@ -128,8 +131,16 @@ export function ReviewPage() {
           }
         },
       });
-      toast('info', `已开始局部重跑 ${rerunIds.length} 行`, '完成后可在“局部重跑”中对比并按行采用');
+      toast('info', `已开始${lineBounds ? '按边界重排' : '局部重跑'} ${lineIds.length} 行`,
+        lineBounds ? '结果完成后可试听、对比；采用时会替换本行所有人工锁定时间' : '完成后可在“局部重跑”中对比并按行采用');
     }, '无法开始局部重跑');
+  };
+  const rerun = () => startRerun(rerunIds);
+  const rerunReassign = (start: number, end: number) => {
+    if (!selStat) {
+      return toast('error', '本行没有完整的行首/行尾时间，无法按边界重排');
+    }
+    startRerun([selStat.line.id], { [selStat.line.id]: [start, end] });
   };
 
   const jumpToIssue = (i: Issue) => {
@@ -249,6 +260,7 @@ export function ReviewPage() {
                         info={info}
                         selUnitId={selUnitId}
                         onRerun={rerun}
+                        onRerunReassign={rerunReassign}
                         rerunBusy={rerunBusy}
                         contextTexts={lineTexts}
                       />

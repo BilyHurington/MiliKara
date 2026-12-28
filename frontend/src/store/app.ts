@@ -393,7 +393,9 @@ export function projectName(pid: string | null | undefined): string | null {
 }
 
 export const JOB_LABELS: Record<string, string> = {
-  align: '对齐', separate: '人声分离', mix: '混音导出', video: '视频导出', burn: '生成视频（烧录字幕）', ai: 'AI 注音', calibrate: '自动匹配偏移',
+  align: '对齐', separate: '人声分离', 'separation-range-preview': '区间二次分离',
+  'separation-range-apply': '应用区间分离', mix: '混音导出', video: '视频导出',
+  burn: '生成视频（烧录字幕）', ai: 'AI 注音', calibrate: '自动匹配偏移',
 };
 const DONE_TEXT: Record<string, string> = { ai: 'AI 注音已返回结果：请在“注音与分离 → AI 注音”第 3 步预览并应用' };
 

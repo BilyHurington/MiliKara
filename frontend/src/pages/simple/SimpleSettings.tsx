@@ -13,7 +13,7 @@ import { AiSettingsForm } from '@/components/AiSettingsForm';
 import { DiagnosticsButton } from '@/components/DiagnosticsButton';
 import { loadStorage, StorageDialog } from '@/components/StorageDialog';
 import { StylePanel } from '@/components/karaoke/StylePanel';
-import { arrowNav, Button, Callout, Card, CardBody, CardHeader, Field, Segmented, Select, Spinner, Switch } from '@/components/ui';
+import { arrowNav, Button, Callout, Card, CardBody, CardHeader, Field, Input, Segmented, Select, Spinner, Switch } from '@/components/ui';
 import { HelpButton, resetTips } from '@/components/guide/Help';
 
 type Simple = AppSettings['simple'];
@@ -118,21 +118,75 @@ export function SimpleSettings() {
                 )}
                 <Switch checked={s.separate} onChange={(v) => save({ separate: v })} label="分离人声" />
                 {s.separate && (
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <Field label="模型">
-                      <Select value={s.separation_preset} disabled={!info} onChange={(e) => save({ separation_preset: e.target.value })}>
-                        {/* the saved choice is always listed, also while the list loads or when it is no longer offered */}
-                        {!info?.separation_presets.some((p) => p.name === s.separation_preset) && (
-                          <option value={s.separation_preset}>{s.separation_preset}{info ? '（不可用）' : '（读取模型列表中…）'}</option>
-                        )}
-                        {(info?.separation_presets ?? []).map((p) => <option key={p.name} value={p.name}>{p.name}（{p.architecture}）</option>)}
-                      </Select>
-                    </Field>
-                    <Group label="运行设备">
-                      <Segmented<'auto' | 'cpu'> label="运行设备" value={s.separation_device} onChange={(v) => save({ separation_device: v })}
-                        options={[{ value: 'auto', label: '自动（GPU / MPS）' }, { value: 'cpu', label: '仅 CPU' }]} />
-                    </Group>
-                  </div>
+                  <>
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <Field label="模型">
+                        <Select value={s.separation_preset} disabled={!info} onChange={(e) => save({ separation_preset: e.target.value })}>
+                          {/* the saved choice is always listed, also while the list loads or when it is no longer offered */}
+                          {!info?.separation_presets.some((p) => p.name === s.separation_preset) && (
+                            <option value={s.separation_preset}>{s.separation_preset}{info ? '（不可用）' : '（读取模型列表中…）'}</option>
+                          )}
+                          {(info?.separation_presets ?? []).map((p) => <option key={p.name} value={p.name}>{p.name}（{p.architecture}）</option>)}
+                        </Select>
+                      </Field>
+                      <Group label="运行设备">
+                        <Segmented<'auto' | 'cpu'> label="运行设备" value={s.separation_device} onChange={(v) => save({ separation_device: v })}
+                          options={[{ value: 'auto', label: '自动（GPU / MPS）' }, { value: 'cpu', label: '仅 CPU' }]} />
+                      </Group>
+                    </div>
+                    <div className="overflow-hidden rounded-lg border border-line text-xs">
+                      <table className="w-full text-left">
+                        <thead>
+                          <tr className="bg-surface-2 text-fg">
+                            <th className="px-3 py-1.5 font-medium">模型</th>
+                            <th className="px-3 py-1.5 font-medium">什么时候用</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-line text-muted">
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">karaoke-roformer</td>
+                            <td className="px-3 py-1.5">默认：卡拉OK伴唱，只消主唱，和声留在伴奏里；有二胡、萨克斯等像人声的器乐时也不容易误伤</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">melband-roformer</td>
+                            <td className="px-3 py-1.5">要提取全部人声（含和声）时用；分离干净，速度与质量平衡</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">bs-roformer</td>
+                            <td className="px-3 py-1.5">极限人声提取质量，耗时约为 melband 的 1.5–2 倍</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">mdx-fast</td>
+                            <td className="px-3 py-1.5">最快，质量较低，适合快速试听</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">demucs-htdemucs</td>
+                            <td className="px-3 py-1.5">四分轨模型：鼓、贝斯、其他合并为伴奏</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">mdx23c-instvoc</td>
+                            <td className="px-3 py-1.5">高频时间分辨率好：女高音、演歌 / 岛呗式高音区、大颤音的残留明显更少</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">kim-vocal-2</td>
+                            <td className="px-3 py-1.5">高音域人声干净；注意会把和声也一并剥掉</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">instvoc-duality-v2</td>
+                            <td className="px-3 py-1.5">训练集偏日系 / anisong，日式高音女声更稳</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">melband-roformer-hi</td>
+                            <td className="px-3 py-1.5">高音增强：先降 3 个半音分离再还原，再用 MDX23C 二次清理残留高音；耗时约为 3 倍，清理会把和声也剥掉</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">karaoke-roformer-hi</td>
+                            <td className="px-3 py-1.5">保留和声 + 高音增强：降 3 个半音分离再还原，不做二次清理（和声不会被误剥）</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </CardBody>
             </Card>
@@ -178,6 +232,14 @@ export function SimpleSettings() {
                     label="使用显卡编码（更快）" />
                   <p className="mt-1 text-xs text-muted">有可用的显卡编码器（NVIDIA / Intel / AMD，Mac 上烧录进视频时）就用它，否则或失败时自动改用 CPU。对画质不满意可以关掉。详细模式导出的视频也使用这个设置。</p>
                 </div>
+                <Field label="导出目录" hint="留空 = 每个项目自己的 exports 文件夹（~/.kara_align/projects/<项目>/exports）。设置后所有项目的导出视频和混音都写进这个目录。">
+                  <Input defaultValue={settings.export_dir ?? ''} key={`e-${settings.export_dir}`}
+                    placeholder="例如 C:\Users\me\Documents\My Workspace\karaoke\Video"
+                    onBlur={(e) => {
+                      const v = e.target.value.trim();
+                      if (v !== (settings.export_dir ?? '')) void run(() => saveSettings({ export_dir: v }), '保存设置失败');
+                    }} />
+                </Field>
               </CardBody>
             </Card>
           )}

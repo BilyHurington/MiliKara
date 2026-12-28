@@ -1,13 +1,13 @@
 // Right column: timing summary of the selected line and its unit table.
 
 import { Lock, LockOpen, MoveHorizontal, Play, RefreshCw, RotateCcw } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import { cn, fmtMs, fmtSigned, ROLE_LABEL, STATUS_LABEL } from '@/lib/format';
 import type { AlignmentResult, UnitTiming } from '@/lib/types';
 import { toast, useApp, selectUnit, selectedUnitIds } from '@/store/app';
-import { clearUnitManual, retimeLine, setUnitLock, setUnitTimes } from '@/store/edits';
+import { alignLineSequence, clearUnitManual, retimeLine, setUnitLock, setUnitTimes } from '@/store/edits';
 import { Badge, Button, IconButton, NumberInput, Table, Td, Th, Tip } from '@/components/ui';
 import { flagHelp, flagLabel, unitsRange, type LineStats, type UnitInfo } from './helpers';
 
@@ -23,12 +23,13 @@ export function playUnit(u: UnitTiming) {
   player.playRange(u.start_ms, u.end_ms, { loop: true, padMs: 150 });
 }
 
-export function LineDetail({ stat, result, info, selUnitId, onRerun, rerunBusy, contextTexts }: {
+export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReassign, rerunBusy, contextTexts }: {
   stat: LineStats;
   result: AlignmentResult;
   info: Map<string, UnitInfo>;
   selUnitId: string | null;
   onRerun: () => void;
+  onRerunReassign: (start: number, end: number) => void;
   rerunBusy: boolean;
   contextTexts: Map<string, string>;
 }) {
@@ -36,6 +37,8 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, rerunBusy, 
   const selIds = useApp((s) => s.selUnitIds);  // (a stable array: derived below, not in the selector)
   const multi = selectedUnitIds({ selUnitId, selUnitIds: selIds });
   const editable = !result.stale;
+  const [translateLine, setTranslateLine] = useState(false);
+  const [sequenceBusy, setSequenceBusy] = useState(false);
   const range = unitsRange(stat.units);
   const tbodyRef = useRef<HTMLTableSectionElement>(null);
 
@@ -59,16 +62,49 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, rerunBusy, 
     void setUnitTimes(u.unit_id, start, end, result.id);
   };
 
-  // the whole line: a new start shifts it, a new end stretches it (the start stays)
   const lineStart = range ? range[0] : null;
   const lineEnd = range ? range[1] : null;
+  const alignSequence = () => {
+    if (lineStart === null) return;
+    setSequenceBusy(true);
+    void alignLineSequence(stat.line.id, lineStart, result.id).finally(() => setSequenceBusy(false));
+  };
+  const timedUnits = stat.units.filter((u) => u.start_ms !== null && u.end_ms !== null);
+  const firstUnit = timedUnits.reduce<UnitTiming | null>(
+    (first, u) => first === null || u.start_ms! < first.start_ms! ? u : first, null,
+  );
+  const lastUnit = timedUnits.reduce<UnitTiming | null>(
+    (last, u) => last === null || u.end_ms! > last.end_ms! ? u : last, null,
+  );
   const moveLine = (start: number | null, end: number | null) => {
     if (start === null && end === null) return;
     if (start !== null && start < 0) return toast('error', '时间不能为负');
     if (start !== null && end !== null && end <= start) return toast('error', '行尾必须晚于行首');
     void retimeLine(stat.line.id, start, end, result.id);
   };
-
+  const setBoundary = (which: 'start' | 'end', value: number) => {
+    if (value < 0) return toast('error', '时间不能为负');
+    const unit = which === 'start' ? firstUnit : lastUnit;
+    if (!unit) return toast('error', '该行没有可调整的单元时间');
+    let start = which === 'start' ? value : unit.start_ms;
+    let end = which === 'end' ? value : unit.end_ms;
+    const duration = unit.end_ms! - unit.start_ms!;
+    if (which === 'start' && value >= unit.end_ms!) end = value + duration;
+    if (which === 'end' && value <= unit.start_ms!) start = Math.max(0, value - duration);
+    if (start !== null && end !== null && end <= start) {
+      return toast('error', '调整后的单元结束时间必须晚于开始时间');
+    }
+    void setUnitTimes(unit.unit_id, start, end, result.id);
+  };
+  const editBoundary = (which: 'start' | 'end', value: number) => {
+    if (translateLine && lineStart !== null && lineEnd !== null) {
+      const current = which === 'start' ? lineStart : lineEnd;
+      const delta = value - current;
+      moveLine(lineStart + delta, lineEnd + delta);
+    } else {
+      setBoundary(which, value);
+    }
+  };
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -82,9 +118,23 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, rerunBusy, 
           {result.stale ? (
             <Button size="sm" icon={<RefreshCw className="size-3.5" />} disabled disabledReason="该结果已过期：请先在“对齐”中重新对齐">局部重跑</Button>
           ) : (
-            <Tip content="只重新对齐本行（及选中的行），生成一个局部结果供对比；不会覆盖当前结果与人工锁定">
-              <Button size="sm" icon={<RefreshCw className="size-3.5" />} onClick={onRerun} loading={rerunBusy}>局部重跑</Button>
-            </Tip>
+            <>
+              <Tip content="只重新对齐本行（及选中的行），生成一个局部结果供对比；不会覆盖当前结果与人工锁定">
+                <Button size="sm" icon={<RefreshCw className="size-3.5" />} onClick={onRerun} loading={rerunBusy}>局部重跑</Button>
+              </Tip>
+              <Tip content="把当前行首/行尾作为重跑范围，重新对齐本行所有字；采用结果时会替换本行人工锁定时间">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon={<RefreshCw className="size-3.5" />}
+                  onClick={() => lineStart !== null && lineEnd !== null && onRerunReassign(lineStart, lineEnd)}
+                  loading={rerunBusy}
+                  disabled={lineStart === null || lineEnd === null}
+                >
+                  按边界重排
+                </Button>
+              </Tip>
+            </>
           )}
         </div>
       </div>
@@ -122,21 +172,44 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, rerunBusy, 
       )}
 
       {editable && range && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-line px-4 py-2.5 text-[13px]">
-          <span className="flex items-center gap-1.5 font-medium"><MoveHorizontal className="size-4 text-muted" />整行</span>
-          <label className="flex items-center gap-1.5 text-muted">行首
-            <NumberInput className="w-28" value={lineStart} min={0} onCommit={(v) => v !== null && moveLine(v, null)} />
-          </label>
-          <label className="flex items-center gap-1.5 text-muted">行尾
-            <NumberInput className="w-28" value={lineEnd} min={0} onCommit={(v) => v !== null && moveLine(lineStart, v)} />
-          </label>
-          <span className="flex gap-1">
-            {[-100, -10, 10, 100].map((d) => (
-              <Button key={d} size="xs" variant="secondary" className="tabular font-mono"
-                onClick={() => lineStart !== null && moveLine(lineStart + d, null)}>{d > 0 ? '+' : '−'}{Math.abs(d)} ms</Button>
-            ))}
+        <div className="space-y-2 rounded-xl border border-line px-4 py-2.5 text-[13px]">
+          <div className="flex items-center justify-between gap-3">
+            <span className="flex items-center gap-1.5 font-medium"><MoveHorizontal className="size-4 text-muted" />整行</span>
+            <div className="flex items-center gap-3">
+              <Tip content="首个单元起点对齐行首，保留各字时长和原有停顿；重叠处改为相接。保存为人工时间，可一次撤销">
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={alignSequence}
+                  loading={sequenceBusy}
+                  disabled={stat.units.some((u) => u.start_ms === null || u.end_ms === null)}
+                  disabledReason="请先为本行所有单元补齐有效的开始和结束时间"
+                >
+                  一键对齐
+                </Button>
+              </Tip>
+              <label className="flex items-center gap-1.5 text-muted">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-[var(--color-accent)]"
+                  aria-label="平移"
+                  checked={translateLine}
+                  onChange={(e) => setTranslateLine(e.target.checked)}
+                />
+                平移
+              </label>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <BoundaryInput label="行首" value={lineStart} onCommit={(v) => editBoundary('start', v)} onCapture={(v) => editBoundary('start', v)} onNudge={(v) => editBoundary('start', v)} />
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <BoundaryInput label="行尾" value={lineEnd} onCommit={(v) => editBoundary('end', v)} onCapture={(v) => editBoundary('end', v)} onNudge={(v) => editBoundary('end', v)} />
+          </div>
+          <span className="block text-xs text-subtle">
+            行首/行尾默认只调整对应边界单元；勾选“平移”后会同步移动整行。输入或取播放头后，离开输入框即保存；播放头超出原区间时，边界单元保留原时长。
+            “一键对齐”会将首个单元起点对齐行首，后续单元保留原时长和停顿，并把重叠处改为相接；整行保存为人工时间，可用一次 ⌘Z / Ctrl+Z 撤销。单独的时间修改也可撤销。
           </span>
-          <span className="text-xs text-subtle">改行首：整行平移；改行尾：按比例伸缩。只动其中几个字：在表格或波形上 Shift / ⌘ 点选后，在波形上一起拖动。改过的单元都会锁定，可以 ⌘Z / Ctrl+Z 撤销</span>
         </div>
       )}
 
@@ -238,6 +311,109 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, rerunBusy, 
           })}
         </tbody>
       </Table>
+    </div>
+  );
+}
+
+function BoundaryInput({ label, value, onCommit, onCapture, onNudge }: {
+  label: string;
+  value: number | null;
+  onCommit: (value: number) => void;
+  onCapture: (value: number) => void;
+  onNudge: (value: number) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [hovered, setHovered] = useState(false);
+  const [draft, setDraft] = useState<string | null>(null);
+  const capturedValue = useRef<number | null>(null);
+  const cancelled = useRef(false);
+
+  const commit = (raw: string) => {
+    if (cancelled.current) {
+      cancelled.current = false;
+      capturedValue.current = null;
+      setDraft(null);
+      return;
+    }
+    const captured = capturedValue.current;
+    capturedValue.current = null;
+    setDraft(null);
+    const text = raw.trim();
+    if (captured === null && !text) return;
+    const next = captured ?? Number(text);
+    if (!Number.isFinite(next) || next === value) return;
+    if (captured !== null) onCapture(next);
+    else onCommit(next);
+  };
+
+  return (
+    <div className="flex items-center gap-1.5 text-muted" onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}>
+      <label className="flex items-center gap-1.5" htmlFor={`line-boundary-${label}`}>
+        {label}
+        <input
+          ref={inputRef}
+          id={`line-boundary-${label}`}
+          aria-label={label}
+          className="focus-ring h-8 w-28 rounded-lg border border-line bg-surface px-2 font-mono text-[13px] text-fg tabular transition hover:border-line-strong focus:border-accent"
+          type="number"
+          inputMode="numeric"
+          min={0}
+          step={1}
+          value={draft ?? (value === null ? '' : String(value))}
+          onFocus={() => {
+            if (capturedValue.current === null && draft === null) setDraft(value === null ? '' : String(value));
+          }}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={(e) => commit(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') e.currentTarget.blur();
+            if (e.key === 'Escape') {
+              cancelled.current = true;
+              capturedValue.current = null;
+              setDraft(null);
+              e.currentTarget.blur();
+            }
+          }}
+        />
+      </label>
+      <Button
+        size="xs"
+        variant="secondary"
+        disabled={!hovered}
+        title="鼠标移入后可取当前播放头时间"
+        aria-label={`取播放头：${label}`}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => {
+          const current = Math.max(0, Math.round(player.positionMs()));
+          capturedValue.current = current;
+          setDraft(String(current));
+          inputRef.current?.focus();
+        }}
+      >
+        取播放头
+      </Button>
+      <span className="flex gap-1">
+        {[-100, -10, 10, 100].map((delta) => (
+          <Button
+            key={delta}
+            size="xs"
+            variant="secondary"
+            className="tabular font-mono"
+            aria-label={`${label} ${delta > 0 ? '+' : '−'}${Math.abs(delta)} ms`}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              const raw = inputRef.current?.value ?? '';
+              const current = capturedValue.current ?? (raw.trim() ? Number(raw) : value);
+              if (current === null || !Number.isFinite(current)) return;
+              capturedValue.current = null;
+              setDraft(null);
+              onNudge(current + delta);
+            }}
+          >
+            {delta > 0 ? '+' : '−'}{Math.abs(delta)} ms
+          </Button>
+        ))}
+      </span>
     </div>
   );
 }

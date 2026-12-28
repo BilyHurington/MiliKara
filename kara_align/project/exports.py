@@ -248,6 +248,13 @@ def export_lrc_calibrated(project: Project) -> ExportOutput:
             dropped += 1  # a credit / end mark before the audio start
             continue
         out.append(f"[{fmt_lrc_ts(ms)}]{ln.text}")
+        # an end folded in from a spacer line at import goes back out as one,
+        # so re-importing this file folds it in again
+        if ln.kind == "lyric" and ln.sing and ln.imported_start_ms is not None \
+                and ln.imported_end_ms is not None and ln.imported_end_ms > ln.imported_start_ms:
+            end = ms + (ln.imported_end_ms - ln.imported_start_ms)
+            if end >= 0:
+                out.append(f"[{fmt_lrc_ts(end)}]")
     if untimed:
         warnings.append(f"{untimed} 行没有时间，按原样写出（不带时间标签）")
     if dropped:

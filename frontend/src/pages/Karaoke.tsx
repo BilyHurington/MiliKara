@@ -1,7 +1,7 @@
 // Step 7: karaoke subtitles — presets, settings, a live libass preview at any
 // moment, ASS download and one-click burn-in.
 
-import { ArrowRight, ChevronLeft, ChevronRight, Crosshair, Disc3, Download, Film, Flame, Image as ImageIcon, Loader2, Sparkles, Subtitles, Trash2, Upload } from 'lucide-react';
+import { ArrowRight, ChevronLeft, ChevronRight, Crosshair, Disc3, Download, Film, Flame, Image as ImageIcon, Loader2, Sparkles, Subtitles, Trash2, Upload, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '@/lib/api';
 import { fmtMs, fmtRelative, parseTime } from '@/lib/format';
@@ -10,12 +10,12 @@ import type { AudioVersion, BurnedVideo, FontFamily, Job, KaraokeStyle, PictureI
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import {
-  ppath, resumeJobs, run, setPV, setStep, toast, trackJob, useActiveResult, useApp, useJob, useProject, useResult,
+  cancelJob, ppath, resumeJobs, run, setPV, setStep, toast, trackJob, useActiveResult, useApp, useJob, useProject, useResult,
 } from '@/store/app';
 import { DownloadButton } from '@/components/DownloadButton';
 import { RecentExports } from '@/components/RecentExports';
 import {
-  Badge, Button, Callout, Card, CardBody, CardHeader, EmptyState, Input, MultiToggle, PageHeader, Progress, Segmented, Select, SliderField, Tip,
+  Badge, Button, Callout, Card, CardBody, CardHeader, ConfirmButton, EmptyState, Input, MultiToggle, PageHeader, Progress, Segmented, Select, SliderField, Tip,
 } from '@/components/ui';
 import { StylePanel } from '@/components/karaoke/StylePanel';
 import { BACKGROUND_ACCEPT } from '@/pages/input/AudioCard';
@@ -38,6 +38,7 @@ export function KaraokePage() {
   const [songInfo, setSongInfo] = useState<SongInfo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [trimBackgroundStart, setTrimBackgroundStart] = useState(false);
   const dirty = useRef(false);
   const pid = project.id;
   const styleCol = useFitHeight();
@@ -182,8 +183,10 @@ export function KaraokePage() {
       <SingersNote style={style} />
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(300px,340px)] xl:grid-cols-[minmax(0,1fr)_380px]">
         <div className="min-w-0 space-y-6">
-          <PreviewCard style={style} lines={lines} refreshKey={`${songInfo?.text ?? ''}|${lines.map((l) => l.countdown ?? '').join()}`} />
-          <BurnCard style={style} patch={patch} beforeBurn={flush} />
+          <PreviewCard style={style} lines={lines} refreshKey={`${songInfo?.text ?? ''}|${lines.map((l) => l.countdown ?? '').join()}`}
+            trimBackgroundStart={trimBackgroundStart} />
+          <BurnCard style={style} patch={patch} beforeBurn={flush} trimBackgroundStart={trimBackgroundStart}
+            onTrimBackgroundStart={setTrimBackgroundStart} />
           <RecentExports jobKinds={['burn']} match={(n) => /-karaoke.*\.(mp4|mkv|mov)$/i.test(n)} first={3}
             title="导出过的视频" description="这个项目生成过的带字幕视频，最新的在前。" />
         </div>
@@ -242,7 +245,9 @@ function Header() {
 
 // ------------------------------------------------------------------ preview
 
-function PreviewCard({ style, lines, refreshKey }: { style: KaraokeStyle; lines: LineSpan[]; refreshKey: string }) {
+function PreviewCard({ style, lines, refreshKey, trimBackgroundStart }: {
+  style: KaraokeStyle; lines: LineSpan[]; refreshKey: string; trimBackgroundStart: boolean;
+}) {
   const [lineIdx, setLineIdx] = useState(0);
   const [pct, setPct] = useState(40);
   const [custom, setCustom] = useState<number | null>(null);
@@ -269,7 +274,7 @@ function PreviewCard({ style, lines, refreshKey }: { style: KaraokeStyle; lines:
       try {
         const res = await fetch(ppath('/karaoke/preview'), {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ style, t_ms: t, background: bg }),
+          body: JSON.stringify({ style, t_ms: t, background: bg, trim_background_start: trimBackgroundStart }),
         });
         if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `HTTP ${res.status}`);
         const blob = await res.blob();
@@ -283,7 +288,7 @@ function PreviewCard({ style, lines, refreshKey }: { style: KaraokeStyle; lines:
       }
     }, 350);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [lookKey, t, bg, refreshKey, picKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [lookKey, t, bg, refreshKey, picKey, trimBackgroundStart]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const go = (i: number) => { setCustom(null); setLineIdx(Math.max(0, Math.min(lines.length - 1, i))); };
   const followPlayhead = () => {
@@ -454,8 +459,9 @@ function BackgroundControl({ pic }: { pic: PictureInfo }) {
 
 // ------------------------------------------------------------------ export / burn
 
-function BurnCard({ style, patch, beforeBurn }: {
+function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgroundStart }: {
   style: KaraokeStyle; patch: (fn: (s: KaraokeStyle) => void) => void; beforeBurn: () => Promise<void>;
+  trimBackgroundStart: boolean; onTrimBackgroundStart: (value: boolean) => void;
 }) {
   const view = useApp((s) => s.pv?.view);
   const pic = usePicture();
@@ -463,6 +469,10 @@ function BurnCard({ style, patch, beforeBurn }: {
   const [background, setBackground] = useState<'auto' | 'black'>('auto');
   const [audios, setAudios] = useState<AudioVersion[]>(['original']);
   const [quality, setQuality] = useState<'standard' | 'high'>('standard');
+  const [pitchOverlay, setPitchOverlay] = useState(false);
+  const [splice, setSplice] = useState(false);
+  const [spliceMode, setSpliceMode] = useState<'auto' | 'manual'>('auto');
+  const [spliceRanges, setSpliceRanges] = useState<{ start: string; end: string }[]>([]);
   // the latest finished video of this project (kept after leaving the page)
   const out = job?.status === 'succeeded' && job.output
     ? job.output as { url: string; filename: string; warnings: string[]; videos?: BurnedVideo[] } : null;
@@ -475,9 +485,26 @@ function BurnCard({ style, patch, beforeBurn }: {
   const vocalPct = style.output?.vocal_keep_pct ?? 20;
   const setVocalPct = (v: number) => patch((s) => { s.output = { ...s.output, vocal_keep_pct: v }; });
 
+  const fillAutoGaps = () => run(async () => {
+    const r = await api.get<{ gaps: { start: number; end: number; label: string }[]; rejected?: { label: string }[] }>(ppath('/karaoke/splice-gaps'));
+    setSpliceRanges(r.gaps.map((g) => {
+      const [start, end] = g.label.split('–');
+      return { start, end };
+    }));
+    if (r.gaps.length === 0) toast('warn', '没有检测到超过 8 秒的无人声段，请手动添加');
+    if (r.rejected?.length) toast('warn', '这些段落人声分轨里仍有歌声，已跳过不替换', r.rejected.map((x) => x.label).join('、'));
+  }, '无法获取自动检测结果');
+
   const start = () => run(async () => {
     await beforeBurn();  // the burn uses the saved style: save the latest edit first
-    const j = await api.post<Job>(ppath('/karaoke/burn'), { background, audios, quality, vocal_keep_pct: vocalPct });
+    const body: Record<string, unknown> = {
+      background, audios, quality, vocal_keep_pct: vocalPct, splice, pitch_overlay: pitchOverlay,
+      trim_background_start: trimBackgroundStart,
+    };
+    if (splice && spliceMode === 'manual') {
+      body.splice_ranges = spliceRanges.filter((r) => r.start.trim() && r.end.trim()).map((r) => [r.start.trim(), r.end.trim()]);
+    }
+    const j = await api.post<Job>(ppath('/karaoke/burn'), body);
     trackJob(j, { label: audios.length > 1 ? `生成 ${audios.length} 个视频（烧录字幕）` : '生成视频（烧录字幕）' });
   }, '无法开始生成视频');
 
@@ -500,6 +527,14 @@ function BurnCard({ style, patch, beforeBurn }: {
               options={[{ value: 'auto', label: pic.source === 'background' ? (pic.kind === 'video' ? '背景视频' : '背景图片') : '原视频',
                 disabled: pic.source === 'black' }, { value: 'black', label: '纯黑' }]} />
             <BackgroundControl pic={pic} />
+            {pic.source === 'background' && pic.kind === 'video' && (
+              <label className="flex items-start gap-2 pt-1 text-xs text-muted">
+                <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-[var(--color-accent)]"
+                  checked={trimBackgroundStart} onChange={(e) => onTrimBackgroundStart(e.target.checked)}
+                  aria-label="跳过背景视频开头 0.5 秒" />
+                <span>跳过背景视频开头 0.5 秒<span className="mt-0.5 block text-subtle">仅调整播放起点，预览和生成视频同步应用，不修改原文件。</span></span>
+              </label>
+            )}
           </div>
           <div className="space-y-1.5">
             <div className="text-[13px] font-medium">音频</div>
@@ -515,12 +550,58 @@ function BurnCard({ style, patch, beforeBurn }: {
             <div className="text-[13px] font-medium">画质</div>
             <Segmented size="sm" label="画质" value={quality} onChange={setQuality} options={[{ value: 'standard', label: '标准（较快）' }, { value: 'high', label: '高' }]} />
           </div>
+          <div className="space-y-1.5 md:col-span-3">
+            <label className="flex items-center gap-2 text-[13px] font-medium hover:bg-surface-2 rounded-lg px-1.5 py-1 cursor-pointer">
+              <input type="checkbox" className="size-4 shrink-0 accent-[var(--color-accent)]" checked={pitchOverlay}
+                onChange={(e) => setPitchOverlay(e.target.checked)} aria-label="导出时显示音高曲线和音名" />
+              导出时显示音高曲线和音名
+            </label>
+            <div className="text-xs text-subtle">
+              仅叠加到生成的视频，不影响预览和 ASS 下载。优先分析当前有效的人声分轨；没有时改用原曲并提示。曲线展示全曲音高，播放时标注估算音名（如 E6、G6）；和声或伴奏可能造成误判。
+            </div>
+          </div>
           {audios.includes('mix') && canMix && (
             <div className="space-y-1.5 md:col-span-3">
               <div className="text-[13px] font-medium">人声保留</div>
               <SliderField name="人声保留" value={vocalPct} onChange={setVocalPct} min={0} max={100} step={1} unit="%"
                 trackClassName="min-w-40" />
               <div className="text-xs text-subtle">降低人声时保留多少人声（伴唱是完全去掉人声）；伴奏保持 100%。只用于这里的烧录，不影响“导出”页的混音。</div>
+            </div>
+          )}
+          {(audios.includes('instrumental') || audios.includes('mix')) && canMix && (
+            <div className="space-y-1.5 md:col-span-3">
+              <label className="flex items-center gap-2 text-[13px] font-medium hover:bg-surface-2 rounded-lg px-1.5 py-1 cursor-pointer">
+                <input type="checkbox" className="size-4 shrink-0 accent-[var(--color-accent)]" checked={splice}
+                  onChange={(e) => setSplice(e.target.checked)} aria-label="无人声段保留原曲" />
+                无人声段保留原曲
+              </label>
+              <div className="text-xs text-subtle">前奏 / 间奏 / 尾奏（超过 8 秒没有人声的段落）直接使用原曲：二胡等被分离模型连同人声一起削掉的器乐得以保留；人声段仍用消音伴奏。只影响伴唱和降低人声。自动检测按对齐行时间找段落，并用人声分轨复核——仍能听到歌声的段落会跳过并在烧录警告里列出；高音长音容易让对齐提前结束行，把歌声误判成间奏，有贴回原曲人声的风险，生成后请留意警告。</div>
+              {splice && (
+                <div className="space-y-2 pt-1">
+                  <Segmented size="sm" label="拼接方式" value={spliceMode} onChange={setSpliceMode}
+                    options={[{ value: 'auto', label: '按歌词自动检测' }, { value: 'manual', label: '手动指定' }]} />
+                  {spliceMode === 'manual' && (
+                    <div className="space-y-2">
+                      {spliceRanges.map((r, i) => (
+                        <div key={i} className="flex items-center gap-2">
+                          <Input className="w-20" placeholder="0:00" value={r.start} aria-label="开始"
+                            onChange={(e) => setSpliceRanges(spliceRanges.map((x, j) => j === i ? { ...x, start: e.target.value } : x))} />
+                          <span className="text-subtle">–</span>
+                          <Input className="w-20" placeholder="0:49" value={r.end} aria-label="结束"
+                            onChange={(e) => setSpliceRanges(spliceRanges.map((x, j) => j === i ? { ...x, end: e.target.value } : x))} />
+                          <Button variant="ghost" size="sm" aria-label="删除时间段"
+                            onClick={() => setSpliceRanges(spliceRanges.filter((_, j) => j !== i))}><Trash2 className="size-4" /></Button>
+                        </div>
+                      ))}
+                      <div className="flex flex-wrap gap-2">
+                        <Button variant="outline" size="sm" onClick={() => setSpliceRanges([...spliceRanges, { start: '', end: '' }])}>添加时间段</Button>
+                        <Button variant="outline" size="sm" onClick={fillAutoGaps}>填入自动检测结果</Button>
+                      </div>
+                      <div className="text-xs text-subtle">这些时间段（m:ss）用原曲，其余全用消音伴唱；一个都不填则全曲消音。歌词里没有的和声段落自动检测会漏，请在这里补上。</div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -531,6 +612,13 @@ function BurnCard({ style, patch, beforeBurn }: {
               <Progress value={job!.progress ?? 0} className="flex-1" label="生成视频进度" />
               <span className="text-xs text-muted">{job!.message}</span>
             </div>
+          )}
+          {running && (
+            <ConfirmButton size="sm" variant="outline" icon={<X className="size-4" />}
+              question="确定取消视频烧录？" confirmLabel="确认取消烧录" keepLabel="继续烧录"
+              onConfirm={() => void run(() => cancelJob(job!.id))}>
+              取消烧录
+            </ConfirmButton>
           )}
           <Button variant="primary" onClick={start} loading={!!running} icon={<Flame className="size-4" />}>一键烧录（生成视频）</Button>
         </div>

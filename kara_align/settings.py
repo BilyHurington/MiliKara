@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import threading
+from pathlib import Path
 from typing import Any, Literal, Optional
 from urllib.parse import urlsplit
 
@@ -57,6 +58,9 @@ class AiSettings(_Base):
     api_key: str = ""  # stored locally only; GET returns has_api_key instead
     api_key_env: str = "OPENAI_API_KEY"  # used when no key is stored
     timeout_s: int = Field(default=600, ge=30, le=3600)
+    # free-text language / dialect note appended to the readings prompt (e.g. "这首歌是琉球语
+    # （うちなーぐち），请按琉球语发音注音") — honoured ahead of the built-in language rules
+    lang_hint: str = Field(default="", max_length=500)
     # where Claude Code / Codex run from (found automatically, or chosen / typed by hand)
     claude_cli: CliChoice = Field(default_factory=CliChoice)
     codex_cli: CliChoice = Field(default_factory=CliChoice)
@@ -122,9 +126,9 @@ class TaskStyleOptions(_Base):
 
 
 class SimpleSettings(_Base):
-    default_mode: Literal["plain", "lrc"] = "lrc"
+    default_mode: Literal["plain", "lrc", "separate"] = "lrc"
     separate: bool = True
-    separation_preset: str = "melband-roformer"
+    separation_preset: str = "karaoke-roformer"
     separation_device: Literal["auto", "cpu"] = "auto"
     # LRC offset of new tasks: "manual" = mark the first line when adding; "auto" = detected after
     # separation, asked only when unsure (pipeline.stage_calibrate)
@@ -163,6 +167,19 @@ class AppSettings(_Base):
     check_updates: bool = True
     # burn videos with the graphics card's encoder where one works (karaoke/render.py)
     hardware_encoding: bool = True
+    # custom folder for exported files (videos, mixes); empty = each project's own exports folder
+    export_dir: str = Field(default="", max_length=1000)
+
+    @field_validator("export_dir")
+    @classmethod
+    def _export_dir_abs(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v:
+            return ""
+        p = Path(v).expanduser()
+        if not p.is_absolute():
+            raise ValueError("导出目录必须是绝对路径（如 D:\\Karaoke 或 C:\\Users\\…\\Video）")
+        return str(p)
 
     @model_validator(mode="before")
     @classmethod
@@ -270,6 +287,8 @@ def update(patch: dict) -> AppSettings:
         for key in ("check_updates", "hardware_encoding"):
             if key in patch:
                 cur[key] = bool(patch[key])
+        if "export_dir" in patch:
+            cur["export_dir"] = patch["export_dir"] if isinstance(patch["export_dir"], str) else ""
         if clear:
             cur["ai"]["api_key"] = ""
         s = AppSettings.model_validate(cur)

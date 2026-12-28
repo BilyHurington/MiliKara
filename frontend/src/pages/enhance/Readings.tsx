@@ -257,17 +257,31 @@ function splitUnits(text: string): string[] {
 }
 
 function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; onClose: () => void }) {
+  const project = useProject()!;
   const [reading, setReading] = useState(shown(seg, seg.reading ?? ''));
   const [units, setUnits] = useState(seg.units.map((u) => shown(seg, u.reading)).join(' / '));
   const [confirm, setConfirm] = useState(true);
   const [ruby, setRuby] = useState<'auto' | 'show' | 'hide'>(seg.show_ruby == null ? 'auto' : seg.show_ruby ? 'show' : 'hide');
   const [busy, setBusy] = useState(false);
+  // 同样的词在别处出现时（同 surface、同语言、非隐藏），可以一并改掉
+  const sameCount = useMemo(() => project.lyrics.lines
+    .filter((l) => l.kind === 'lyric')
+    .flatMap((l) => l.segments)
+    .filter((s) => s.id !== seg.id && !s.hidden && s.surface === seg.surface && s.lang === seg.lang).length,
+    [project.lyrics.lines, seg]);
+  const [applySame, setApplySame] = useState(true);
   const unitList = splitUnits(units);
   const joined = unitList.join('');
   const mismatch = unitList.length > 0 && reading.trim() !== '' && joined !== reading.trim();
 
   const pick = (cand: string) => {
     setReading(cand);
+    setUnits('');
+  };
+
+  // 读音改了，旧的单元切分就不再成立：清空，留空由程序按拍重新拆分（也可以再手填）
+  const editReading = (v: string) => {
+    setReading(v);
     setUnits('');
   };
 
@@ -279,9 +293,10 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
         units: unitList.length ? unitList : null,
         confirm,
         ruby,
+        apply_same: applySame && sameCount > 0,
       });
       setPV(pv);
-      toast('ok', `已更新「${seg.surface}」`, `${reading.trim()}${confirm ? ' · 已确认' : ''}`);
+      toast('ok', `已更新「${seg.surface}」`, `${reading.trim()}${confirm ? ' · 已确认' : ''}${applySame && sameCount > 0 ? ` · 相同的 ${sameCount} 处一并更新` : ''}`);
       onClose();
     } finally {
       setBusy(false);
@@ -305,7 +320,7 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
         <Field label="读音" hint={seg.lang === 'ja'
           ? '写实际发音，例如助词 は → わ。用平假名；歌词本里用片假名标的特殊读法（宿敵 → ライバル）就输入片假名，字幕上也显示片假名'
           : `语言：${seg.lang}`}>
-          <Input autoFocus value={reading} onChange={(e) => setReading(e.target.value)} className="font-medium" />
+          <Input autoFocus value={reading} onChange={(e) => editReading(e.target.value)} className="font-medium" />
         </Field>
         {seg.candidates.length > 0 && (
           <div>
@@ -317,7 +332,7 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
             </div>
           </div>
         )}
-        <Field label="发音单元（可选）" hint="用 / 或空格分隔；留空则按拍自动拆分（拗音合并，促音、拨音、长音保留）">
+        <Field label="发音单元（可选）" hint="用 / 或空格分隔；留空则按拍自动拆分（拗音合并，促音、拨音、长音保留）。修改读音时这里自动清空">
           <Input value={units} onChange={(e) => setUnits(e.target.value)} placeholder="例如 き / み" />
         </Field>
         <div className="rounded-xl bg-surface-2 px-4 py-3">
@@ -340,6 +355,10 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
           </Field>
         )}
         <Switch checked={confirm} onChange={setConfirm} label="确认此读音（锁定，规则与 AI 不再覆盖）" />
+        {sameCount > 0 && (
+          <Switch checked={applySame} onChange={setApplySame}
+            label={`相同的词一起改（还有 ${sameCount} 处「${seg.surface}」）`} />
+        )}
         <p className="text-xs text-subtle">单元分组改变时会生成新的单元 ID，旧的人工时间不会被误绑到新单元上。</p>
       </div>
     </Dialog>

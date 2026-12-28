@@ -113,6 +113,8 @@ export function SimpleHome() {
   // "video": the video's own picture; "audio": the song's audio + a picture / looped video behind the subtitles
   const [source, setSource] = usePageDraft<'video' | 'audio'>('simple.source', readSource);
   const [background, setBackground] = usePageDraft<File | null>('simple.background', null);
+  // 只分离人声：可选的独立音源（音质更好时用它做分离，视频只出画面）
+  const [sepAudio, setSepAudio] = usePageDraft<File | null>('simple.sepaudio', null);
   const [lyrics, setLyrics] = usePageDraft('simple.lyrics', '');
   const [name, setName] = usePageDraft('simple.name', '');
   const [busy, setBusy] = useState(false);
@@ -175,12 +177,16 @@ export function SimpleHome() {
     try {
       // big files show how far the upload is (small ones are sent at once)
       const bg = source === 'audio' ? background : null;
-      const progress = file.size + (bg?.size ?? 0) > 8 * 1024 * 1024 ? (f: number) => setUpload(f) : undefined;
+      const extra = mode === 'separate' ? sepAudio : null;
+      const progress = file.size + (bg?.size ?? 0) + (extra?.size ?? 0) > 8 * 1024 * 1024 ? (f: number) => setUpload(f) : undefined;
       if (progress) setUpload(0);
-      const t = await addTask(file, lyrics, mode, name, styleOpts ?? undefined, progress, bg);
+      const t = await addTask(file, lyrics, mode, name, mode === 'separate' ? undefined : styleOpts ?? undefined, progress, bg, extra);
       markOwnTask(t.id);
-      toast('ok', '已开始', mode === 'lrc' ? '读取视频和歌词后请确认开头位置，之后全部自动完成' : active ? '前面的任务完成后自动继续' : '马上开始');
+      toast('ok', '已开始', mode === 'separate'
+        ? '分离人声后自动合成伴奏视频，不做字幕'
+        : mode === 'lrc' ? '读取视频和歌词后请确认开头位置，之后全部自动完成' : active ? '前面的任务完成后自动继续' : '马上开始');
       setFile(null);  // (the background stays: the next song often uses the same one)
+      setSepAudio(null);
       setLyrics('');
       setName('');
     } finally {
@@ -191,6 +197,7 @@ export function SimpleHome() {
 
   // why “开始制作” cannot be used yet (shown on the button and next to it)
   const blocked = !file ? '先放入视频或音频（第 2 步）'
+    : mode === 'separate' ? null
     : detected.kind === 'empty' ? '先粘贴歌词或音乐链接（第 3 步）'
       : detected.kind === 'badlink' ? (detected.label === COLLECTION ? '这是专辑或歌单链接：请粘贴单曲链接' : '这个链接不能获取歌词：只支持网易云音乐 / QQ 音乐')
         : styleOpts?.source === 'saved' && !styleOpts.saved_id ? '第 4 步选了“保存的预设”，请选择一个预设'
@@ -198,11 +205,13 @@ export function SimpleHome() {
 
   const s = settings?.simple;
   const ai = settings?.ai.enabled ? PROVIDER_LABEL[settings.ai.provider] ?? settings.ai.provider : null;
-  const summary = s ? [
-    ai ? `AI 注音：${ai}` : 'AI 注音：关',
-    `人声分离：${s.separate ? '开' : '关'}`,
-    s.auto_export ? '完成后生成视频' : '不自动生成视频',
-  ] : [];
+  const summary = s ? (mode === 'separate'
+    ? ['只分离人声', '完成后自动合成伴奏视频（不做字幕）']
+    : [
+      ai ? `AI 注音：${ai}` : 'AI 注音：关',
+      `人声分离：${s.separate ? '开' : '关'}`,
+      s.auto_export ? '完成后生成视频' : '不自动生成视频',
+    ]) : [];
 
   const elsewhere = useApp((st) => st.info?.tasks_elsewhere);
   return (
@@ -220,14 +229,34 @@ export function SimpleHome() {
             <Segmented<Mode> label="模式" value={mode} onChange={chooseMode} options={[
               { value: 'lrc', label: 'LRC 增强（推荐）', title: '使用歌词里的行时间，长前奏和重复副歌更稳' },
               { value: 'plain', label: '普通', title: '只用歌词文字' },
+              { value: 'separate', label: '只分离人声', title: '只要伴奏：分离人声后把伴奏合进原视频，不做字幕（适合画面已有卡拉OK字幕的视频）' },
             ]} />
             <p className="mt-1.5 text-xs text-muted">
-              {mode === 'lrc'
+              {mode === 'separate'
+                ? '只做人声分离：分出伴奏后自动合进原视频画面，不需要歌词、不做字幕。适合画面本身已带卡拉OK字幕、只缺伴奏版的视频。'
+                : mode === 'lrc'
                 ? '使用歌词里的行时间定位每一行。开始后几秒内会请你确认第一句从哪里开始唱（视频和歌词常常差几百毫秒），之后全部自动完成；歌词没有时间会自动改用普通模式。'
                 : '只用歌词文字，不需要时间，开始后全部自动完成。'}
             </p>
           </StepBlock>
 
+          {mode === 'separate' ? (
+            <StepBlock n={2} title="视频" help="simple.media">
+              <div className="space-y-2">
+                {file ? <FileRow file={file} icon={<Film className="size-5 shrink-0 text-accent" />} onClear={() => setFile(null)} /> : (
+                  <DropZone accept={MEDIA_ACCEPT} onFile={setFile} title="拖入带卡拉OK字幕的视频，也可以点击选择"
+                    hint="MP4 / MOV / MKV …；画面原样保留，声音换成分离出的伴奏；只放音频时导出伴奏音频文件" />
+                )}
+                {sepAudio ? (
+                  <FileRow file={sepAudio} icon={<Music2 className="size-5 shrink-0 text-accent" />} onClear={() => setSepAudio(null)}
+                    note="分离用音源" />
+                ) : (
+                  <DropZone compact accept={AUDIO_ACCEPT} onFile={setSepAudio} title="拖入分离用音源（可选）"
+                    hint="有音质更好的音源（如无损音频）时用它做分离；时长和内容需与视频一致。不选则用视频内嵌音轨" />
+                )}
+              </div>
+            </StepBlock>
+          ) : (
           <StepBlock n={2} title="视频或音频" help="simple.media">
             <Segmented<'video' | 'audio'> label="画面来源" value={source} onChange={(v) => { setSource(v); saveSource(v); }} options={[
               { value: 'video', label: '视频', title: '字幕烧录在视频自己的画面上' },
@@ -256,7 +285,10 @@ export function SimpleHome() {
               )}
             </div>
           </StepBlock>
+          )}
 
+          {mode !== 'separate' && (
+          <>
           <StepBlock n={3} title="歌词" help="simple.lyrics">
             <Textarea value={lyrics} onChange={(e) => setLyrics(e.target.value)} className="h-32"
               aria-label="音乐链接或歌词"
@@ -286,6 +318,8 @@ export function SimpleHome() {
               <TaskStyleStep value={styleOpts} onChange={changeStyle} settings={s} />
             </StepBlock>
           )}
+          </>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-5">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
@@ -303,7 +337,7 @@ export function SimpleHome() {
               {blocked && !busy && <span className="text-xs text-muted" id="start-blocked">{blocked}</span>}
               <Button variant="primary" size="lg" icon={<Play className="size-4" />} loading={busy}
                 disabled={!!blocked} disabledReason={blocked} aria-describedby={blocked ? 'start-blocked' : undefined} onClick={start}>
-                开始制作
+                {mode === 'separate' ? '开始分离' : '开始制作'}
               </Button>
             </div>
           </div>
@@ -388,7 +422,9 @@ function TaskRow({ task: t, ahead, onCalibrate }: { task: PipelineTask; ahead: n
               </button>
             ) : <span className="max-w-full min-w-0 truncate text-[14px] font-semibold" title={t.name || t.media_filename}>{t.name || t.media_filename}</span>}
             <Badge tone={st.tone} dot>{st.label}</Badge>
-            <Badge tone={t.mode === 'lrc' ? 'accent' : 'neutral'}>{t.mode === 'lrc' ? 'LRC' : '普通'}</Badge>
+            <Badge tone={t.mode === 'lrc' ? 'accent' : t.mode === 'separate' ? 'ok' : 'neutral'}>
+              {t.mode === 'lrc' ? 'LRC' : t.mode === 'separate' ? '只分离人声' : '普通'}
+            </Badge>
             {t.style_label && (
               <span className="flex items-center gap-1 rounded-full border border-line px-2 py-0.5 text-[11px] text-muted" title="这个任务的字幕样式">
                 {(t.style_colors ?? []).map((c) => <span key={c} className="size-2.5 rounded-full ring-1 ring-line-strong" style={{ background: c }} />)}
@@ -397,7 +433,9 @@ function TaskRow({ task: t, ahead, onCalibrate }: { task: PipelineTask; ahead: n
             )}
           </div>
           <div className="mt-0.5 truncate text-xs text-muted">
-            {t.media_filename}{t.background_filename ? ` + 背景 ${t.background_filename}` : ''} · {t.lyrics_kind === 'link' ? '音乐链接' : '粘贴的歌词'} · {fmtRelative(t.created)}
+            {t.media_filename}{t.background_filename ? ` + 背景 ${t.background_filename}` : ''}
+            {t.audio_filename ? ` + 音源 ${t.audio_filename}` : ''}
+            {' · '}{t.mode === 'separate' ? '只分离人声' : t.lyrics_kind === 'link' ? '音乐链接' : '粘贴的歌词'} · {fmtRelative(t.created)}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -405,7 +443,12 @@ function TaskRow({ task: t, ahead, onCalibrate }: { task: PipelineTask; ahead: n
             <DownloadLink key={v.filename} href={v.url} filename={v.filename} variant={i ? 'secondary' : 'primary'}
               icon={<Download className="size-4" />}>下载{v.label}</DownloadLink>
           )) : t.status === 'succeeded' && t.outputs.video && (
-            <DownloadLink href={t.outputs.video.url} filename={t.outputs.video.filename} icon={<Download className="size-4" />}>下载视频</DownloadLink>
+            <DownloadLink href={t.outputs.video.url} filename={t.outputs.video.filename}
+              icon={<Download className="size-4" />}>下载{t.outputs.video.label ?? '视频'}</DownloadLink>
+          )}
+          {t.status === 'succeeded' && t.outputs.audio && (
+            <DownloadLink href={t.outputs.audio.url} filename={t.outputs.audio.filename}
+              icon={<Download className="size-4" />}>下载{t.outputs.audio.label ?? '伴奏'}</DownloadLink>
           )}
           {t.project_deleted && <Badge tone="neutral">项目已删除</Badge>}
           {!t.project_deleted && (t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted') && (

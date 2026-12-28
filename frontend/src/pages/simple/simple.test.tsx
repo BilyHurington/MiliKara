@@ -17,7 +17,7 @@ const STYLE: KaraokeStyle = defaultStyle();
 
 const SETTINGS: AppSettings = {
   version: 1,
-  ai: { enabled: false, provider: 'manual', model: '', base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY', timeout_s: 600, has_api_key: false, env_key_present: false },
+  ai: { enabled: false, provider: 'manual', model: '', base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY', timeout_s: 600, lang_hint: '', has_api_key: false, env_key_present: false },
   simple: {
     default_mode: 'lrc', separate: true, separation_preset: 'melband-roformer', separation_device: 'auto', calibration: 'manual',
     karaoke: STYLE, auto_export: true, video_audio: ['original'],
