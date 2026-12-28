@@ -308,11 +308,12 @@ def _lines_from_lrc(parsed: ParsedLrc, keep_times: bool, origin: str, source_id:
         if keep_times:
             untimed_count += 1
         src = LineSource(origin=origin, source_id=source_id, raw_index=u.raw_index, raw_text=u.text)
-        # insert after the last first-tag instance written before it in the raw text
-        pos = 0
+        # Timed rows are already sorted by time, which may differ from source order
+        # after calibration. Keep the continuation with its nearest source predecessor.
+        pos, previous_row = 0, -1
         for j, (_, _, s, _) in enumerate(items):
-            if s.raw_index is not None and s.raw_index < u.raw_index and s.tag_index in (None, 0):
-                pos = j + 1
+            if s.raw_index is not None and previous_row < s.raw_index < u.raw_index and s.tag_index in (None, 0):
+                pos, previous_row = j + 1, s.raw_index
         items.insert(pos, (None, u.text, src, None))
     return _make_lines(items, title), untimed_count
 

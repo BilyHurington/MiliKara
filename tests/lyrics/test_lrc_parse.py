@@ -190,3 +190,20 @@ def test_format_roundtrip_no_offset():
 def test_credit_detection(text, meta):
     from kara_align.lyrics.parse import is_credit_line
     assert is_credit_line(text) is meta
+
+
+@pytest.mark.parametrize("continuation", ["いた", "い\nた"])
+def test_calibration_reorders_a_voice_without_stealing_a_continuation_end(continuation):
+    from kara_align.models import LineAnchor, Project
+    from kara_align.project.exports import export_lrc_calibrated
+
+    text = f"[00:01.00]きみと\n[00:03.00]ある\n{continuation}\n[00:04.00]"
+    doc = parse_lyrics_text(text, mode="lrc").doc
+    doc.lines[0].voice = "harmony"
+    doc.lines[0].anchor = LineAnchor(abs_ms=5000)
+    exported = export_lrc_calibrated(Project(lyrics=doc, mode="lrc"))
+    actual = parse_lyrics_text(exported.content, mode="lrc").doc
+    assert [l.text for l in actual.lines] == ["ある", *continuation.splitlines(), "きみと"]
+    assert [(l.text, l.imported_end_ms) for l in actual.lines if l.imported_end_ms is not None] == [
+        (continuation.splitlines()[-1], 4000),
+    ]
