@@ -50,6 +50,25 @@ from .tail import apply_tail
 MAX_STABILITY_TASKS = 200
 
 
+def _enforce_line_bounds(outcome: TaskOutcome, bounds: dict[str, tuple[int, int]],
+                         line_units: dict[str, list[str]]) -> TaskOutcome:
+    """A joint decode may use a wider window, but each requested line keeps its own bounds."""
+    if not outcome.feasible:
+        return outcome
+    for lid in outcome.task.retained_line_ids:
+        if lid not in bounds:
+            continue
+        lo, hi = bounds[lid]
+        span = outcome.line_ranges.get(lid)
+        unit_spans = [outcome.units[uid] for uid in line_units.get(lid, []) if uid in outcome.units]
+        if ((span is not None and (span[0] < lo or span[1] > hi))
+                or any(u.start_ms < lo or u.end_ms > hi for u in unit_spans)):
+            outcome.feasible = False
+            outcome.reason = f"{lid} 的联合重排结果超出指定区间 {lo}–{hi} ms"
+            return outcome
+    return outcome
+
+
 class AlignmentInputError(Exception):
     """Inputs must be corrected before aligning (never silently clipped)."""
 
@@ -210,8 +229,11 @@ def run_alignment(inp: AlignInputs, cancel: Optional[CancelToken] = None,
         nonlocal n_decodes
         check_cancel()
         n_decodes += 1
-        return decode_task(retarget(task, r), emission(r), prep, cfg.decode, r, sigma_scale, line_units_override,
-                           label, activity=activity)
+        outcome = decode_task(retarget(task, r), emission(r), prep, cfg.decode, r, sigma_scale, line_units_override,
+                              label, activity=activity)
+        if inp.force_line_ids:
+            return _enforce_line_bounds(outcome, inp.line_bounds, prep.line_units)
+        return outcome
 
     # manual locks of the previous result (and its line times) only mean something on the same recording
     same_timeline = True

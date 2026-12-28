@@ -130,3 +130,30 @@ def test_tail_energy_applied():
     last = [u for u in res.units if u.line_id == doc.lines[0].id][-1]
     assert last.tail is not None and last.tail.original_end_ms == last.model_end_ms
     assert last.end_ms == pytest.approx(2400, abs=40)
+def test_joint_bounded_outcome_cannot_cross_either_line_boundary():
+    from kara_align.align.decoding import TaskOutcome, UnitSpan
+    from kara_align.align.planning import Task
+    from kara_align.align.runner import _enforce_line_bounds
+
+    task = Task("joint", "main", ["a", "b"], ["a", "b"], 0, 300, [], "joint")
+    bounds = {"a": (1000, 2000), "b": (1800, 2800)}
+    units = {"a": ["ua"], "b": ["ub"]}
+    inside = TaskOutcome(task, "vocals", True,
+                         line_ranges={"a": (1200, 1900), "b": (1900, 2600)},
+                         units={"ua": UnitSpan(1200, 1900, 0, 0, 1),
+                                "ub": UnitSpan(1900, 2600, 0, 1, 2)})
+    assert _enforce_line_bounds(inside, bounds, units).feasible
+
+    crossing = TaskOutcome(task, "vocals", True,
+                           line_ranges={"a": (1200, 2100), "b": (2100, 2600)},
+                           units={"ua": UnitSpan(1200, 2100, 0, 0, 1),
+                                  "ub": UnitSpan(2100, 2600, 0, 1, 2)})
+    assert not _enforce_line_bounds(crossing, bounds, units).feasible
+    assert "超出指定区间" in crossing.reason
+
+    # A line range may be inside while one unit still runs outside it.
+    crossing_unit = TaskOutcome(task, "vocals", True,
+                                line_ranges={"a": (1200, 1900), "b": (1900, 2600)},
+                                units={"ua": UnitSpan(1200, 1900, 0, 0, 1),
+                                       "ub": UnitSpan(1900, 2850, 0, 1, 2)})
+    assert not _enforce_line_bounds(crossing_unit, bounds, units).feasible
