@@ -140,7 +140,7 @@ function Calibration() {
   // automatic suggestion: a trial alignment on the (separated) vocals
   type Suggestion = {
     shift_ms: number; agree: number; tight: number; lines_checked: number; confident: boolean; reason: string;
-    audio_role: string; vocal_onset_ms: number | null;
+    audio_role: string; vocal_onset_ms: number | null; line_starts?: Record<string, number>;
   };
   // the suggestion comes from the latest finished job, so it is still there after leaving the page
   const sugJob = useJob('calibrate');
@@ -159,6 +159,15 @@ function Calibration() {
     revealOnWaveform(Math.max(0, at - 1000), at + 4000);
     player.play(at);
   };
+
+  const trialStart = line && sug?.line_starts?.[line.id];
+  const anchorHere = (at: number | null) => run(async () => {
+    if (!line) return;
+    if (at !== null && !player.durationMs) return toast('warn', '请先加载音频');
+    const pv = await api.put<ProjectView>(ppath(`/lines/${line.id}/anchor`), { abs_ms: at, hard: true });
+    setPV(pv);
+    toast('ok', at === null ? '已移除本行锚点' : `本行已固定在 ${fmtMs(at)}，其他行保持原位`);
+  }, '设置单行锚点失败');
 
   const noTimes = timed.length === 0;
   const lineTimed = !!line && (line.imported_start_ms !== null || !!line.anchor);
@@ -227,6 +236,9 @@ function Calibration() {
                   disabledReason={noTimes ? '歌词没有行时间' : !lineTimed ? '这一行没有歌词时间：请选择一行带时间的歌词' : null}>
                   在播放头标记首个发音 <Kbd>M</Kbd>
                 </Button>
+                <Button size="sm" variant="outline" disabled={!line} onClick={() => anchorHere(Math.round(player.positionMs()))}>仅将本行固定到播放头</Button>
+                {line?.anchor && <Button size="sm" variant="ghost" onClick={() => anchorHere(null)}>移除本行锚点</Button>}
+                <span className="text-xs text-muted">固定单行不会平移其他行。仍需确认全局校准。</span>
               </div>
 
               <div className="rounded-xl border border-line p-4">
@@ -248,6 +260,16 @@ function Calibration() {
                     </>
                   )}
                 </div>
+                {trialStart != null && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted">
+                    本行试对齐 {fmtMs(trialStart)}
+                    <Button size="xs" variant="ghost" onClick={() => {
+                      const from = Math.max(0, trialStart - 800);
+                      revealOnWaveform(from, trialStart + 2500);
+                      player.play(from);
+                    }}>从试对齐前 0.8 秒试听</Button>
+                  </div>
+                )}
                 {sug && !sug.confident && (
                   <Callout tone="warn" className="mt-3">
                     建议不太可靠：{sug.reason}。请试听确认，或改用普通模式 / 逐行添加锚点。

@@ -1032,3 +1032,21 @@ def test_separate_only_mode(tmp_path, monkeypatch):
     h = q.ws.get(t.project_id)
     assert h.project.mode == "plain"  # 项目模式不变（没有歌词与对齐）
     q.shutdown()
+
+
+@pytest.mark.parametrize("delta, direction", [(500, "晚"), (-500, "早")])
+def test_auto_offset_does_not_silently_accept_an_outlying_first_line(tmp_path, monkeypatch, delta, direction):
+    from types import SimpleNamespace
+    from kara_align.auto_calibrate import suggest_calibration
+
+    h = S.create_dir(tmp_path / "proj", "t", "lrc")
+    S.update_settings(h, config={"backend": "scripted"})
+    lyrics = "".join(f"[00:{i:02d}.00]きみと\n" for i in range(2, 12))
+    S.apply_lyrics(h, S.parse_lyrics(h, lyrics, origin="paste")["preview_id"])
+    trial = [SimpleNamespace(line_id=l.id, start_ms=l.imported_start_ms - 500 + (delta if i == 0 else 0))
+             for i, l in enumerate(h.project.lyrics.sung_lines())]
+    monkeypatch.setattr(S, "run_align", lambda *a, **kw: SimpleNamespace(lines=trial))
+    sug = suggest_calibration(h)
+    assert sug["shift_ms"] == -500 and not sug["confident"]
+    assert "首句" in sug["reason"] and direction + " 500 ms" in sug["reason"]
+    assert not h.project.calibration.confirmed

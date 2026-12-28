@@ -102,24 +102,38 @@ def estimate_lrc_shift(h: "S.ProjectHandle", *, cancel: Optional[CancelToken] = 
     r = S.run_align(tmp, audio_role=_audio_role(h), cancel=cancel, progress=progress)
     starts = {lt.line_id: lt.start_ms for lt in r.lines if lt.start_ms is not None}
     votes: list[tuple[int, int]] = []  # (LRC time, sung start − LRC time), in song order
-    doc = h.project.lyrics
+    doc = tmp.project.lyrics
+    first_timed = None
     for ln in doc.sung_lines():
         b = C.base_ms(doc, ln)
+        if b is not None and first_timed is None:
+            first_timed = ln
         if b is not None and ln.anchor is None and ln.id in starts:
             votes.append((b, starts[ln.id] - b))
     if len(votes) < 3:
         raise S.ServiceError("带时间的行太少，无法估计偏移")
     fit = fit_offset(votes)
+    # Keep the robust median for the whole song, but request review for an outlying onset.
+    if first_timed is not None and first_timed.anchor is None and fit["confident"]:
+        onset = starts.get(first_timed.id)
+        base = C.base_ms(doc, first_timed)
+        if onset is None:
+            fit.update(confident=False, reason="首句没有可靠的试对齐时间，请试听确认")
+        elif base is not None:
+            delta = onset - (base + fit["shift_ms"])
+            if abs(delta) > TIGHT_MS:
+                fit.update(confident=False, reason=f"首句试对齐比全曲估计{'晚' if delta > 0 else '早'} {abs(delta)} ms，"
+                           "请试听首句。只有这一句偏移时，可在详细模式单独设锚点")
     # a trial start voted by a model that cannot hear this language is not evidence of the LRC's offset:
     # the errors are systematic per syllable, not a constant shift, so any cluster it finds is noise
     from .reading.prepare import LANG_NAMES, unsupported_languages
 
-    langs = S.backend_languages(h.project)
+    langs = S.backend_languages(tmp.project)
     bad = unsupported_languages(doc, langs) if langs else []
     if bad:
         fit["confident"] = False
         fit["reason"] = (f"歌词含 {'、'.join(LANG_NAMES.get(x, x) for x in bad)} 片段，当前对齐模型（"
-                         f"{h.project.config.backend}）不支持这些语言，自动偏移不可信；请手动校准或换后端")
+                         f"{tmp.project.config.backend}）不支持这些语言，自动偏移不可信；请手动校准或换后端")
     return fit | {"starts": starts}
 
 

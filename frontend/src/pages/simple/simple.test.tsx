@@ -677,7 +677,7 @@ describe('detailed calibration page', () => {
     const api = mockApi({
       [`POST /api/projects/${pv.project.id}/calibration/suggest`]: () => ({ id: 'jc', kind: 'calibrate', project_id: pv.project.id, status: 'running', progress: 0, message: '', error: null, created: 'z', finished: null, output: null }),
       'GET /api/jobs/jc': () => ({ id: 'jc', kind: 'calibrate', project_id: pv.project.id, status: 'succeeded', progress: 1, message: '完成', error: null, created: 'z', finished: 'z',
-        output: { shift_ms: -180, agree: 0.95, tight: 0.92, confident: true, reason: '', lines_checked: 48, audio_role: 'vocals', vocal_onset_ms: 12000, line_starts: {} } }),
+        output: { shift_ms: -180, agree: 0.95, tight: 0.92, confident: true, reason: '', lines_checked: 48, audio_role: 'vocals', vocal_onset_ms: 12000, line_starts: { [line.id]: base + 320 } } }),
       [`POST /api/projects/${pv.project.id}/calibration/shift`]: () => pv,
     });
     renderUI(<CalibratePage />);
@@ -690,6 +690,9 @@ describe('detailed calibration page', () => {
     expect(api.find('POST', '/calibration/shift')).toHaveLength(0);  // nothing changes by itself
     await userEvent.click(screen.getByRole('button', { name: /试听建议位置/ }));
     expect(play).toHaveBeenLastCalledWith(Math.max(0, base - 180));
+    await userEvent.click(screen.getByRole('button', { name: /从试对齐前/ }));
+    expect(play).toHaveBeenLastCalledWith(Math.max(0, base - 480));
+    expect(screen.getByRole('button', { name: /仅将本行固定/ })).toBeEnabled();
     await userEvent.click(screen.getByRole('button', { name: '应用建议' }));
     await waitFor(() => expect(api.find('POST', '/calibration/shift')[0]?.body).toEqual({ user_shift_ms: -180 }));
     play.mockRestore();
