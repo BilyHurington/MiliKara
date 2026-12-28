@@ -43,10 +43,18 @@ export function KaraokePage() {
   const [trimBackgroundStart, setTrimBackgroundStart] = useState(false);
   const [backgroundOffset, setBackgroundOffset] = useState('0.5');
   const [backgroundOffsetUnit, setBackgroundOffsetUnit] = useState<'s' | 'ms'>('s');
+  const [backgroundStretch, setBackgroundStretch] = useState('1');
   const parsedBackgroundOffset = backgroundOffset.trim() ? Number(backgroundOffset) : NaN;
+  const parsedBackgroundStretch = backgroundStretch.trim() ? Number(backgroundStretch) : NaN;
   const backgroundOffsetS = trimBackgroundStart
     ? Number.isFinite(parsedBackgroundOffset) ? parsedBackgroundOffset / (backgroundOffsetUnit === 'ms' ? 1000 : 1) : null
     : 0;
+  // 1 = the video's own tempo; >1 plays it slower so a live take follows the song
+  const backgroundStretchValue = trimBackgroundStart
+    ? Number.isFinite(parsedBackgroundStretch) && parsedBackgroundStretch >= 0.5 && parsedBackgroundStretch <= 2
+      ? parsedBackgroundStretch
+      : null
+    : 1;
   const dirty = useRef(false);
   const pid = project.id;
   const styleCol = useFitHeight();
@@ -192,11 +200,12 @@ export function KaraokePage() {
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(300px,340px)] xl:grid-cols-[minmax(0,1fr)_380px]">
         <div className="min-w-0 space-y-6">
           <PreviewCard style={style} lines={lines} refreshKey={`${songInfo?.text ?? ''}|${lines.map((l) => l.countdown ?? '').join()}`}
-            backgroundOffsetS={backgroundOffsetS} />
+            backgroundOffsetS={backgroundOffsetS} backgroundStretch={backgroundStretchValue} />
           <BurnCard style={style} patch={patch} beforeBurn={flush} trimBackgroundStart={trimBackgroundStart}
             onTrimBackgroundStart={setTrimBackgroundStart} backgroundOffsetS={backgroundOffsetS}
             backgroundOffset={backgroundOffset} onBackgroundOffsetChange={setBackgroundOffset}
-            backgroundOffsetUnit={backgroundOffsetUnit} onBackgroundOffsetUnitChange={setBackgroundOffsetUnit} />
+            backgroundOffsetUnit={backgroundOffsetUnit} onBackgroundOffsetUnitChange={setBackgroundOffsetUnit}
+            backgroundStretch={backgroundStretch} onBackgroundStretchChange={setBackgroundStretch} />
           <RecentExports jobKinds={['burn']} match={(n) => /-karaoke.*\.(mp4|mkv|mov)$/i.test(n)} first={3}
             title="导出过的视频" description="这个项目生成过的带字幕视频，最新的在前。" />
         </div>
@@ -283,8 +292,9 @@ function Header() {
 
 // ------------------------------------------------------------------ preview
 
-function PreviewCard({ style, lines, refreshKey, backgroundOffsetS }: {
+function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundStretch }: {
   style: KaraokeStyle; lines: LineSpan[]; refreshKey: string; backgroundOffsetS: number | null;
+  backgroundStretch: number | null;
 }) {
   const [lineIdx, setLineIdx] = useState(0);
   const [pct, setPct] = useState(40);
@@ -311,13 +321,20 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS }: {
       setLoading(false);
       return;
     }
+    if (backgroundStretch === null) {
+      setError('背景视频拉伸请输入 0.5–2 之间的数字');
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
         const res = await fetch(ppath('/karaoke/preview'), {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ style, t_ms: t, background: bg, background_offset_s: backgroundOffsetS }),
+          body: JSON.stringify({
+            style, t_ms: t, background: bg, background_offset_s: backgroundOffsetS, background_stretch: backgroundStretch,
+          }),
         });
         if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `HTTP ${res.status}`);
         const blob = await res.blob();
@@ -333,7 +350,7 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS }: {
       }
     }, 350);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [lookKey, t, bg, refreshKey, picKey, backgroundOffsetS]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [lookKey, t, bg, refreshKey, picKey, backgroundOffsetS, backgroundStretch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const go = (i: number) => { setCustom(null); setLineIdx(Math.max(0, Math.min(lines.length - 1, i))); };
   const followPlayhead = () => {
@@ -505,11 +522,13 @@ function BackgroundControl({ pic }: { pic: PictureInfo }) {
 // ------------------------------------------------------------------ export / burn
 
 function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgroundStart, backgroundOffsetS,
-  backgroundOffset, onBackgroundOffsetChange, backgroundOffsetUnit, onBackgroundOffsetUnitChange }: {
+  backgroundOffset, onBackgroundOffsetChange, backgroundOffsetUnit, onBackgroundOffsetUnitChange,
+  backgroundStretch, onBackgroundStretchChange }: {
   style: KaraokeStyle; patch: (fn: (s: KaraokeStyle) => void) => void; beforeBurn: () => Promise<void>;
   trimBackgroundStart: boolean; onTrimBackgroundStart: (value: boolean) => void;
   backgroundOffsetS: number | null; backgroundOffset: string; onBackgroundOffsetChange: (value: string) => void;
   backgroundOffsetUnit: 's' | 'ms'; onBackgroundOffsetUnitChange: (value: 's' | 'ms') => void;
+  backgroundStretch: string; onBackgroundStretchChange: (value: string) => void;
 }) {
   const view = useApp((s) => s.pv?.view);
   const pic = usePicture();
@@ -552,16 +571,26 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
   const autoAlignBackground = () => run(async () => {
     setAutoAligningBackground(true);
     try {
-      const suggestion = await api.post<{ offset_s: number; background_onset_ms: number; audio_onset_ms: number }>(
-        ppath('/karaoke/background-offset/suggest'));
-      if (!Number.isFinite(suggestion.offset_s)) throw new Error('自动检测返回了无效偏移量');
-      const shownOffset = backgroundOffsetUnit === 'ms'
-        ? String(Math.round(suggestion.offset_s * 1000))
-        : String(suggestion.offset_s);
+      const s = await api.post<{
+        stretch: number; offset_s: number; ratio: number; confident: boolean; reason: string;
+        residual_ms: number | null; inliers: number; windows: number;
+        background_onset_ms?: number; audio_onset_ms?: number;
+      }>(ppath('/karaoke/background-sync/suggest'));
+      if (!Number.isFinite(s.offset_s)) throw new Error('自动检测返回了无效偏移量');
+      const stretch = Number.isFinite(s.stretch) && s.stretch > 0 ? s.stretch : 1;
+      const shownOffset = backgroundOffsetUnit === 'ms' ? String(Math.round(s.offset_s * 1000)) : String(s.offset_s);
       onBackgroundOffsetChange(shownOffset);
+      onBackgroundStretchChange(String(Math.round(stretch * 10000) / 10000));
       onTrimBackgroundStart(true);
-      toast('ok', '已自动对齐声音起点',
-        `背景视频首声 ${fmtMs(suggestion.background_onset_ms)}，原曲首声 ${fmtMs(suggestion.audio_onset_ms)}。偏移已填入数值框，可继续手动微调。`);
+      // ratio 0.96 means 100 s of song shows only 96 s of the video: the video runs fast
+      const pct = 100 / (s.ratio || 1 / stretch) - 100;
+      const tempo = Math.abs(pct) < 0.1 ? '背景视频与原曲速度一致'
+        : `背景视频比原曲${pct > 0 ? '快' : '慢'} ${Math.abs(pct).toFixed(1)}%`;
+      const detail = s.residual_ms === null
+        ? `只按首个声音对齐：${fmtMs(s.background_onset_ms ?? 0)} ↔ 原曲 ${fmtMs(s.audio_onset_ms ?? 0)}。`
+        : `${tempo}，已按 ${stretch.toFixed(4)} 倍拉伸画面；残差约 ${s.residual_ms} ms。`;
+      toast('ok', '已自动对齐背景画面', `${detail}数值已填入，可继续手动微调。`);
+      if (!s.confident && s.reason) toast('warn', '自动检测不太可靠', s.reason);
     } finally {
       setAutoAligningBackground(false);
     }
@@ -569,10 +598,12 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
 
   const start = () => run(async () => {
     if (backgroundOffsetS === null) throw new Error('背景视频偏移量请输入有效数字');
+    const stretch = backgroundStretch.trim() ? Number(backgroundStretch) : 1;
+    if (!Number.isFinite(stretch) || stretch < 0.5 || stretch > 2) throw new Error('背景视频拉伸请输入 0.5–2 之间的数字');
     await beforeBurn();  // the burn uses the saved style: save the latest edit first
     const body: Record<string, unknown> = {
       background, audios, quality, vocal_keep_pct: vocalPct, splice, pitch_overlay: pitch.enabled,
-      background_offset_s: backgroundOffsetS,
+      background_offset_s: backgroundOffsetS, background_stretch: stretch,
     };
     if (splice && spliceMode === 'manual') {
       body.splice_ranges = spliceRanges.filter((r) => r.start.trim() && r.end.trim()).map((r) => [r.start.trim(), r.end.trim()]);
@@ -607,7 +638,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
                     <input type="checkbox" className="size-4 shrink-0 accent-[var(--color-accent)]"
                       checked={trimBackgroundStart} onChange={(e) => onTrimBackgroundStart(e.target.checked)}
                       aria-label="应用背景视频偏移" />
-                    应用偏移
+                    应用偏移 / 拉伸
                   </label>
                   <label htmlFor="background-video-offset" className="text-xs text-muted">偏移量</label>
                   <Input id="background-video-offset" type="number" step="any" value={backgroundOffset}
@@ -619,15 +650,23 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
                     <option value="s">秒</option>
                     <option value="ms">毫秒</option>
                   </Select>
-                  <Button size="xs" variant="outline" loading={autoAligningBackground} onClick={autoAlignBackground}>
+                  <label htmlFor="background-video-stretch" className="text-xs text-muted">拉伸</label>
+                  <Input id="background-video-stretch" type="number" step="0.001" min={0.5} max={2} value={backgroundStretch}
+                    onChange={(e) => onBackgroundStretchChange(e.target.value)}
+                    aria-label="背景视频拉伸" className="w-24" />
+                  <Button size="xs" variant="primary" loading={autoAligningBackground} onClick={autoAlignBackground}
+                    icon={<Sparkles className="size-3.5" />}>
                     自动对齐
                   </Button>
-                  <Tip content={<span className="block max-w-64">自动对齐只读取背景视频音轨来比较它与原曲的首个可听声音，不会把背景视频声音混入成片；建议仍可手动微调。正数跳过视频开头；负数会在开头加黑屏（如 -0.5 秒）。</span>}>
+                  <Badge tone="ok" title="合成 Live 录像时的推荐用法：先点“自动对齐”，同时得到偏移和拉伸">
+                    ★ 推荐 · Live 视频合成
+                  </Badge>
+                  <Tip content={<span className="block max-w-64">自动对齐比较背景视频音轨与原曲的节奏，算出偏移和拉伸；建议仍可手动微调。拉伸 1 为原速，1.04 表示把快 4% 的 Live 视频拉回歌曲节奏。正数偏移跳过视频开头，负数开头加黑屏。视频不循环，缺画面的部分补黑。</span>}>
                     <button type="button" aria-label="背景视频偏移用法"
                       className="grid size-5 place-items-center rounded-full border border-line-strong text-[11px] font-semibold text-muted hover:border-accent hover:text-accent">?</button>
                   </Tip>
                 </div>
-                <div className="text-xs text-subtle">自动对齐只读取背景视频音轨来比较首个可听声音，不会把这条音轨混入成片；结果填入数值框并启用偏移，可继续手动微调。支持负数和秒 / 毫秒，预览与生成同步应用，不修改原文件。</div>
+                <div className="text-xs text-subtle">Live 视频合成神器：现场录像的速度常与音频不同，只填偏移会越到后面越错开——点“自动对齐”会同时算出偏移和拉伸，让画面跟着音频走。它只读取背景视频音轨做比较，不会把这条音轨混入成片；预览与生成同步应用，不修改原文件。</div>
               </div>
             )}
           </div>

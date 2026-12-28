@@ -776,9 +776,10 @@ describe('karaoke subtitles page', () => {
         api.calls.push({ method: 'POST', url: u, body: JSON.parse(String(init!.body)) });
         return new Response(new Blob(['png']), { status: 200, headers: { 'Content-Type': 'image/png' } });
       }
-      if (u.endsWith('/karaoke/background-offset/suggest')) {
+      if (u.endsWith('/karaoke/background-sync/suggest')) {
         api.calls.push({ method: 'POST', url: u, body: null });
-        return json({ offset_s: -0.5, background_onset_ms: 1000, audio_onset_ms: 1500 });
+        return json({ stretch: 1.0419, offset_s: -0.5, ratio: 0.9598, confident: true, reason: '',
+          residual_ms: 131, inliers: 79, windows: 120, fixed_offset_ms: -201, fixed_within_100ms: 0.05, votes: [] });
       }
       if (u.endsWith('/karaoke/burn')) {
         api.calls.push({ method: 'POST', url: u, body: JSON.parse(String(init!.body)) });
@@ -886,7 +887,7 @@ describe('karaoke subtitles page', () => {
     await waitFor(() => expect(api.calls.some((c) => c.url.endsWith('/karaoke/burn'))).toBe(true));
     expect(api.calls.find((c) => c.url.endsWith('/karaoke/burn'))!.body).toEqual({
       background: 'auto', audios: ['original'], quality: 'standard', vocal_keep_pct: 20, splice: false,
-      pitch_overlay: false, background_offset_s: 0,
+      pitch_overlay: false, background_offset_s: 0, background_stretch: 1,
     });
   });
 
@@ -910,7 +911,9 @@ describe('karaoke subtitles page', () => {
     renderUI(<KaraokePage />);
     const help = await screen.findByRole('button', { name: '背景视频偏移用法' });
     await userEvent.hover(help);
-    expect(await screen.findByText(/负数会在开头加黑屏/)).toBeInTheDocument();
+    expect(await screen.findByText(/负数开头加黑屏/)).toBeInTheDocument();
+    // the live-video path is marked as the recommended one
+    expect(screen.getByText(/★ 推荐 · Live 视频合成/)).toBeInTheDocument();
 
     await userEvent.clear(screen.getByRole('spinbutton', { name: '背景视频偏移量' }));
     await userEvent.type(screen.getByRole('spinbutton', { name: '背景视频偏移量' }), '-500');
@@ -921,7 +924,7 @@ describe('karaoke subtitles page', () => {
     await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/burn')).at(-1)?.body.background_offset_s).toBe(-0.5));
   });
 
-  it('auto-aligns background sound onsets and leaves the suggested offset editable', async () => {
+  it('auto-aligns the background picture: offset and stretch, both kept editable', async () => {
     const pv = fixturePV();
     pv.view.picture = { source: 'background', kind: 'video', filename: 'bg.mp4', width: 1920, height: 1080 };
     seedStore('karaoke', pv);
@@ -930,12 +933,22 @@ describe('karaoke subtitles page', () => {
     renderUI(<KaraokePage />);
     await userEvent.selectOptions(await screen.findByRole('combobox', { name: '背景视频偏移单位' }), 'ms');
     await userEvent.click(await screen.findByRole('button', { name: '自动对齐' }));
-    await waitFor(() => expect(api.calls.some((c) => c.url.endsWith('/karaoke/background-offset/suggest'))).toBe(true));
+    await waitFor(() => expect(api.calls.some((c) => c.url.endsWith('/karaoke/background-sync/suggest'))).toBe(true));
     expect(screen.getByRole('spinbutton', { name: '背景视频偏移量' })).toHaveValue(-500);
+    // the detected tempo: the live take runs fast, so the picture is stretched back
+    expect(screen.getByRole('spinbutton', { name: '背景视频拉伸' })).toHaveValue(1.0419);
     expect(screen.getByRole('checkbox', { name: '应用背景视频偏移' })).toBeChecked();
+    await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/preview')).at(-1)?.body.background_stretch).toBe(1.0419));
+    await userEvent.click(screen.getByRole('button', { name: /一键烧录/ }));
+    await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/burn')).at(-1)?.body.background_stretch).toBe(1.0419));
+
+    // both cells stay under the user's control
     await userEvent.clear(screen.getByRole('spinbutton', { name: '背景视频偏移量' }));
     await userEvent.type(screen.getByRole('spinbutton', { name: '背景视频偏移量' }), '250');
+    await userEvent.clear(screen.getByRole('spinbutton', { name: '背景视频拉伸' }));
+    await userEvent.type(screen.getByRole('spinbutton', { name: '背景视频拉伸' }), '1.02');
     expect(screen.getByRole('spinbutton', { name: '背景视频偏移量' })).toHaveValue(250);
+    expect(screen.getByRole('spinbutton', { name: '背景视频拉伸' })).toHaveValue(1.02);
   });
 
   it('enables pitch curve and note labels only when requested', async () => {

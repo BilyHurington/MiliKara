@@ -190,9 +190,9 @@ def _shown_at(ass_text: str, t: float) -> str:
 
 def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional[Path] = None,
                 audio_offset_s: float = 0.0, background: Optional[tuple[Path, str, Optional[int]]] = None,
-                background_offset_s: float = 0.0) -> bytes:
+                background_offset_s: float = 0.0, background_stretch: float = 1.0) -> bytes:
     """One frame at audio time ``t_ms``: the video frame there, the background's frame there,
-    or black when a shifted background video does not cover that time."""
+    or black when a shifted or stretched background video does not cover that time."""
     w, h = size
     t = max(0.0, t_ms / 1000.0)
     with tempfile.TemporaryDirectory() as td:
@@ -204,14 +204,14 @@ def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional
         if background is not None:
             from .background import cover_filter, input_args
 
-            background_t = t + background_offset_s
+            background_t = t / background_stretch + background_offset_s
             background_duration = (background[2] or 0) / 1000.0
             if background[1] == "video" and (
                     background_t < 0 or (background_duration and background_t >= background_duration)):
                 inp = ["-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=30:d=1"]
             else:
                 inp = input_args(background[0], background[1], at_s=t, duration_ms=background[2],
-                                 offset_s=background_offset_s)  # type: ignore[arg-type]
+                                 offset_s=background_offset_s, stretch=background_stretch)  # type: ignore[arg-type]
                 vf = f"{cover_filter(w, h)},{vf}"
         elif video is not None:
             inp = ["-ss", f"{t + audio_offset_s:.3f}", "-i", str(video)]
@@ -230,7 +230,7 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
          use_video_audio: bool = False, quality: str = "standard", cancel=None,
          progress: Optional[Callable[[float, str], None]] = None,
          background: Optional[tuple[Path, str, Optional[int]]] = None,
-         background_offset_s: float = 0.0) -> Path:
+         background_offset_s: float = 0.0, background_stretch: float = 1.0) -> Path:
     """Render subtitles into a video (the source video, a background, or black) of ``size``.
 
     ``size`` is the frame the subtitles were laid out for (their PlayRes, see frame_size());
@@ -240,6 +240,9 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
     ``use_video_audio``: keep the source video's first audio stream instead.
     ``background``: (path, kind, duration_ms) shown instead: a picture, or a video that ends
     with black padding when it does not cover the song (its own sound is never used).
+    ``background_stretch``: play that video that much slower than the song (1.042 = a live
+    take running 4 % fast, back on the song's tempo); ``background_offset_s`` stays in the
+    video's own time.
     """
     from ..interfaces import Cancelled
 
@@ -269,7 +272,9 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
                 cmd += input_args(background[0], bg_kind, offset_s=background_offset_s)  # type: ignore[arg-type]
                 filters = [cover_filter(w, h)]
                 if bg_kind == "video":
-                    filters.insert(0, "setpts=PTS-STARTPTS")
+                    # the video's own tempo: output time = (video time - offset) * stretch
+                    filters.insert(0, f"setpts=(PTS-STARTPTS)*{background_stretch:.6f}"
+                                   if background_stretch != 1.0 else "setpts=PTS-STARTPTS")
                     pads = []
                     if background_offset_s < 0:
                         pads.append(

@@ -53,6 +53,27 @@ def _tone(path, onset_s, seconds=5.0, sr=22050):
     return path
 
 
+def _tune(seed: int = 7, seconds: int = 40, speed: float = 1.04, lead_s: float = 1.0):
+    """A song-like signal with a unique envelope, plus the same take played ``speed`` times
+    faster and starting ``lead_s`` later (what a live recording looks like)."""
+    from kara_align.audio import timesync
+
+    rng = np.random.default_rng(seed)
+    sr = timesync.ANALYSIS_SR
+    n = seconds * sr
+    song = np.zeros(n)
+    step = sr // 4
+    for i in range(0, n, step):
+        if rng.random() < 0.7:
+            freq = float(rng.choice([220, 262, 294, 330, 392, 440, 523, 587]))
+            seg = np.arange(min(step, n - i)) / sr
+            song[i:i + seg.size] = float(rng.uniform(0.1, 1.0)) * np.sin(2 * np.pi * freq * seg)
+    song = song.astype(np.float32)
+    live = np.interp(np.arange(int(n / speed)) * speed, np.arange(n), song).astype(np.float32)
+    live = np.concatenate([np.zeros(int(lead_s * sr), dtype=np.float32), live])
+    return song, live, speed, lead_s
+
+
 def _aligned(tmp_path):
     h = S.create_dir(tmp_path / "proj", "song", "plain")
     S.update_settings(h, config={"backend": "scripted"})
@@ -195,6 +216,115 @@ def test_auto_background_offset_aligns_first_audible_onsets(tmp_path, monkeypatc
     assert abs(suggestion["audio_onset_ms"] - 400) <= 10, suggestion
     assert no_audio_response.status_code == 400
     assert "没有音轨" in no_audio_response.json()["detail"]
+
+
+def test_background_stretch_follows_a_faster_live_take(tmp_path):
+    from kara_align.audio import timesync
+
+    song, live, speed, lead_s = _tune(speed=1.04, lead_s=1.0)
+    fit = timesync.fit_speed(timesync.band_envelope(song, timesync.ANALYSIS_SR),
+                             timesync.band_envelope(live, timesync.ANALYSIS_SR))
+    assert fit["confident"], fit
+    assert abs(fit["ratio"] - 1 / speed) < 0.01, fit
+    assert abs(fit["offset_ms"] - lead_s * 1000) < 250, fit
+    assert fit["inliers"] >= timesync.MIN_INLIERS
+
+
+def test_background_sync_endpoint_reports_the_stretch(tmp_path, monkeypatch):
+    """A background whose audio runs 4 % fast: the endpoint says so, and the UI gets a stretch."""
+    from fastapi.testclient import TestClient
+
+    from kara_align.audio import timesync
+
+    monkeypatch.setattr(P.TaskQueue, "_worker", lambda self: None)
+    from kara_align.web.server import create_app
+
+    song_audio, _, _, _ = _tune(speed=1.0, lead_s=0.0)
+    song = tmp_path / "song.wav"
+    sf.write(song, song_audio, timesync.ANALYSIS_SR)
+
+    fast_speed = 1.04
+    fast = tmp_path / "fast.wav"
+    subprocess.run([ffmpeg_path(), "-v", "error", "-y", "-i", str(song), "-filter:a", f"atempo={fast_speed}", str(fast)],
+                   check=True)
+    background = tmp_path / "live.mp4"
+    subprocess.run([ffmpeg_path(), "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc=size=320x180:rate=25:duration=40", "-i", str(fast), "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-t", "40", str(background)], check=True)
+
+    app = create_app(tmp_path / "workspace")
+    h = app.state.workspace.create("song", "plain")
+    S.add_media(h, song, "original")
+    S.set_background(h, background)
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/projects/{h.project.id}/karaoke/background-sync/suggest")
+    assert response.status_code == 200, response.text
+    fit = response.json()
+    assert abs(fit["stretch"] - fast_speed) < 0.02, fit
+    assert abs(fit["ratio"] - 1 / fast_speed) < 0.02, fit
+
+
+def test_background_stretch_reaches_preview_and_burn(tmp_path, monkeypatch):
+    from kara_align.karaoke import render
+    from kara_align.karaoke.background import input_args
+
+    assert S.resolve_background_stretch(None) == 1.0
+    assert S.resolve_background_stretch(1.042) == 1.042
+    for bad in (0.1, 3, float("nan"), True, "1.04"):
+        with pytest.raises(S.ServiceError):
+            S.resolve_background_stretch(bad)
+
+    clip = _clip(tmp_path / "stretch.mp4")
+    # a frame of song time t is taken from t / stretch in the video
+    assert input_args(clip, "video", at_s=2.0, stretch=2.0) == ["-ss", "1.000", "-i", str(clip)]
+    assert input_args(clip, "video", at_s=2.0, offset_s=0.5, stretch=2.0) == ["-ss", "1.500", "-i", str(clip)]
+    assert input_args(clip, "video", at_s=2.0) == ["-ss", "2.000", "-i", str(clip)]
+
+    h = _aligned(tmp_path)
+    S.set_background(h, clip)
+
+    preview_calls = []
+    monkeypatch.setattr(render, "preview_png", lambda *args, **kwargs: preview_calls.append(kwargs) or b"png")
+    assert S.karaoke_preview(h, 0) == b"png"
+    assert preview_calls[-1]["background_stretch"] == 1.0
+    assert S.karaoke_preview(h, 0, background_stretch=1.042) == b"png"
+    assert preview_calls[-1]["background_stretch"] == 1.042
+    with pytest.raises(S.ServiceError):
+        S.karaoke_preview(h, 0, background_stretch=0)
+
+    burn_calls = []
+    monkeypatch.setattr(render, "burn", lambda *args, **kwargs: burn_calls.append(kwargs) or args[1])
+    S.karaoke_burn(h, audio="none")
+    assert burn_calls[-1]["background_stretch"] == 1.0
+    S.karaoke_burn(h, audio="none", background_stretch=1.042)
+    assert burn_calls[-1]["background_stretch"] == 1.042
+
+
+def test_background_stretch_retimes_the_burned_picture(tmp_path):
+    """A white flash 1 s into the background video must appear at 2 s when stretched 2x."""
+    h = _aligned(tmp_path)
+    flash = tmp_path / "flash.mp4"
+    subprocess.run([ffmpeg_path(), "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=black:s=320x180:r=25:d=8", "-vf",
+                    "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='between(t,1,1.2)'",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(flash)], check=True)
+    S.set_background(h, flash)
+
+    out = S.karaoke_burn(h, audio="original", background_stretch=2.0)
+    path = h.dir / "exports" / out["filename"]
+    info = probe_media(path)
+    assert abs(info["duration_ms"] - 5000) < 300  # still the song's length
+
+    def brightness(t: float) -> float:
+        frame = subprocess.run([ffmpeg_path(), "-v", "error", "-ss", str(t), "-i", str(path),
+                                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                               capture_output=True, check=True).stdout
+        return float(np.asarray(Image.open(__import__("io").BytesIO(frame)).convert("RGB")).mean())
+
+    assert brightness(0.5) < 1      # before the flash: black
+    assert brightness(2.1) > 200    # the flash, at twice its own time
+    assert brightness(3.0) < 1      # after it
 
 
 def test_task_with_audio_and_background(tmp_path, monkeypatch):

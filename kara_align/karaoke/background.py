@@ -81,13 +81,15 @@ def cover_filter(w: int, h: int) -> str:
 
 
 def input_args(path: Path, kind: Kind, *, at_s: Optional[float] = None, duration_ms: Optional[int] = None,
-               offset_s: float = 0.0) -> list[str]:
+               offset_s: float = 0.0, stretch: float = 1.0) -> list[str]:
     """ffmpeg input options for a background picture or video.
     ``at_s``: one frame at that song time (preview); ``offset_s`` shifts the video
-    on the audio timeline. Videos are not looped; callers pad uncovered time with black."""
+    on the audio timeline; ``stretch`` plays the video that many times slower than
+    the song (its own tempo differs: one second of song shows ``1 / stretch`` of
+    video).  Videos are not looped; callers pad uncovered time with black."""
     if kind == "image":
         return ["-loop", "1", "-framerate", "30", "-i", str(path)]
     if at_s is not None:
-        pos = at_s + offset_s
+        pos = at_s / stretch + offset_s
         return ["-ss", f"{max(0.0, pos):.3f}", "-i", str(path)]
     return ["-ss", f"{offset_s:.3f}", "-i", str(path)] if offset_s > 0 else ["-i", str(path)]

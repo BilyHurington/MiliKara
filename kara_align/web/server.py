@@ -1399,12 +1399,21 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             png = S.karaoke_preview(handle(pid), (body or {}).get("t_ms", 0), (body or {}).get("style"),
                                     background=(body or {}).get("background", "auto"),
                                     trim_background_start=(body or {}).get("trim_background_start", False),
-                                    background_offset_s=(body or {}).get("background_offset_s"))
+                                    background_offset_s=(body or {}).get("background_offset_s"),
+                                    background_stretch=(body or {}).get("background_stretch"))
         except RenderError as e:
             raise HTTPException(400, str(e)) from e
         except S.ServiceError as e:
             raise HTTPException(400, str(e)) from e
         return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/projects/{pid}/karaoke/background-sync/suggest")
+    def karaoke_background_sync(pid: str):
+        """How the background video's tempo sits against the song (``stretch`` + ``offset_s``)."""
+        try:
+            return S.karaoke_suggest_background_sync(handle(pid))
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
 
     @app.post("/api/projects/{pid}/karaoke/background-offset/suggest")
     def karaoke_background_offset_suggest(pid: str):
@@ -1438,6 +1447,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         try:
             background_offset_s = S.resolve_background_offset(
                 body.get("background_offset_s"), body.get("trim_background_start", False))
+            background_stretch = S.resolve_background_stretch(body.get("background_stretch"))
         except S.ServiceError as e:
             raise HTTPException(400, str(e)) from e
         splice_ranges = body.get("splice_ranges")
@@ -1451,6 +1461,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                                           quality=body.get("quality", "standard"), vocal_keep_pct=pct,
                                           splice=splice, splice_ranges=splice_ranges, pitch_overlay=pitch_overlay,
                                           background_offset_s=background_offset_s,
+                                          background_stretch=background_stretch,
                                           cancel=job.cancel_token, progress=progress_setter(job))
             videos = [{**v, "url": download_url(pid, v["filename"])} for v in out["videos"]]
             # (the first one also as before: filename / url)

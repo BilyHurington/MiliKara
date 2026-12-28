@@ -47,6 +47,26 @@ def resolve_background_offset(offset_s: Any = None, trim_background_start: bool 
     return float(offset_s)
 
 
+BACKGROUND_STRETCH_MIN = 0.5
+BACKGROUND_STRETCH_MAX = 2.0
+
+
+def resolve_background_stretch(value: Any = None) -> float:
+    """How much slower the background video plays than the song (1 = as authored).
+
+    A live take with its own tempo needs this: 1.042 stretches a video that runs
+    4 % fast back onto the song.  ``0.5``–``2`` keeps it the same song.
+    """
+    if value is None:
+        return 1.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ServiceError("background_stretch 必须是有限数字")
+    if not BACKGROUND_STRETCH_MIN <= float(value) <= BACKGROUND_STRETCH_MAX:
+        raise ServiceError(f"背景视频拉伸必须在 {BACKGROUND_STRETCH_MIN}–{BACKGROUND_STRETCH_MAX} 之间"
+                           "（1 为原速，1.04 表示把快 4% 的视频拉回歌曲节奏）")
+    return float(value)
+
+
 class LrcTimesError(ServiceError):
     """The LRC line times cannot be used for alignment (missing, or anchors outside the audio);
     aligning in plain mode is the way out."""
@@ -1825,7 +1845,8 @@ def karaoke_ass(h: ProjectHandle, style: Optional[dict] = None, *, for_video: bo
 
 def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, background: str = "auto",
                     trim_background_start: bool = False,
-                    background_offset_s: Optional[float] = None) -> bytes:
+                    background_offset_s: Optional[float] = None,
+                    background_stretch: Optional[float] = None) -> bytes:
     try:
         t_ms = int(t_ms)
     except (TypeError, ValueError, OverflowError):
@@ -1836,6 +1857,7 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
     if background not in ("auto", "black"):
         raise ServiceError("background 只能是 auto 或 black")
     requested_bg_offset = resolve_background_offset(background_offset_s, trim_background_start)
+    requested_bg_stretch = resolve_background_stretch(background_stretch)
     ensure_upright_video(h)
     from .karaoke.ass import build_ass, resolution
     from .karaoke.render import preview_png
@@ -1866,8 +1888,9 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
         bg_arg = (auto, "image", None) if auto is not None else (
             (bg[1], bg[0].kind, bg[0].duration_ms) if bg else None)
         bg_offset = requested_bg_offset if bg is not None and bg[0].kind == "video" else 0.0
+        bg_stretch = requested_bg_stretch if bg is not None and bg[0].kind == "video" else 1.0
         return preview_png(text, int(t_ms), size, video=video, audio_offset_s=off, background=bg_arg,
-                           background_offset_s=bg_offset)
+                           background_offset_s=bg_offset, background_stretch=bg_stretch)
 
 
 def karaoke_suggest_background_offset(h: ProjectHandle) -> dict:
@@ -1908,6 +1931,42 @@ def karaoke_suggest_background_offset(h: ProjectHandle) -> dict:
         "background_onset_ms": background_onset_ms,
         "audio_onset_ms": song_onset_ms,
     }
+
+
+def karaoke_suggest_background_sync(h: ProjectHandle) -> dict:
+    """How a background video's own tempo sits against the song, and the stretch that fixes it.
+
+    Compares the video's audio track with the original audio (both are mixes); a live
+    take usually runs at another tempo, which no offset can follow.  When the two
+    timelines cannot be matched, the first audible sound of each still gives an offset
+    (stretch 1).  Nothing is saved: the UI fills the fields and the user keeps editing.
+    """
+    from .audio import timesync
+    from .audio.io import AudioError, load_audio, probe_audio
+
+    bg = _background_file(h)
+    if bg is None or bg[0].kind != "video":
+        raise ServiceError("请先添加背景视频")
+    original = h.project.asset("original")
+    if original is None:
+        raise ServiceError("请先上传原曲")
+    try:
+        probe_audio(bg[1])
+    except AudioError:
+        raise ServiceError("背景视频没有音轨，无法自动检测；请手动输入偏移量和拉伸") from None
+
+    try:
+        song, sr = load_audio(asset_path(h, original), mono=True, target_sr=timesync.ANALYSIS_SR)
+        fit = timesync.analyse(song[0], sr, bg[1])
+        fit["offset_s"] = round(fit["offset_ms"] / 1000.0, 3)
+        return fit
+    except (AudioError, ValueError) as e:
+        try:
+            onset = karaoke_suggest_background_offset(h)
+        except ServiceError:
+            raise ServiceError(f"无法自动检测背景视频：{e}") from e
+        return {"stretch": 1.0, "ratio": 1.0, "confident": False, "reason": str(e),
+                "residual_ms": None, "inliers": 0, "windows": 0, **onset}
 
 
 def _trim_gaps_by_vocals(h: ProjectHandle, gaps: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
@@ -2094,6 +2153,7 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
                  splice_ranges: Optional[Sequence] = None,
                  pitch_overlay: Optional[bool] = None, trim_background_start: bool = False,
                  background_offset_s: Optional[float] = None,
+                 background_stretch: Optional[float] = None,
                  _pitch_analysis: Optional[_PitchAnalysis] = None,
                  cancel: Optional[CancelToken] = None, progress: Optional[Callable[[float, str], None]] = None) -> dict:
     """Burn the karaoke subtitles into a video (the background, the source video, or black).
@@ -2110,6 +2170,8 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     when it must fall back to the original mix; None follows the style's own
     ``pitch.enabled`` setting, and the overlay's look comes from the style's
     ``pitch`` section.
+    ``background_stretch`` retimes a background video whose own tempo differs (a live
+    take): the picture then follows the song instead of drifting away from it.
     """
     ensure_upright_video(h)
     import tempfile
@@ -2118,6 +2180,7 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     from .karaoke.render import burn, even_size, frame_size
 
     requested_bg_offset = resolve_background_offset(background_offset_s, trim_background_start)
+    requested_bg_stretch = resolve_background_stretch(background_stretch)
     r, k = _karaoke_inputs(h, None)
     orig = h.project.asset("original")
     if orig is None:
@@ -2126,6 +2189,7 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     bg = _background_file(h) if background != "black" else None
     video = _video_file(h) if background != "black" and bg is None else None
     bg_offset = requested_bg_offset if bg is not None and bg[0].kind == "video" else 0.0
+    bg_stretch = requested_bg_stretch if bg is not None and bg[0].kind == "video" else 1.0
     offset_s = h.project.video.audio_offset_s if video else 0.0
     # the frame the subtitles are drawn on: the video as shown (square pixels), both sides even (yuv420p);
     # the ASS is laid out for exactly that frame
@@ -2169,14 +2233,14 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
                 else:
                     audio_file = source_audio
         # with no video or picture, the style's "background" (blurred / split cover) fills the frame
-        burn_bg = (bg[1], bg[0].kind) if bg else None
+        burn_bg = (bg[1], bg[0].kind, bg[0].duration_ms) if bg else None
         if burn_bg is None and background != "black" and video is None:
             auto = _cover_jpeg_file(h, k.background, Path(td))
             if auto is not None:
-                burn_bg = (auto, "image")
+                burn_bg = (auto, "image", None)
         burn(text, out, size, orig.duration_ms, video=video, audio=audio_file, audio_offset_s=offset_s,
              use_video_audio=use_video_audio, quality=quality, cancel=cancel, progress=progress,
-             background=burn_bg, background_offset_s=bg_offset)
+             background=burn_bg, background_offset_s=bg_offset, background_stretch=bg_stretch)
     return {"filename": out.name, "warnings": warnings}
 
 
@@ -2231,6 +2295,7 @@ def karaoke_burn_versions(h: ProjectHandle, versions: Sequence[str], *, backgrou
                           splice: bool = False, splice_ranges: Optional[Sequence] = None,
                           pitch_overlay: Optional[bool] = None, trim_background_start: bool = False,
                           background_offset_s: Optional[float] = None,
+                          background_stretch: Optional[float] = None,
                           cancel: Optional[CancelToken] = None,
                           progress: Optional[Callable[[float, str], None]] = None) -> dict:
     """Several videos with the same subtitles and different sound (原唱, 伴唱, 人声 20 %, 无声; see
@@ -2241,6 +2306,7 @@ def karaoke_burn_versions(h: ProjectHandle, versions: Sequence[str], *, backgrou
     from . import audio_versions as AV
 
     requested_bg_offset = resolve_background_offset(background_offset_s, trim_background_start)
+    requested_bg_stretch = resolve_background_stretch(background_stretch)
     _, k = _karaoke_inputs(h, None)
     show_pitch = k.pitch.enabled if pitch_overlay is None else pitch_overlay
     pct = float(k.output.vocal_keep_pct if vocal_keep_pct is None else vocal_keep_pct)
@@ -2263,6 +2329,7 @@ def karaoke_burn_versions(h: ProjectHandle, versions: Sequence[str], *, backgrou
         out = karaoke_burn(h, background=background, audio=v["audio"], quality=quality,
                            vocal_keep_pct=v["vocal_keep_pct"], splice=splice, splice_ranges=splice_ranges,
                            pitch_overlay=show_pitch, background_offset_s=requested_bg_offset,
+                           background_stretch=requested_bg_stretch,
                            _pitch_analysis=pitch_analysis,
                            cancel=cancel, progress=sub)
         videos.append({"filename": out["filename"], "label": v["label"], "version": v["version"]})
