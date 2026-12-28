@@ -97,6 +97,36 @@ def test_background_video_loops_for_the_whole_song_and_comes_before_the_songs_vi
     assert abs(info["duration_ms"] - 5000) < 300
 
 
+def test_background_video_offset_reaches_preview_and_burn(tmp_path, monkeypatch):
+    from kara_align.karaoke import render
+    from kara_align.karaoke.background import input_args
+
+    h = _aligned(tmp_path)
+    clip = _clip(tmp_path / "offset.mp4")
+    S.set_background(h, clip)
+
+    assert input_args(clip, "video", offset_s=0.5) == [
+        "-ss", "0.500", "-stream_loop", "-1", "-i", str(clip),
+    ]
+    assert input_args(clip, "video", at_s=0.9, duration_ms=1200, offset_s=0.5) == [
+        "-ss", "0.200", "-i", str(clip),
+    ]
+
+    preview_calls = []
+    monkeypatch.setattr(render, "preview_png", lambda *args, **kwargs: preview_calls.append(kwargs) or b"png")
+    assert S.karaoke_preview(h, 0, trim_background_start=True) == b"png"
+    assert preview_calls[-1]["background_offset_s"] == 0.5
+    assert S.karaoke_preview(h, 0) == b"png"
+    assert preview_calls[-1]["background_offset_s"] == 0
+
+    burn_calls = []
+    monkeypatch.setattr(render, "burn", lambda *args, **kwargs: burn_calls.append(kwargs) or args[1])
+    S.karaoke_burn(h, audio="none", trim_background_start=True)
+    assert burn_calls[-1]["background_offset_s"] == 0.5
+    S.karaoke_burn(h, audio="none")
+    assert burn_calls[-1]["background_offset_s"] == 0
+
+
 def test_task_with_audio_and_background(tmp_path, monkeypatch):
     orig = P.STAGE_FUNCS["import"]
 

@@ -24,6 +24,34 @@ def to_mono(x: np.ndarray) -> np.ndarray:
     return x.mean(axis=0).astype(np.float32)
 
 
+def to_stereo(x: np.ndarray) -> np.ndarray:
+    """Convert channel-first audio to stereo for models that require two channels.
+
+    The 12-channel decoder output uses the speaker order exposed by FFprobe for
+    the AV3A WAVs. Other unknown multichannel layouts are averaged to mono first
+    so no channel is discarded.
+    """
+    x = np.asarray(x, dtype=np.float32)
+    if x.ndim == 1:
+        x = x[None, :]
+    if x.ndim != 2 or x.shape[0] < 1:
+        raise ValueError("音频必须是 [channels, samples] 格式")
+    if x.shape[0] == 1:
+        return np.repeat(x, 2, axis=0)
+    if x.shape[0] == 2:
+        return x.copy()
+    if x.shape[0] == 12:
+        center = 2 ** -0.5
+        weights = np.array([
+            [1, 0, center, 0.5, center, 0, center, 0, 0.5, center, 0, 0.5],
+            [0, 1, center, 0.5, 0, center, 0, center, 0.5, 0, center, 0.5],
+        ], dtype=np.float32)
+        weights /= np.sqrt(np.sum(weights * weights, axis=1, keepdims=True))
+        return (weights @ x).astype(np.float32)
+    mono = x.mean(axis=0, dtype=np.float32)
+    return np.repeat(mono[None, :], 2, axis=0)
+
+
 def resampled_length(n: int, sr_from: int, sr_to: int) -> int:
     return int((Fraction(n) * sr_to / sr_from) + Fraction(1, 2))
 

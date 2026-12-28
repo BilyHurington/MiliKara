@@ -82,12 +82,16 @@ def cover_filter(w: int, h: int) -> str:
     return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
 
 
-def input_args(path: Path, kind: Kind, *, at_s: Optional[float] = None, duration_ms: Optional[int] = None) -> list[str]:
+def input_args(path: Path, kind: Kind, *, at_s: Optional[float] = None, duration_ms: Optional[int] = None,
+               offset_s: float = 0.0) -> list[str]:
     """ffmpeg input options for a background: a picture repeated at 30 fps, or a video looped.
-    ``at_s``: one frame at that song time (preview), taken from the loop position."""
+    ``at_s``: one frame at that song time (preview), taken from the loop position;
+    ``offset_s`` skips the start of a background video."""
     if kind == "image":
         return ["-loop", "1", "-framerate", "30", "-i", str(path)]
     if at_s is not None:
-        pos = at_s % (duration_ms / 1000.0) if duration_ms else 0.0
+        pos = (at_s + offset_s) % (duration_ms / 1000.0) if duration_ms else offset_s
         return ["-ss", f"{pos:.3f}", "-i", str(path)]
-    return ["-stream_loop", "-1", "-i", str(path)]
+    return ["-ss", f"{offset_s:.3f}", "-stream_loop", "-1", "-i", str(path)] if offset_s else [
+        "-stream_loop", "-1", "-i", str(path),
+    ]

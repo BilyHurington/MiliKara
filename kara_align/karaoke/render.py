@@ -189,7 +189,8 @@ def _shown_at(ass_text: str, t: float) -> str:
 
 
 def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional[Path] = None,
-                audio_offset_s: float = 0.0, background: Optional[tuple[Path, str, Optional[int]]] = None) -> bytes:
+                audio_offset_s: float = 0.0, background: Optional[tuple[Path, str, Optional[int]]] = None,
+                background_offset_s: float = 0.0) -> bytes:
     """One frame at audio time ``t_ms``: the video frame there, the background's (path, kind,
     duration_ms) frame there, or black."""
     w, h = size
@@ -203,7 +204,8 @@ def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional
         if background is not None:
             from .background import cover_filter, input_args
 
-            inp = input_args(background[0], background[1], at_s=t, duration_ms=background[2])  # type: ignore[arg-type]
+            inp = input_args(background[0], background[1], at_s=t, duration_ms=background[2],
+                             offset_s=background_offset_s)  # type: ignore[arg-type]
             vf = f"{cover_filter(w, h)},{vf}"
         elif video is not None:
             inp = ["-ss", f"{t + audio_offset_s:.3f}", "-i", str(video)]
@@ -221,7 +223,7 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
          video: Optional[Path] = None, audio: Optional[Path] = None, audio_offset_s: float = 0.0,
          use_video_audio: bool = False, quality: str = "standard", cancel=None,
          progress: Optional[Callable[[float, str], None]] = None,
-         background: Optional[tuple[Path, str]] = None) -> Path:
+         background: Optional[tuple[Path, str]] = None, background_offset_s: float = 0.0) -> Path:
     """Render subtitles into a video (the source video, a background, or black) of ``size``.
 
     ``size`` is the frame the subtitles were laid out for (their PlayRes, see frame_size());
@@ -248,7 +250,7 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
         if background is not None:
             from .background import cover_filter, input_args
 
-            cmd += input_args(background[0], background[1])  # type: ignore[arg-type]
+            cmd += input_args(background[0], background[1], offset_s=background_offset_s)  # type: ignore[arg-type]
             vf = f"{cover_filter(w, h)},{_subtitles_filter('k.ass')}"
             limit = ["-t", f"{dur + audio_offset_s:.3f}"]  # an endless input: the song's length
         elif video is not None:
