@@ -428,6 +428,12 @@ def test_blank_line_folds_into_previous_line_end():
     ends = C.effective_line_ends(doc, Calibration(user_shift_ms=100))
     assert ends == {doc.lines[1].id: 5100}
 
+    from kara_align.models import Project
+    from kara_align.project.exports import export_lrc_calibrated
+    project = Project(lyrics=doc, mode="lrc", calibration=Calibration(user_shift_ms=100))
+    reloaded = parse_lyrics_text(export_lrc_calibrated(project).content, mode="lrc").doc
+    assert C.effective_line_ends(reloaded, Calibration()) == {reloaded.lines[1].id: 5100}
+
 
 # --- A-L4 adopting lines updates the issues -------------------------------------------------------
 

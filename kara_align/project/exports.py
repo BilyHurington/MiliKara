@@ -226,10 +226,11 @@ def export_lrc_calibrated(project: Project) -> ExportOutput:
     credits and the timed blank lines that mark where a line ends before an interlude – and
     untimed lines are kept without a tag, so the file re-imports to the same lines.
     """
-    from ..align.calibration import effective_ms
+    from ..align.calibration import effective_line_ends, effective_ms
 
     doc = project.lyrics
     cal = project.calibration
+    ends = effective_line_ends(doc, cal)
     out = _meta_tags(doc)
     warnings = ["仅校准了原始行锚点（整体平移），不含模型对齐结果；已清除 [offset]"]
     if not cal.confirmed:
@@ -241,6 +242,8 @@ def export_lrc_calibrated(project: Project) -> ExportOutput:
             if ln.text.strip():
                 out.append(ln.text)
                 untimed += 1
+                if ln.imported_end_ms is not None and ends.get(ln.id, -1) >= 0:
+                    out.append(f"[{fmt_lrc_ts(ends[ln.id])}]")
             continue
         if ms < 0:
             if ln.is_sung:
