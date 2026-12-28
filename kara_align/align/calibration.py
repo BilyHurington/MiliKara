@@ -63,35 +63,31 @@ def effective_line_ends(doc: LyricsDoc, cal: Calibration) -> dict[str, int]:
     """
     starts = effective_line_starts(doc, cal)
     out: dict[str, int] = {}
-    head = None  # last timed sung line whose group is still open
-    last = None  # last sung line of that group (the head or an untimed line after it)
+    # A timed blank marks a rest for all still-open parts. Interleaved
+    # lines in another part must not steal the head or tail of a split line.
+    groups: dict[str, tuple[Line, Line]] = {}
 
-    def at(end: Optional[int]) -> Optional[int]:
-        if head is None or end is None or head.imported_start_ms is None or end <= head.imported_start_ms:
-            return None
-        return starts[head.id][0] + (int(end) - int(head.imported_start_ms))
+    def mark(head: Line, tail: Line, end: Optional[int]) -> None:
+        if end is not None and head.imported_start_ms is not None and end > head.imported_start_ms:
+            out[tail.id] = starts[head.id][0] + (int(end) - int(head.imported_start_ms))
 
     for ln in doc.lines:
-        sung = ln.is_sung
-        if sung and ln.id in starts and ln.imported_start_ms is not None:
-            head = last = ln
-            e = at(ln.imported_end_ms)
-            if e is not None:
-                out[ln.id] = e
-        elif sung and ln.id not in starts:
-            if head is not None and ln.voice == head.voice:
-                last = ln
-                e = at(ln.imported_end_ms)
-                if e is not None:
-                    out[ln.id] = e
-        elif ln.kind == "blank" and not ln.text.strip() and ln.imported_start_ms is not None:
-            if head is not None and last is not None and last.id not in out:
-                e = at(ln.imported_start_ms)
-                if e is not None:
-                    out[last.id] = e
-            head = last = None
-        elif ln.imported_start_ms is not None or (sung and ln.anchor is not None):
-            head = last = None  # a timed line that is not sung (or an anchored one) closes the group
+        if ln.is_sung:
+            if ln.imported_start_ms is not None:
+                groups[ln.voice] = (ln, ln)
+                mark(ln, ln, ln.imported_end_ms)
+            elif ln.id in starts:
+                groups.pop(ln.voice, None)  # absolute anchor with no imported start
+            elif ln.voice in groups:
+                head, _ = groups[ln.voice]
+                groups[ln.voice] = (head, ln)
+                mark(head, ln, ln.imported_end_ms)
+        elif ln.imported_start_ms is not None:
+            if ln.kind == "blank" and not ln.text.strip():
+                for head, tail in groups.values():
+                    if tail.id not in out:
+                        mark(head, tail, ln.imported_start_ms)
+            groups.clear()
     return out
 
 

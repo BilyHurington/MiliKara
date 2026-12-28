@@ -1988,6 +1988,8 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         orig = h.project.asset("original")
         with h.lock:
             r = S.get_result(h, rid)
+            if r.stale:
+                raise HTTPException(409, "对齐结果已过期，请重新对齐后调整时间")
             try:
                 units = retime(r, lid, body.start_ms, body.end_ms, duration_ms=orig.duration_ms if orig else None)
             except EditError as e:
@@ -2022,6 +2024,12 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         orig = h.project.asset("original")
         with h.lock:
             r = S.get_result(h, rid)
+            if r.stale:
+                raise HTTPException(409, "对齐结果已过期，请重新对齐后调整时间")
+            selected = set(body.unit_ids)
+            line_ids = {u.line_id for u in r.units if u.unit_id in selected}
+            if len({ln.voice for ln in h.project.lyrics.lines if ln.id in line_ids}) > 1:
+                raise HTTPException(400, "请一次只调整一个声部的发音单元")
             try:
                 units = retime(r, body.unit_ids, body.start_ms, body.end_ms,
                                duration_ms=orig.duration_ms if orig else None)

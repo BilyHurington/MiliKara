@@ -251,3 +251,14 @@ def test_singing_no_line_is_over_is_reported_on_the_line_after_it():
     assert not chk.check_uncovered([_lt("L1", 1000, 4000)], _activity([(1000, 4300), (9000, 10500)]))
     # no vocal stem: nothing to go by
     assert chk.check_uncovered(lines, None) == []
+
+
+def test_timed_blank_closes_each_part_after_interleaved_split_lines():
+    doc = _doc_with_blank()
+    a, b, _, _ = doc.lines
+    b.voice = "harmony"
+    tail = Line(text="続き", voice=a.voice)
+    doc.lines.insert(2, tail)
+    assert effective_line_ends(doc, Calibration()) == {tail.id: 6000, b.id: 6000}
+    b.imported_end_ms = 5500
+    assert effective_line_ends(doc, Calibration(user_shift_ms=100)) == {tail.id: 6100, b.id: 5600}

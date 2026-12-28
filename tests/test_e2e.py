@@ -486,3 +486,35 @@ def test_lrc_lines_are_checked_against_a_decode_without_the_times(tmp_path):
     # off: no second decode, no report
     r2 = S.run_align(h, config={"checks": {"cross_check_ms": 0}})
     assert not [i for i in r2.issues if i.code == "mode_disagree"]
+
+
+def test_independent_voice_retime_http(tmp_path):
+    import shutil
+    from fastapi.testclient import TestClient
+    from kara_align.web.server import create_app
+
+    h = _project(tmp_path, "plain")
+    first, second = h.project.lyrics.sung_lines()
+    S.set_line_voices(h, [second.id], "和声")
+    result = S.run_align(h)
+    pid = h.project.id
+    root = tmp_path / "root"
+    root.mkdir()
+    shutil.move(str(h.dir), str(root / pid))
+    api = f"/api/projects/{pid}"
+    base = f"{api}/results/{result.id}"
+    before = [u for u in result.units if u.line_id == first.id]
+    other = next(u for u in result.units if u.line_id == second.id)
+    with TestClient(create_app(root)) as client:
+        both = {"unit_ids": [before[0].unit_id, other.unit_id], "start_ms": 1000}
+        assert client.post(base + "/units/retime", json=both).status_code == 400
+        path = base + f"/lines/{second.id}/retime"
+        response = client.post(path, json={"start_ms": 1100})
+        assert response.status_code == 200, response.text
+        assert response.json()["units"][0]["start_ms"] == 1100
+        changed = client.post(api + "/lines/voice", json={"line_ids": [second.id], "voice": "main"})
+        assert changed.status_code == 200, changed.text
+        assert client.post(path, json={"start_ms": 1200}).status_code == 409
+    saved = S.open_dir(root / pid).project.result(result.id)
+    assert [u for u in saved.units if u.line_id == first.id] == before
+    assert next(u for u in saved.units if u.line_id == second.id).start_ms == 1100
