@@ -59,6 +59,7 @@ export function TaskStyleStep({ value: o, onChange, settings }: {
   const songInfo = o.song_info ?? base?.info.enabled ?? false;
   const ruby: RubyChoice = o.ruby === 'style' ? (base && !base.ruby.enabled ? 'off' : base?.ruby.script ?? 'hiragana') : o.ruby;
   const rubyTarget = o.ruby_target ?? base?.ruby.target ?? 'all';
+  const rubyLatin = o.ruby_targets ? o.ruby_targets.includes('latin') : (base?.ruby.targets ? base.ruby.targets.includes('latin') : false);
   const effect: EffectKind = o.effects ?? base?.effects.kind ?? 'none';
   const cdBase = base?.countdown ?? COUNTDOWN_DEFAULTS;
   const cdIntro = o.countdown_intro ?? cdBase.intro;
@@ -124,11 +125,19 @@ export function TaskStyleStep({ value: o, onChange, settings }: {
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px]">
               <span className="w-14 shrink-0 text-muted">注音</span>
               <Segmented<RubyChoice> size="sm" label="注音" value={ruby} onChange={(v) => set({ ruby: v })} options={[
-                { value: 'off', label: '无' }, { value: 'hiragana', label: '平假名' },
+                { value: 'off', label: '无' }, { value: 'mixed', label: '混合' }, { value: 'hiragana', label: '平假名' },
                 { value: 'katakana', label: '片假名' }, { value: 'romaji', label: '罗马音' },
               ]} />
               {ruby !== 'off' && (
-                <Switch checked={rubyTarget === 'kanji'} onChange={(v) => set({ ruby_target: v ? 'kanji' : 'all' })} label="仅汉字" />
+                <>
+                  <Switch checked={rubyTarget === 'kanji'} onChange={(v) => set({
+                    ruby_target: v ? 'kanji' : 'all',
+                    ...(o.ruby_targets !== undefined ? { ruby_targets: undefined } : {}),
+                  })} label="仅汉字" />
+                  {rubyTarget === 'kanji' && (
+                    <Switch checked={rubyLatin} onChange={(v) => set({ ruby_targets: v ? ['kanji', 'digit', 'latin'] : ['kanji', 'digit'] })} label="含西文" />
+                  )}
+                </>
               )}
             </div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px]">

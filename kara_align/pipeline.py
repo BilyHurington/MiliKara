@@ -90,7 +90,9 @@ PREP_STAGES = ("import", "lyrics", "calibrate")  # quick; run as soon as the tas
 AUTO_CALIBRATE_LABEL = "检测偏移"
 SKIPPED_ON_ERROR = "skipped:error"  # a stage outcome: optional step skipped because it went wrong
 _LABEL = {k: label for k, label, _ in STAGES}
+_LABEL["audio_readings"] = "听音注音"
 _WEIGHT = {k: w for k, _, w in STAGES}
+_WEIGHT["audio_readings"] = 0.10
 
 
 class Stage(_Base):
@@ -128,12 +130,15 @@ class TaskProcessing(_Base):
     separate: bool = True
     separation_preset: str = "karaoke-roformer"
     separation_device: Literal["auto", "cpu"] = "auto"
+    audio_readings: bool = False
+    asr_preset: str = "mms-dict"
+    asr_device: Literal["auto", "cpu"] = "auto"
     # LRC offset: "manual" = the user marks the first line right after adding; "auto" = detected from a
     # trial alignment after separation (asks only when unsure)
     calibration: Literal["manual", "auto"] = "manual"
 
 
-def task_stages(calibration: str, mode: str = "lrc") -> list[Stage]:
+def task_stages(calibration: str, mode: str = "lrc", *, audio_readings: bool = False) -> list[Stage]:
     """A new task's stages, in the order they run: the automatic offset needs the separated vocals,
     so it comes after separation instead of right after the lyrics.  只分离人声（"separate"）的任务
     没有歌词、对齐和字幕：导入 → 人声分离 → 合成伴奏视频。"""
@@ -145,6 +150,8 @@ def task_stages(calibration: str, mode: str = "lrc") -> list[Stage]:
         cal = next(x for x in order if x[0] == "calibrate")
         order.remove(cal)
         order.insert(next(i for i, x in enumerate(order) if x[0] == "align"), ("calibrate", AUTO_CALIBRATE_LABEL))
+    if audio_readings:
+        order.insert(next(i for i, x in enumerate(order) if x[0] == "align"), ("audio_readings", _LABEL["audio_readings"]))
     return [Stage(key=k, label=label) for k, label in order]
 
 
@@ -403,7 +410,7 @@ class TaskQueue:
     def add(self, *, media: Path, filename: str, lyrics: str, mode: str, name: str = "",
             style: Optional[dict] = None, background: Optional[Path] = None,
             background_filename: str = "", audio: Optional[Path] = None,
-            audio_filename: str = "") -> PipelineTask:
+            audio_filename: str = "", audio_readings: Optional[bool] = None) -> PipelineTask:
         """``style``: the task's subtitle choices (TaskStyleOptions); None = the last ones used.
         ``background``: a picture or a video (looped) to show behind the subtitles (the media is then
         usually just the song's audio); checked here, before the task is added.
@@ -455,19 +462,28 @@ class TaskQueue:
                 probe_background(Path(background), kind)
             except BackgroundError as e:
                 raise S.ServiceError(str(e)) from e
+        use_audio = False if mode == "separate" else (cfg.simple.audio_readings if audio_readings is None else bool(audio_readings))
         t = PipelineTask(name=name.strip(), mode=mode, media_filename=safe, background_filename=bg_name,  # type: ignore[arg-type]
                          audio_filename=au_name,
                          lyrics_kind="link" if is_music_link(lyrics) else "text", lyrics_input=lyrics,
-                         stages=task_stages(cfg.simple.calibration, mode),
+                         stages=task_stages(cfg.simple.calibration, mode, audio_readings=use_audio),
                          karaoke=karaoke, video=video, style_label=label, style_colors=colors,
                          processing=TaskProcessing(ai_provider=cfg.ai.provider, ai_model=cfg.ai.model,
                                                    ai_readings=cfg.ai.enabled and mode != "separate",
                                                    separate=True if mode == "separate" else cfg.simple.separate,
                                                    separation_preset=cfg.simple.separation_preset,
                                                    separation_device=cfg.simple.separation_device,
+                                                   audio_readings=use_audio,
+                                                   asr_preset=cfg.simple.asr_preset,
+                                                   asr_device=cfg.simple.asr_device,
                                                    calibration=cfg.simple.calibration))
-        if style is not None and mode != "separate":  # the next task starts from these choices
-            app_settings.update({"simple": {"task_style": opts.model_dump(mode="json")}})
+        if mode != "separate" and (style is not None or audio_readings is not None):  # the next task starts from these choices
+            patch: dict[str, Any] = {}
+            if style is not None:
+                patch["task_style"] = opts.model_dump(mode="json")
+            if audio_readings is not None:
+                patch["audio_readings"] = use_audio
+            app_settings.update({"simple": patch})
         if not t.name and t.lyrics_kind == "text":
             t.name = Path(safe).stem
             t.name_auto = True
@@ -668,6 +684,33 @@ class TaskQueue:
             self._submit_prep(t)
         return t
 
+    def rerun_after_readings(self, task_id: str, *, updated_lines: int = 0) -> PipelineTask:
+        """Re-queue a finished/cancelled/failed task to re-align and re-export after audio readings."""
+        self._require_owner()
+        t = self.get(task_id)
+        with self._lock:
+            if t.status in ("preparing", "queued", "running", "waiting"):
+                raise TaskConflict("任务正在进行或等待确认，请完成后再操作")
+            if t.project_deleted or not t.project_id:
+                raise S.ServiceError("这个任务的项目已被删除，无法重新生成")
+            if t.mode == "separate":
+                raise S.ServiceError("只分离人声任务不包含歌词与读音，无法听音重标")
+            for s in t.stages:
+                if s.key == "audio_readings":
+                    s.status, s.progress, s.failed_soft = "done", 1.0, False
+                    s.message = f"更新 {updated_lines} 行" if updated_lines else "已完成"
+                elif s.key in ("align", "export"):
+                    s.status, s.progress, s.message, s.failed_soft = "pending", 0.0, "", False
+            t.warnings = [w for w in t.warnings if t.warning_stage.get(w) not in ("align", "export", "audio_readings")]
+            t.warning_stage = {w: k for w, k in t.warning_stage.items() if w in t.warnings}
+            t.status = "queued"
+            t.error, t.detail, t.finished = None, None, None
+            t.message = (f"已更新 {updated_lines} 行读音，等待重新对齐并导出"
+                         if updated_lines else "等待重新对齐并导出")
+            self._wake.notify_all()
+        self._save()
+        return t
+
     def remove(self, task_id: str) -> None:
         self._require_owner()
         with self._lock:
@@ -844,8 +887,9 @@ def run_task(q: TaskQueue, task: PipelineTask, cancel: CancelToken, keys: Option
             q._save_during(task)
 
     def overall() -> None:
-        total = sum(_WEIGHT[s.key] for s in task.stages)  # 只分离人声的任务只有其中几个阶段
-        done = sum(_WEIGHT[s.key] * (1.0 if s.status in ("done", "skipped") else s.progress) for s in task.stages)
+        total = sum(_WEIGHT.get(s.key, 0.05) for s in task.stages) or 1.0  # 只分离人声的任务只有其中几个阶段
+        done = sum(_WEIGHT.get(s.key, 0.05) * (1.0 if s.status in ("done", "skipped") else s.progress)
+                   for s in task.stages)
         task.progress = round(min(0.999, done / total), 4)
 
     for st in list(task.stages):  # the task's own order (see task_stages)
@@ -1212,6 +1256,52 @@ def _align(q: TaskQueue, task: PipelineTask, h: "S.ProjectHandle", cancel: Cance
     return r
 
 
+def stage_audio_readings(q, task, cfg, cancel, progress):
+    if not cfg.simple.audio_readings:
+        return "skipped"
+    h = _handle(q, task)
+    try:
+        out = run_heavy(
+            lambda: S.run_audio_readings(
+                h,
+                preset=cfg.simple.asr_preset,
+                device=cfg.simple.asr_device,
+                cancel=cancel,
+                progress=progress,
+            ),
+            lambda m: progress(0.0, m),
+            cancel,
+            holder=_holder(task, "听音注音"),
+        )
+        rep = out["report"]
+        meta_lines = (out.get("audio_meta") or {}).get("lines") or {}
+        high_ids = [
+            lr["line_id"]
+            for lr in rep.get("lines", [])
+            if lr.get("status") == "ok" and (meta_lines.get(lr["line_id"]) or {}).get("confidence") == "high"
+        ]
+        med_ids = [
+            lr["line_id"]
+            for lr in rep.get("lines", [])
+            if lr.get("status") == "ok" and (meta_lines.get(lr["line_id"]) or {}).get("confidence") == "medium"
+        ]
+        applied_n = 0
+        try:
+            if high_ids:
+                summary = S.apply_audio_readings(h, out["report_id"], high_ids)
+                applied_n = len(summary.get("applied", []) if isinstance(summary, dict) else [])
+        finally:
+            h.previews.pop(out["report_id"], None)
+        if med_ids:
+            _warn(task, f"听音注音有 {len(med_ids)} 行建议人工核对，可在任务卡片点“听音重标”查看")
+        return f"更新 {applied_n} 行" if applied_n else "无高置信改动"
+    except Cancelled:
+        raise
+    except Exception as e:
+        _warn(task, f"听音注音已跳过：{e}")
+        return SKIPPED_ON_ERROR
+
+
 def stage_align(q, task, cfg, cancel, progress):
     h = _handle(q, task)
     r = h.project.result()
@@ -1256,8 +1346,12 @@ def resolve_task_style(simple: "app_settings.SimpleSettings",
         style.ruby.enabled = False
     elif opts.ruby != "style":
         style.ruby.enabled, style.ruby.script = True, opts.ruby
-    if opts.ruby_target and style.ruby.enabled:
+    if opts.ruby_targets is not None and style.ruby.enabled:
+        style.ruby.targets = list(opts.ruby_targets)
+        style.ruby.target = "all" if "kana" in opts.ruby_targets else "kanji"
+    elif opts.ruby_target and style.ruby.enabled:
         style.ruby.target = opts.ruby_target
+        style.ruby.targets = None
     if opts.effects is not None:
         style.effects.kind = opts.effects
     if opts.countdown_intro is not None:
@@ -1328,5 +1422,5 @@ def stage_export(q, task, cfg, cancel, progress):
 
 STAGE_FUNCS: dict[str, Callable[..., Any]] = {
     "import": stage_import, "lyrics": stage_lyrics, "readings": stage_readings, "separate": stage_separate,
-    "calibrate": stage_calibrate, "align": stage_align, "export": stage_export,
+    "calibrate": stage_calibrate, "audio_readings": stage_audio_readings, "align": stage_align, "export": stage_export,
 }

@@ -176,7 +176,7 @@ export function hasActiveTasks(tasks: PipelineTask[]) {
 }
 
 export async function addTask(file: File, lyrics: string, mode: string, name: string, style?: TaskStyleOptions,
-  onProgress?: (f: number) => void, background?: File | null, sepAudio?: File | null) {
+  onProgress?: (f: number) => void, background?: File | null, sepAudio?: File | null, audioReadings?: boolean) {
   const fd = new FormData();
   fd.append('file', file, file.name);
   // a picture / video played in a loop behind the subtitles (the file is then usually just the song)
@@ -187,6 +187,7 @@ export async function addTask(file: File, lyrics: string, mode: string, name: st
   fd.append('mode', mode);
   fd.append('name', name);
   if (style) fd.append('style', JSON.stringify(style));
+  if (audioReadings !== undefined) fd.append('audio_readings', audioReadings ? 'true' : 'false');
   const t = onProgress
     ? await uploadWithProgress<PipelineTask>('/api/tasks', fd, onProgress)
     : await api.post<PipelineTask>('/api/tasks', fd);
@@ -220,5 +221,10 @@ export async function submitReadings(id: string, body: { text?: string; skip?: b
 export async function taskAction(id: string, action: 'cancel' | 'retry' | 'delete') {
   if (action === 'delete') await api.del(`/api/tasks/${id}`);
   else await api.post(`/api/tasks/${id}/${action}`);
+  await loadTasks();
+}
+
+export async function reexportTask(id: string, updatedLines = 0) {
+  await api.post(`/api/tasks/${id}/reexport`, { updated_lines: updatedLines });
   await loadTasks();
 }

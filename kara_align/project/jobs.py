@@ -72,8 +72,9 @@ class Job:
 
 
 _KIND = {"align": "对齐", "separate": "人声分离", "separation-range-preview": "局部二次分离",
-         "separation-range-apply": "应用局部分离结果", "burn": "字幕烧录", "ai": "AI 注音", "video": "视频导出",
-         "calibrate": "自动匹配偏移", "mix": "混音导出"}
+         "separation-range-apply": "应用局部分离结果", "burn": "字幕烧录", "ai": "AI 注音",
+         "audio-readings": "听音注音", "asr-download": "下载语音识别模型",
+         "video": "视频导出", "calibrate": "自动匹配偏移", "mix": "混音导出"}
 
 
 def _console(job: "Job", text: str) -> None:

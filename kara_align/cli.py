@@ -174,6 +174,49 @@ def cmd_ai_apply(a) -> None:
     _print(S.ai_apply(h, val["report_id"], a.lines))
 
 
+def cmd_asr_download(a) -> None:
+    from .reading import asr
+
+    out = asr.download_preset(a.preset, progress=_progress)
+    print(file=sys.stderr)
+    _print(out)
+
+
+def cmd_audio_readings(a) -> None:
+    h = S.open_dir(Path(a.project))
+    out = S.run_audio_readings(
+        h,
+        line_ids=a.lines,
+        scope=a.scope,
+        preset=a.preset,
+        device=a.device,
+        audio_role=a.role,
+        progress=_progress,
+    )
+    print(file=sys.stderr)
+    rep = out["report"]
+    meta_lines = (out.get("audio_meta") or {}).get("lines") or {}
+    for ln in rep.get("lines", []):
+        lid = ln["line_id"]
+        m = meta_lines.get(lid) or {}
+        segs = m.get("segments") or []
+        if segs:
+            desc = ", ".join(f"{s['surface']}:{s['old_reading']}->{s['new_reading']}({s['confidence']})" for s in segs)
+            print(f"{lid} [{m.get('confidence')}]: {desc}  | heard={m.get('heard_kana')}", file=sys.stderr)
+    if a.apply:
+        ids = [
+            ln["line_id"]
+            for ln in rep.get("lines", [])
+            if ln["status"] == "ok" and (
+                not a.high_only or (meta_lines.get(ln["line_id"]) or {}).get("confidence") == "high"
+            )
+        ]
+        summary = S.apply_audio_readings(h, out["report_id"], ids)
+        _print({"applied_summary": summary, "audio_meta": out["audio_meta"]})
+    else:
+        _print(out)
+
+
 def cmd_audio(a) -> None:
     h = S.open_dir(Path(a.project))
     asset = S.add_media(h, Path(a.file), a.role, filename=Path(a.file).name,
@@ -544,6 +587,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file")
     p.add_argument("--lines", nargs="*")
     p.add_argument("--dry-run", action="store_true")
+
+    from .reading.asr import ASR_PRESET_NAMES, DEFAULT_ASR_PRESET
+
+    p = sub.add_parser("asr-download", help="下载本地日语听音注音模型到 models/asr")
+    p.add_argument("--preset", default="kana-whisper", choices=list(ASR_PRESET_NAMES))
+    p.set_defaults(fn=cmd_asr_download)
+
+    p = add("audio-readings", cmd_audio_readings, "按歌曲实际演唱发音自动标注日语读音")
+    p.add_argument("--preset", default=DEFAULT_ASR_PRESET, choices=list(ASR_PRESET_NAMES))
+    p.add_argument("--scope", choices=["all", "uncertain", "issues"], default="all")
+    p.add_argument("--device", choices=["auto", "cpu"], default="auto")
+    p.add_argument("--role", choices=["original", "vocals"])
+    p.add_argument("--lines", nargs="*")
+    p.add_argument("--apply", action="store_true", help="直接将识别结果应用到项目")
+    p.add_argument("--high-only", action="store_true", help="配合 --apply 时只应用高置信度改动")
 
     p = add("audio", cmd_audio, "添加原曲或已有分轨（也可以是视频，会提取音轨）")
     p.add_argument("file")

@@ -1,13 +1,14 @@
 // Right column: timing summary of the selected line and its unit table.
 
-import { Lock, LockOpen, MoveHorizontal, Play, RefreshCw, RotateCcw, Scissors } from 'lucide-react';
+import { Headphones, Lock, LockOpen, MoveHorizontal, Play, RefreshCw, RotateCcw, Scissors } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import { cn, fmtMs, fmtSigned, ROLE_LABEL, STATUS_LABEL } from '@/lib/format';
 import type { AlignmentResult, UnitTiming } from '@/lib/types';
-import { toast, useApp, selectUnit, selectedUnitIds } from '@/store/app';
+import { setPV, toast, useApp, selectUnit, selectedUnitIds } from '@/store/app';
 import { alignLineSequence, clearUnitManual, retimeLine, setUnitLock, setUnitTimes } from '@/store/edits';
+import { AudioReadingsDialog } from '@/components/AudioReadingsDialog';
 import { Badge, Button, IconButton, NumberInput, Table, Td, Th, Tip } from '@/components/ui';
 import { flagHelp, flagLabel, unitsRange, type LineStats, type UnitInfo } from './helpers';
 
@@ -40,6 +41,8 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReas
   const editable = !result.stale;
   const [translateLine, setTranslateLine] = useState(false);
   const [sequenceBusy, setSequenceBusy] = useState(false);
+  const [audioOpen, setAudioOpen] = useState(false);
+  const pid = useApp((s) => s.pid);
   const range = unitsRange(stat.units);
   const tbodyRef = useRef<HTMLTableSectionElement>(null);
 
@@ -117,6 +120,11 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReas
         <div className="flex w-full flex-col gap-1.5 sm:w-auto sm:items-start">
           <div className="flex flex-wrap gap-1.5">
             <Button size="sm" variant="secondary" className="flex-1 sm:flex-none" icon={<Play className="size-3.5 fill-current" />} onClick={playLine} disabled={!range}>循环试听整行</Button>
+            {pid && (
+              <Button size="sm" variant="outline" className="flex-1 sm:flex-none" icon={<Headphones className="size-3.5" />} onClick={() => setAudioOpen(true)}>
+                听音识读音
+              </Button>
+            )}
             <Button size="sm" variant="outline" className="flex-1 sm:flex-none" icon={<Scissors className="size-3.5" />}
               onClick={onOpenSeparation} disabled={!range} disabledReason="该行没有时间，无法二次分离">
               二次分离人声
@@ -321,6 +329,15 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReas
           })}
         </tbody>
       </Table>
+      {audioOpen && pid && (
+        <AudioReadingsDialog
+          projectId={pid}
+          title={`第 ${stat.index + 1} 行`}
+          initialLineIds={[stat.line.id]}
+          onClose={() => setAudioOpen(false)}
+          onApplied={(pv) => setPV(pv)}
+        />
+      )}
     </div>
   );
 }

@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ..models import AlignmentResult, KaraokeStyle, Line, Project, Segment
-from ..reading.japanese import is_kanji, to_hiragana, to_katakana
+from ..reading.japanese import has_latin, is_kana_text, is_kanji, to_hiragana, to_katakana
 from .fonts import (BUNDLED_JP, BUNDLED_SC, HAN_FAMILIES, Measurer, bundled, covering_family, default_family,
                     installed, lacking, system_han_fallback)
 
@@ -166,6 +166,41 @@ def _ruby_text(reading: str, script: str, romaji: Optional[str]) -> str:
     return to_hiragana(reading)
 
 
+def _has_kana_units(seg: Segment) -> bool:
+    return bool(seg.units) and all(is_kana_text(u.reading) for u in seg.units)
+
+
+def _has_kana(s: str) -> bool:
+    return any(0x3041 <= ord(c) <= 0x30FF for c in s)
+
+
+def _unit_ruby_text(u, script: str, romaji: Optional[str]) -> str:
+    if script == "as_written":
+        return u.ruby or u.reading
+    return _ruby_text(u.reading, script, romaji)
+
+
+def _effective_script(seg: Segment, units: list, style_script: str) -> str:
+    if seg.ruby_script is not None:
+        return seg.ruby_script
+    has_written = any(bool(u.ruby) for u in units)
+    if style_script == "mixed":
+        if has_written:
+            return "as_written"
+        if seg.katakana:
+            return "katakana"
+        if has_latin(seg.surface) and _has_kana_units(seg):
+            return "katakana"
+        return "hiragana"
+    if style_script == "hiragana":
+        if has_written:
+            return "as_written"
+        if seg.katakana:
+            return "katakana"
+        return "hiragana"
+    return style_script
+
+
 def _kana_split(runs: list[tuple[str, bool]], reading: str) -> Optional[list[int]]:
     """Reading lengths of each run: kana runs match literally, kanji runs take at least one kana.
 
@@ -266,11 +301,34 @@ def build_chunks(line: Line, times: dict[str, tuple[Optional[int], Optional[int]
 
         return range_singers(chars, pos, pos + n, line.text if len(line.text) == len(chars) else None)
 
+    targets = ruby_cfg.effective_targets()
+
+    def target_matches(surface: str, seg: Segment) -> bool:
+        if not (seg.lang == "ja" or _has_kana_units(seg)):
+            return False
+        if {"kanji", "digit", "latin", "kana"}.issubset(targets):
+            return True
+        if "kanji" in targets and has_kanji(surface):
+            return True
+        if "digit" in targets and any(c.isdigit() for c in surface):
+            return True
+        if "latin" in targets and has_latin(surface):
+            return True
+        if "kana" in targets and _has_kana(surface):
+            return True
+        return False
+
     def shows_ruby(seg: Segment) -> bool:
-        if not (ruby_cfg.enabled and seg.lang == "ja" and seg.units) or seg.show_ruby is False:
+        if not ruby_cfg.enabled or seg.show_ruby is False:
             return False  # (False: this word never, set in the reading editor)
-        return (seg.show_ruby is True or has_kanji(seg.surface) or ruby_cfg.target == "all"
-                or any(c.isdigit() for c in seg.surface))
+        custom = (seg.ruby_text or "").strip()
+        if custom:
+            return True
+        if not (seg.units and (seg.lang == "ja" or _has_kana_units(seg))):
+            return False
+        if seg.show_ruby is True:
+            return True
+        return target_matches(seg.surface, seg)
 
     ruby_before = False  # the word before shows its ruby
     for seg in line.segments:
@@ -278,12 +336,14 @@ def build_chunks(line: Line, times: dict[str, tuple[Optional[int], Optional[int]
             pos += len(seg.surface)
             continue
         ruby_before = shows_ruby(seg)
+        custom = (seg.ruby_text or "").strip()
         if not seg.units:  # (also hidden brackets when the ruby is off: the reading stays readable)
-            chunks.append(Chunk([Part(seg.surface, None, None)], wrap_before=seg.wrap_before,
+            ruby_parts = [Part(custom, None, None)] if (custom and ruby_before and custom != seg.surface) else []
+            chunks.append(Chunk([Part(seg.surface, None, None)], ruby_parts, wrap_before=seg.wrap_before,
                                 singers=sung_by(len(seg.surface))))
             pos += len(seg.surface)
             continue
-        pieces = _split_affixes(seg) if seg.lang == "ja" else [(seg.surface, seg.units)]
+        pieces = [(seg.surface, seg.units)] if (custom or seg.lang != "ja") else _split_affixes(seg)
         for n_piece, (surface, units) in enumerate(pieces):
             t = [times.get(u.id, (None, None)) for u in units]
             kanji = has_kanji(surface)
@@ -302,16 +362,19 @@ def build_chunks(line: Line, times: dict[str, tuple[Optional[int], Optional[int]
                 ends = [e for _, e in t if e is not None]
                 base = [Part(surface, min(starts) if starts else None, max(ends) if ends else None)]
             ruby: list[Part] = []
-            # "仅汉字" counts digits as kanji: how 24 is sung is not written either
-            wants = shows_ruby(seg) and (kanji or ruby_cfg.target == "all" or any(c.isdigit() for c in surface)
-                                         or seg.show_ruby is True)
-            if wants:
-                # a reading the lyrics write in katakana (宿敵 → ライバル) stays katakana over hiragana ruby
-                script = "katakana" if seg.katakana and ruby_cfg.script == "hiragana" else ruby_cfg.script
-                ruby = [Part(_ruby_text(u.reading, script, romaji.get(u.id)), s, e)
-                        for u, (s, e) in zip(units, t)]
-                if "".join(p.text for p in ruby) == surface:
-                    ruby = []  # e.g. hiragana ruby over hiragana
+            if custom:
+                if shows_ruby(seg) and custom != surface:
+                    starts = [s for s, _ in t if s is not None]
+                    ends = [e for _, e in t if e is not None]
+                    ruby = [Part(custom, min(starts) if starts else None, max(ends) if ends else None)]
+            else:
+                wants = shows_ruby(seg) and (seg.show_ruby is True or target_matches(surface, seg))
+                if wants:
+                    script = _effective_script(seg, units, ruby_cfg.script)
+                    ruby = [Part(_unit_ruby_text(u, script, romaji.get(u.id)), s, e)
+                            for u, (s, e) in zip(units, t)]
+                    if "".join(p.text for p in ruby) == surface:
+                        ruby = []  # e.g. hiragana ruby over hiragana
             chunks.append(Chunk(base, ruby, wrap_before=seg.wrap_before and n_piece == 0,
                                 singers=sung_by(len(surface))))
             pos += len(surface)
@@ -1028,7 +1091,11 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     m_trans = Measurer(trans_family, tr.bold, trans_size)
     m_ruby = Measurer(ruby_family, txt.bold, ruby_size) if rb.enabled else None
     times = _unit_times(result)
-    romaji = _romaji(project) if (rb.enabled and rb.script == "romaji") else {}
+    needs_romaji = rb.enabled and (
+        rb.script == "romaji"
+        or any(s.ruby_script == "romaji" for ln in project.lyrics.sung_lines() for s in ln.segments)
+    )
+    romaji = _romaji(project) if needs_romaji else {}
     # singers (多人演唱): each one's colours, by number; parts sung together are drawn in bands
     from .themes import singer_colors
 

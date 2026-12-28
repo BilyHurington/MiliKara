@@ -11,6 +11,7 @@ Symlinks in the cache (snapshots -> blobs) are replaced by the files themselves:
 Windows without developer mode do not keep them.  The blobs are then not needed any more.
 """
 
+import argparse
 import os
 import shutil
 import sys
@@ -18,7 +19,12 @@ from pathlib import Path
 
 
 def main() -> None:
-    models = Path(sys.argv[1]).resolve()
+    ap = argparse.ArgumentParser(description="Fetch models into <models> for portable builds")
+    ap.add_argument("models_dir", help="Target models directory")
+    ap.add_argument("--with-asr", default="", help="Optional ASR preset to also fetch (e.g. kana-whisper, qwen2.5-omni, qwen3-asr)")
+    args = ap.parse_args()
+
+    models = Path(args.models_dir).resolve()
     os.environ["KARA_ALIGN_MODELS"] = str(models)
     os.environ.pop("HF_HUB_OFFLINE", None)
     os.environ.pop("TRANSFORMERS_OFFLINE", None)
@@ -50,6 +56,15 @@ def main() -> None:
     sep_dir = models_dir()
     Separator(model_file_dir=str(sep_dir), output_dir=str(sep_dir)).load_model(model_filename=preset.model_filename)
     assert (sep_dir / preset.model_filename).stat().st_size > 100_000_000, "separation weights missing"
+
+    if args.with_asr:
+        from kara_align.reading.asr import get_preset
+        from kara_align.reading.asr_download import download_model
+
+        asr_preset = get_preset(args.with_asr)
+        if asr_preset.requires_download:
+            print(f"==> ASR model {asr_preset.model_id}", flush=True)
+            download_model(asr_preset.model_id, models / "asr", dereference=True)
 
     for p in sorted(models.rglob("*")):
         if p.is_file():

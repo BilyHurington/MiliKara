@@ -884,16 +884,24 @@ def set_line_anchor(h: ProjectHandle, line_id: str, abs_ms: Optional[int], hard:
 
 def set_segment_reading(h: ProjectHandle, line_id: str, segment_id: str, reading: str,
                         units: Optional[list[str]] = None, confirm: bool = True, ruby: Optional[str] = None,
-                        apply_same: bool = False) -> int:
+                        apply_same: bool = False, ruby_script: Optional[str] = None,
+                        ruby_text: Optional[str] = None, align_mode: Optional[str] = None) -> int:
+    from .reading.japanese import has_latin
     from .reading.prepare import set_same_surface_readings, set_segment_reading as _set
 
     with h.lock:
         ln = _line(h, line_id)
         try:
-            seg = _set(ln, segment_id, reading, units, source="manual", confirm=confirm, ruby=ruby)
+            seg = _set(
+                ln, segment_id, reading, units, source="manual", confirm=confirm, ruby=ruby,
+                ruby_script=ruby_script, ruby_text=ruby_text, align_mode=align_mode,
+            )
+            match_langs = ("en", "ja") if has_latin(seg.surface) else None
             n = set_same_surface_readings(h.project.lyrics, surface=seg.surface, lang=seg.lang,
                                           reading=reading, units=units, confirm=confirm, ruby=ruby,
-                                          skip_id=segment_id) if apply_same else 0
+                                          skip_id=segment_id, ruby_script=ruby_script,
+                                          ruby_text=ruby_text, align_mode=align_mode,
+                                          match_langs=match_langs) if apply_same else 0
         except (KeyError, ValueError) as e:
             raise ServiceError(str(e)) from e
         h.save()
@@ -1050,6 +1058,110 @@ def ai_apply(h: ProjectHandle, report_id: str, line_ids: Optional[list[str]] = N
                 from .models import utcnow
 
                 rt.applied_at = utcnow()
+        h.save()
+        return summary if isinstance(summary, dict) else {"summary": summary}
+
+
+def run_audio_readings(
+    h: ProjectHandle,
+    *,
+    line_ids: Optional[list[str]] = None,
+    scope: str = "all",
+    preset: Optional[str] = None,
+    device: Optional[str] = None,
+    audio_role: Optional[str] = None,
+    use_ctc_verify: bool = True,
+    cancel: Optional[CancelToken] = None,
+    progress: Optional[Callable[[float, str], None]] = None,
+    transcribe_fn: Optional[Callable[[np.ndarray], str]] = None,
+    backend=None,
+) -> dict:
+    from . import settings as app_settings
+    from .reading.audio_reading import analyze_audio_readings
+
+    s = app_settings.load().simple
+    return analyze_audio_readings(
+        h,
+        line_ids=line_ids,
+        scope=scope,
+        preset=preset or s.asr_preset,
+        device=device or s.asr_device,
+        audio_role=audio_role,
+        use_ctc_verify=use_ctc_verify,
+        cancel=cancel,
+        progress=progress,
+        transcribe_fn=transcribe_fn,
+        backend=backend,
+    )
+
+
+def apply_audio_readings(
+    h: ProjectHandle,
+    report_id: str,
+    line_ids: Optional[list[str]] = None,
+    segment_overrides: Optional[dict[str, dict[str, str]]] = None,
+) -> dict:
+    """Apply an audio-reading report (``reading_source="asr"``), with optional inline user overrides."""
+    from .reading.ai import apply_patch
+    from .reading.japanese import is_kana_text, keeps_katakana, split_morae, to_hiragana
+    from .reading.prepare import set_segment_reading as _set_seg
+
+    item = h.previews.get(report_id)
+    if item is None:
+        raise ServiceError("听音注音报告已失效，请重新运行听音识别")
+    report, _rt_id = item
+    overrides = segment_overrides or {}
+    with h.lock:
+        new_doc, summary = apply_patch(
+            h.project.lyrics,
+            report,
+            include_line_ids=line_ids,
+            reading_source="asr",
+        )
+        # Apply any inline reading edits made in the preview dialog
+        if overrides:
+            lines_by_id = {ln.id: ln for ln in new_doc.lines}
+            applied_set = set(summary.get("applied", []))
+            unchanged_set = set(summary.get("unchanged", []))
+            allowed = set(line_ids) if line_ids is not None else None
+            for lid, seg_map in overrides.items():
+                if allowed is not None and lid not in allowed:
+                    continue
+                ln = lines_by_id.get(lid)
+                if ln is None or not isinstance(seg_map, dict):
+                    continue
+                for idx_key, raw_reading in seg_map.items():
+                    try:
+                        sidx = int(idx_key)
+                    except (TypeError, ValueError):
+                        continue
+                    if not (0 <= sidx < len(ln.segments)):
+                        continue
+                    seg = ln.segments[sidx]
+                    val = (raw_reading or "").strip()
+                    if not val:
+                        continue
+                    if seg.lang == "ja":
+                        if not is_kana_text(val):
+                            raise ServiceError(f"片段「{seg.surface}」的读音必须是假名（{val}）")
+                        kata = keeps_katakana(seg.surface, val)
+                        hira = to_hiragana(val)
+                        units = [m.text for m in split_morae(hira)]
+                        _set_seg(ln, seg.id, val, units, source="manual", confirm=True)
+                        seg.katakana = kata
+                    else:
+                        _set_seg(ln, seg.id, val, None, source="manual", confirm=True)
+                    if lid not in applied_set:
+                        applied_set.add(lid)
+                        unchanged_set.discard(lid)
+            summary = {
+                **summary,
+                "applied": list(applied_set),
+                "unchanged": [x for x in unchanged_set if x not in applied_set],
+            }
+        h.project.lyrics = new_doc
+        refresh_staleness(h.project)
+        h.previews.pop(report_id, None)
         h.save()
         return summary if isinstance(summary, dict) else {"summary": summary}
 

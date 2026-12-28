@@ -24,7 +24,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 SCHEMA_VERSION = 1
 
@@ -65,9 +65,13 @@ class _Base(BaseModel):
 # ---------------------------------------------------------------------------
 
 Lang = Literal["ja", "zh", "yue", "en", "other"]
-ReadingSource = Literal["rule", "manual", "ai", "import", "none"]
+ReadingSource = Literal["rule", "manual", "ai", "asr", "import", "none"]
 LineKind = Literal["lyric", "translation", "romanization", "meta", "blank"]
 SourceOrigin = Literal["paste", "upload", "netease", "qq", "project", "manual"]
+RubyScript = Literal["mixed", "hiragana", "katakana", "romaji"]
+SegmentRubyScript = Literal["as_written", "hiragana", "katakana", "romaji"]
+RubyTargetKind = Literal["kanji", "digit", "latin", "kana"]
+SegmentAlignMode = Literal["auto", "kana", "latin"]
 
 
 class Unit(_Base):
@@ -82,6 +86,9 @@ class Unit(_Base):
     id: str = Field(default_factory=lambda: new_id("u"))
     reading: str  # kana for ja, pinyin for zh, jyutping for yue, word for en
     surface: str = ""
+    # display only: exact kana written for this mora (e.g. katakana in mixed/ateji readings);
+    # empty derives from ``reading``.  Never part of reading_revision().
+    ruby: str = ""
     # extra phonetic flags kept from the reading: sokuon / hatsuon / long vowel
     flags: list[str] = Field(default_factory=list)
 
@@ -103,9 +110,16 @@ class Segment(_Base):
     # display only, in no revision either: the ruby is shown in katakana, as the lyrics book writes a
     # reading of its own (宿敵 → ライバル); the reading itself stays hiragana for the aligner
     katakana: bool = False
-    # display only, in no revision: this word's ruby — None as the style says (仅汉字 / 全部), True always
-    # (a kana or English word, a number), False never
+    # display only, in no revision: per-word ruby script override (None = follow style)
+    ruby_script: Optional[SegmentRubyScript] = None
+    # display only, in no revision: custom display ruby text overriding units (Option B; None/"" = use units)
+    ruby_text: Optional[str] = None
+    # display only, in no revision: this word's ruby — None as the style says (仅汉字 / 全部 / 多选对象),
+    # True always (a kana or Western word, a number), False never
     show_ruby: Optional[bool] = None
+    # alignment mode for Western words with kana readings: auto = manually entered katakana aligns by
+    # Japanese kana morae while AI/rule English words keep English-letter alignment; kana / latin force
+    align_mode: SegmentAlignMode = "auto"
     # a reading written in brackets after its word (宿敵(ライバル)): neither sung nor shown, the word
     # before it carries it as ruby.  Set by the AI readings only (brackets often hold a chorus line)
     hidden: bool = False
@@ -281,6 +295,19 @@ class LyricsDoc(_Base):
         sung = [ln for ln in self.lines if ln.sing and ln.kind == "lyric"]
         data: list[Any] = [
             [(ln.id, ln.voice, [(s.lang, [u.flags for u in s.units]) for s in ln.segments]) for ln in sung]]
+        align_overrides = [
+            (ln.id, s.id, s.align_mode,
+             s.reading_source == "manual" and (bool(s.katakana) or any(bool(u.ruby) for u in s.units)))
+            for ln in sung for s in ln.segments
+            if s.align_mode != "auto" or (
+                s.reading_source == "manual"
+                and (bool(s.katakana) or any(bool(u.ruby) for u in s.units))
+                and any(("A" <= c <= "Z") or ("a" <= c <= "z") or ("\u00c0" <= c <= "\u024f") or ("\u1e00" <= c <= "\u1eff")
+                        for c in s.surface)
+            )
+        ]
+        if align_overrides:
+            data.append(align_overrides)
         if mode == "lrc":
             data.append([(ln.id, ln.imported_end_ms,
                           (ln.anchor.hard, ln.anchor.tolerance_ms) if ln.anchor is not None else None)
@@ -778,8 +805,9 @@ class KaraokeText(_KaraokeBase):
 
 class KaraokeRuby(_KaraokeBase):
     enabled: bool = True
-    script: Literal["hiragana", "katakana", "romaji"] = "hiragana"
+    script: RubyScript = "hiragana"
     target: Literal["kanji", "all"] = "kanji"
+    targets: Optional[list[RubyTargetKind]] = None
     size_pct: int = Field(default=45, ge=20, le=80)  # of the lyric size
     gap: int = Field(default=2, ge=-20, le=60)  # px between ruby and lyric
     fit: Literal["widen", "overflow"] = "widen"
@@ -794,6 +822,16 @@ class KaraokeRuby(_KaraokeBase):
     # the outline once sung ("" = the same); shown when the ruby sweeps with the lyric (sweep "base")
     outline_color_sung: str = _color("", follow=True)
     outline: float = Field(default=3.0, ge=0, le=12)
+
+    @field_validator("targets")
+    @classmethod
+    def _dedup_targets(cls, v: Optional[list[RubyTargetKind]]) -> Optional[list[RubyTargetKind]]:
+        return None if v is None else list(dict.fromkeys(v))
+
+    def effective_targets(self) -> set[str]:
+        if self.targets is not None:
+            return set(self.targets)
+        return {"kanji", "digit", "latin", "kana"} if self.target == "all" else {"kanji", "digit"}
 
 
 class KaraokeTranslation(_KaraokeBase):

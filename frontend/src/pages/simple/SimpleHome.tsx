@@ -3,7 +3,7 @@
 // 并自动记住，下一首从同样的选择开始。
 
 import {
-  AlertTriangle, ArrowRight, Check, ChevronDown, ChevronRight, CircleDashed, ClipboardPaste, Crosshair, Download, Film, Hand, Image as ImageIcon, Link2, ListMusic,
+  AlertTriangle, ArrowRight, Check, ChevronDown, ChevronRight, CircleDashed, ClipboardPaste, Crosshair, Download, Film, Hand, Headphones, Image as ImageIcon, Link2, ListMusic,
   Loader2, Music2, Play, RotateCcw, Settings2, Sparkles, Trash2, X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -17,8 +17,9 @@ import {
   addTask, forgetOwnTask, getTaskStyleDraft, hasActiveTasks, markOwnTask, openInDetail, saveSettings, saveTaskStyle, setSimplePage, taskAction,
   useSimple, waitingFor,
 } from '@/store/simple';
+import { AudioReadingsDialog } from '@/components/AudioReadingsDialog';
 import {
-  Badge, Button, Callout, Card, CardBody, CardHeader, ConfirmButton, DropZone, EmptyState, Input, Progress, Segmented, Textarea,
+  Badge, Button, Callout, Card, CardBody, CardHeader, ConfirmButton, DropZone, EmptyState, Input, Progress, Segmented, Switch, Textarea,
 } from '@/components/ui';
 import { DownloadLink } from '@/components/DownloadButton';
 import { AUDIO_ACCEPT, BACKGROUND_ACCEPT, MEDIA_ACCEPT } from '@/pages/input/AudioCard';
@@ -123,13 +124,16 @@ export function SimpleHome() {
   const [styleOpts, setStyleOpts] = useState<TaskStyleOptions | null>(() => getTaskStyleDraft() ?? settings?.simple.task_style ?? null);
   const styleDirty = useRef(false);
   const [calibrating, setCalibrating] = useState<string | null>(null);
+  const [audioTask, setAudioTask] = useState<PipelineTask | null>(null);
+  const [audioReadings, setAudioReadings] = useState<boolean>(settings?.simple.audio_readings ?? false);
+  const audioDirty = useRef(false);
   const own = useSimple((s) => s.ownTasks);
   const detected = useMemo(() => detectLyrics(lyrics), [lyrics]);
   const active = hasActiveTasks(tasks);
 
   useEffect(() => {
-    if (settings) setMode(settings.simple.default_mode);
-  }, [settings?.simple.default_mode]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (settings && !audioDirty.current) setAudioReadings(settings.simple.audio_readings ?? false);
+  }, [settings?.simple.audio_readings]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // the subtitle choices start from the last ones used, and are saved as they change
   useEffect(() => {
@@ -166,6 +170,15 @@ export function SimpleHome() {
   const calTask = tasks.find((t) => t.id === calibrating && waitingFor(t) === 'calibrate' && t.calibration);
   const readTask = tasks.find((t) => t.id === calibrating && waitingFor(t) === 'readings' && t.readings_request);
 
+  useEffect(() => {
+    if (settings) setMode(settings.simple.default_mode);
+  }, [settings?.simple.default_mode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const toggleAudioReadings = (v: boolean) => {
+    audioDirty.current = true;
+    setAudioReadings(v);
+    void run(() => saveSettings({ simple: { audio_readings: v } }), '保存设置失败');
+  };
   const chooseMode = (m: Mode) => {
     setMode(m);
     void run(() => saveSettings({ simple: { default_mode: m } }));
@@ -180,7 +193,7 @@ export function SimpleHome() {
       const extra = mode === 'separate' ? sepAudio : null;
       const progress = file.size + (bg?.size ?? 0) + (extra?.size ?? 0) > 8 * 1024 * 1024 ? (f: number) => setUpload(f) : undefined;
       if (progress) setUpload(0);
-      const t = await addTask(file, lyrics, mode, name, mode === 'separate' ? undefined : styleOpts ?? undefined, progress, bg, extra);
+      const t = await addTask(file, lyrics, mode, name, mode === 'separate' ? undefined : styleOpts ?? undefined, progress, bg, extra, mode === 'separate' ? undefined : audioReadings);
       markOwnTask(t.id);
       toast('ok', '已开始', mode === 'separate'
         ? '分离人声后自动合成伴奏视频，不做字幕'
@@ -209,6 +222,7 @@ export function SimpleHome() {
     ? ['只分离人声', '完成后自动合成伴奏视频（不做字幕）']
     : [
       ai ? `AI 注音：${ai}` : 'AI 注音：关',
+      `听音注音：${audioReadings ? `开（${s.asr_preset ?? 'mms-dict'}）` : '关'}`,
       `人声分离：${s.separate ? '开' : '关'}`,
       s.auto_export ? '完成后生成视频' : '不自动生成视频',
     ]) : [];
@@ -329,6 +343,10 @@ export function SimpleHome() {
               </button>
             </div>
             <div className="flex flex-wrap items-center justify-end gap-3">
+              {mode !== 'separate' && (
+                <Switch checked={audioReadings} onChange={toggleAudioReadings}
+                  label={<span className="flex items-center gap-1 text-xs font-medium"><Headphones className="size-3.5 text-accent" />听音注音</span>} />
+              )}
               {upload !== null && (
                 <span className="flex items-center gap-2 text-xs text-muted">
                   <Progress value={upload} className="w-32" label="上传进度" />上传中 {Math.round(upload * 100)}%
@@ -353,6 +371,7 @@ export function SimpleHome() {
             <>
               <ul className="divide-y divide-line">
                 {shownTasks.map((t) => <TaskRow key={t.id} task={t} onCalibrate={() => setCalibrating(t.id)}
+                  onAudioReadings={() => setAudioTask(t)}
                   ahead={tasks.filter((x) => (x.status === 'queued' || x.status === 'running') && x.created < t.created).length} />)}
               </ul>
               {tasks.length > shownTasks.length && (
@@ -367,6 +386,15 @@ export function SimpleHome() {
       </Card>
       {calTask && <CalibrateDialog key={calTask.calibration!.line_id} task={calTask} onClose={() => setCalibrating(null)} />}
       {readTask && <ReadingsDialog key={readTask.id} task={readTask} onClose={() => setCalibrating(null)} />}
+      {audioTask && audioTask.project_id && (
+        <AudioReadingsDialog
+          key={`aud-${audioTask.id}`}
+          projectId={audioTask.project_id}
+          taskId={audioTask.id}
+          title={audioTask.name || audioTask.media_filename}
+          onClose={() => setAudioTask(null)}
+        />
+      )}
     </div>
   );
 }
@@ -397,7 +425,9 @@ const STATUS: Record<PipelineTask['status'], { label: string; tone: 'accent' | '
   interrupted: { label: '已中断', tone: 'warn' },
 };
 
-function TaskRow({ task: t, ahead, onCalibrate }: { task: PipelineTask; ahead: number; onCalibrate: () => void }) {
+function TaskRow({ task: t, ahead, onCalibrate, onAudioReadings }: {
+  task: PipelineTask; ahead: number; onCalibrate: () => void; onAudioReadings: () => void;
+}) {
   const st = STATUS[t.status];
   const live = t.status === 'running' || t.status === 'queued' || t.status === 'preparing' || t.status === 'waiting';
   const canOpen = !!t.project_id && !t.project_deleted && t.status !== 'running' && t.status !== 'preparing' && t.status !== 'waiting';
@@ -455,6 +485,7 @@ function TaskRow({ task: t, ahead, onCalibrate }: { task: PipelineTask; ahead: n
             <Button size="sm" variant="secondary" icon={<RotateCcw className="size-4" />} onClick={() => act('retry')}
               title="从没完成的步骤继续，并再试一次出错时跳过的 AI 注音 / 人声分离。已有的分轨和对齐结果会保留；若 AI 注音这次改了读音，会重新对齐（锁定的手动时间保留），也会再次使用 AI 额度">重试</Button>
           )}
+          {canOpen && t.mode !== 'separate' && <Button size="sm" variant="secondary" icon={<Headphones className="size-4" />} onClick={onAudioReadings}>听音重标</Button>}
           {canOpen && <Button size="sm" variant="ghost" icon={<ArrowRight className="size-4" />} onClick={open}>详细模式</Button>}
           {live && (
             <ConfirmButton size="sm" variant="ghost" icon={<X className="size-4" />} question="取消这个任务？（之后可以重试）"

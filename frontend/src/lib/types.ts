@@ -5,21 +5,32 @@ export type Mode = 'plain' | 'lrc' | 'separate';
 export type Role = 'original' | 'vocals' | 'instrumental';
 export type Source = Role | 'mix';
 
-export interface Unit { id: string; reading: string; surface: string; flags: string[] }
+export type RubyScript = 'mixed' | 'hiragana' | 'katakana' | 'romaji';
+export type SegmentRubyScript = 'as_written' | 'hiragana' | 'katakana' | 'romaji';
+export type RubyTargetKind = 'kanji' | 'digit' | 'latin' | 'kana';
+export type AlignMode = 'auto' | 'kana' | 'latin';
+
+export interface Unit { id: string; reading: string; surface: string; ruby?: string; flags: string[] }
 
 export interface Segment {
   id: string;
   surface: string;
   reading: string | null;
-  lang: 'ja' | 'zh' | 'en' | 'other';
+  lang: 'ja' | 'zh' | 'yue' | 'en' | 'other';
   units: Unit[];
-  reading_source: 'rule' | 'manual' | 'ai' | 'import' | 'none';
+  reading_source: 'rule' | 'manual' | 'ai' | 'asr' | 'import' | 'none';
   confirmed: boolean;
   uncertain: boolean;
   candidates: string[];
   note: string;
   /** the ruby is shown in katakana, as the lyrics book writes this reading (宿敵 → ライバル) */
   katakana?: boolean;
+  /** per-word ruby script override (null/undefined = follow style) */
+  ruby_script?: SegmentRubyScript | null;
+  /** custom display ruby text overriding units (Option B; null/'' = normal units) */
+  ruby_text?: string | null;
+  /** alignment mode for Western words with kana readings */
+  align_mode?: AlignMode;
   /** brackets holding the reading of the word before them (宿敵(ライバル)): not shown, not sung */
   hidden?: boolean;
   /** this word's ruby: null as the style says (仅汉字 / 全部), true always, false never */
@@ -279,7 +290,7 @@ export interface KaraokeStyle {
     outline: number; shadow: number; shadow_color: string; shadow_opacity: number;
   };
   ruby: {
-    enabled: boolean; script: 'hiragana' | 'katakana' | 'romaji'; target: 'kanji' | 'all'; size_pct: number; gap: number;
+    enabled: boolean; script: RubyScript; target: 'kanji' | 'all'; targets?: RubyTargetKind[] | null; size_pct: number; gap: number;
     fit: 'widen' | 'overflow'; sweep: 'own' | 'base'; follow_colors: boolean; font: string; color_unsung: string; color_sung: string;
     outline_color: string; outline: number;
     /** the outline once sung ('' = the same); shown when the ruby sweeps with the lyric */
@@ -465,11 +476,63 @@ export interface Job {
   label?: string;
 }
 
+export interface AsrPresetInfo {
+  name: string;
+  model_id: string;
+  label: string;
+  size_hint: string;
+  license: string;
+  output_script: 'mms_dict' | 'kana' | 'mixed' | 'ctc';
+  engine?: string;
+  requires_download: boolean;
+  downloaded: boolean;
+  local_path: string | null;
+  notes: string;
+}
+
+export interface AudioSegmentMeta {
+  seg_index: number;
+  surface: string;
+  old_reading: string | null;
+  new_reading: string;
+  heard_reading: string;
+  match_kind: 'mms_dict' | 'dict' | 'open_asr' | 'kept';
+  confidence: 'high' | 'medium' | 'rejected';
+  old_score: number | null;
+  new_score: number | null;
+  delta_score: number | null;
+  katakana: boolean;
+}
+
+export interface AudioLineMeta {
+  start_ms: number;
+  end_ms: number;
+  heard_kana: string;
+  anchor_quality: number;
+  confidence: 'high' | 'medium' | 'unchanged';
+  segments: AudioSegmentMeta[];
+}
+
+export interface AudioReadingOutput {
+  report_id: string;
+  report: PatchReport;
+  audio_meta: {
+    audio_asset_id: string;
+    audio_role: 'original' | 'vocals';
+    preset: string;
+    device: string;
+    elapsed_s: number;
+    warnings: string[];
+    lines: Record<string, AudioLineMeta>;
+  };
+}
+
 export interface Info {
   version: string;
   backends: { name: string; description: string; languages: string[]; available: boolean; default_model: string | null; license: string; missing?: string[] }[];
   separation_presets: { name: string; model_filename: string; architecture: string; notes: string; license_note: string }[];
   separation_available: boolean;
+  asr_presets?: AsrPresetInfo[];
   export_formats: Record<string, { filename: string; description: string }>;
   /** another server process on the same workspace runs the task queue (this one only shows it) */
   tasks_elsewhere?: boolean;
@@ -545,7 +608,9 @@ export interface AppSettings {
   };
   simple: {
     default_mode: Mode; separate: boolean; separation_preset: string;
-    separation_device: 'auto' | 'cpu'; karaoke: KaraokeStyle; auto_export: boolean;
+    separation_device: 'auto' | 'cpu';
+    audio_readings?: boolean; asr_preset?: string; asr_device?: 'auto' | 'cpu';
+    karaoke: KaraokeStyle; auto_export: boolean;
     /** LRC offset of new tasks: mark the first line by hand, or detect it after separation */
     calibration: 'manual' | 'auto';
     /** the sound of the videos, one video each */
@@ -566,9 +631,10 @@ export interface TaskStyleOptions {
   /** null: as the chosen style says */
   translation: boolean | null;
   song_info: boolean | null;
-  ruby: 'style' | 'hiragana' | 'katakana' | 'romaji' | 'off';
+  ruby: 'style' | 'mixed' | 'hiragana' | 'katakana' | 'romaji' | 'off';
   /** null: as the chosen style says */
   ruby_target?: 'kanji' | 'all' | null;
+  ruby_targets?: RubyTargetKind[] | null;
   /** the effect as each syllable is sung; null: as the chosen style says */
   effects?: EffectKind | null;
   /** countdown dots before the first line / after a long pause; null: as the chosen style says */
@@ -634,7 +700,7 @@ export interface PipelineTask {
   calibration?: CalibrationRequest | null; calibration_confirmed?: boolean;
   /** AI readings by hand: waiting for the web chat's reply (the prompt: GET /api/tasks/{id}/readings/prompt) */
   readings_request?: { roundtrip_id: string; snapshot_id: string; lines: number; chars: number } | null;
-  processing?: { ai_provider: string | null; ai_readings: boolean; separate: boolean } | null;
+  processing?: { ai_provider: string | null; ai_readings: boolean; separate: boolean; audio_readings?: boolean } | null;
   /** the project was deleted in the detailed mode: no links to it any more */
   project_deleted?: boolean;
   /** the subtitle style and video settings bound to this task */

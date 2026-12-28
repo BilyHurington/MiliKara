@@ -12,10 +12,10 @@ import { Children, isValidElement, useEffect, useId, useRef, useState, type Reac
 import { cn } from '@/lib/format';
 import { isEnter, isEscape } from '@/lib/keys';
 import { api } from '@/lib/api';
-import type { EffectKind, FontFamily, KaraokeStyle, SongInfo, SongInfoField, ThemePreview } from '@/lib/types';
+import type { EffectKind, FontFamily, KaraokeStyle, RubyScript, RubyTargetKind, SongInfo, SongInfoField, ThemePreview } from '@/lib/types';
 import { run, toast } from '@/store/app';
 import { deleteStyle, loadSavedStyles, sameLook, saveStyle, useLibrary } from '@/store/styles';
-import { arrowNav, Badge, Button, Input, Segmented, Select, SliderField, Switch, Textarea, Tip } from '@/components/ui';
+import { arrowNav, Badge, Button, Input, MultiToggle, Segmented, Select, SliderField, Switch, Textarea, Tip } from '@/components/ui';
 import { ColorRow, TEMPLATE_LABEL } from './ThemeColors';
 import { PictureField } from './PictureField';
 import { HelpButton } from '@/components/guide/Help';
@@ -347,16 +347,36 @@ export function StylePanel({ style, onChange, fonts, defaultFont, defaultSection
         </Section>
 
         <Section {...sec('ruby')} icon={<CaseSensitive className="size-4" />} title="注音"
-          summary={R.enabled ? `${{ hiragana: '平假名', katakana: '片假名', romaji: '罗马音' }[R.script]} · ${R.target === 'kanji' ? '仅汉字' : '全部'} · ${R.size_pct}%${R.sweep === 'base' ? ' · 与歌词对齐' : ''}` : '关闭'}>
+          summary={R.enabled ? `${({ mixed: '混合', hiragana: '平假名', katakana: '片假名', romaji: '罗马音' } as Record<RubyScript, string>)[R.script]} · ${((R.targets ?? (R.target === 'all' ? ['kanji', 'digit', 'latin', 'kana'] : ['kanji', 'digit'])) as RubyTargetKind[]).map((t) => ({ kanji: '汉字', digit: '数字', latin: '西文', kana: '假名' }[t])).join('+')} · ${R.size_pct}%${R.sweep === 'base' ? ' · 与歌词对齐' : ''}` : '关闭'}>
           <Switch checked={R.enabled} onChange={(v) => patch((s) => { s.ruby.enabled = v; })} label="显示注音" />
           <div className={cn('space-y-4', !R.enabled && 'pointer-events-none opacity-45')}>
-            <Row label="文字">
-              <Segmented value={R.script} onChange={(v) => patch((s) => { s.ruby.script = v; })}
-                options={[{ value: 'hiragana', label: '平假名' }, { value: 'katakana', label: '片假名' }, { value: 'romaji', label: '罗马音' }]} />
+            <Row label="文字" hint={R.script === 'mixed'
+              ? '混合：按各词写法与单字设定显示（汉字平假名、当て字与西文默认片假名，也可单字切罗马音或自定义文字）'
+              : undefined}>
+              <Segmented<RubyScript> value={R.script} onChange={(v) => patch((s) => { s.ruby.script = v; })}
+                options={[
+                  { value: 'mixed', label: '混合' },
+                  { value: 'hiragana', label: '平假名' },
+                  { value: 'katakana', label: '片假名' },
+                  { value: 'romaji', label: '罗马音' },
+                ]} />
             </Row>
-            <Row label="标注位置" hint={R.target === 'kanji' ? '只在汉字和数字上方标注，送假名不重复标注' : '所有假名也标注（平假名注音在平假名上会自动省略）'}>
-              <Segmented value={R.target} onChange={(v) => patch((s) => { s.ruby.target = v; })}
-                options={[{ value: 'kanji', label: '仅汉字' }, { value: 'all', label: '全部' }]} />
+            <Row label="标注对象" hint="可多选；默认仅汉字 + 数字，需要给西文词标假名时勾选「西文」（假名与原文相同时自动省略）">
+              <MultiToggle<RubyTargetKind>
+                size="sm"
+                label="标注对象"
+                value={R.targets ?? (R.target === 'all' ? ['kanji', 'digit', 'latin', 'kana'] : ['kanji', 'digit'])}
+                onChange={(next) => patch((s) => {
+                  s.ruby.targets = next;
+                  s.ruby.target = next.includes('kana') ? 'all' : 'kanji';
+                })}
+                options={[
+                  { value: 'kanji', label: '汉字' },
+                  { value: 'digit', label: '数字' },
+                  { value: 'latin', label: '西文' },
+                  { value: 'kana', label: '假名' },
+                ]}
+              />
             </Row>
             <Row label="注音过宽时">
               <Segmented value={R.fit} onChange={(v) => patch((s) => { s.ruby.fit = v; })}

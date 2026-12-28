@@ -10,11 +10,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
-from ..models import Line, LyricsDoc, Segment, Unit
-from . import cantonese, chinese, english, japanese
-from .japanese import is_kana_text, keeps_katakana, split_morae, to_hiragana
+from ..models import Line, LyricsDoc, Segment, SegmentAlignMode, SegmentRubyScript, Unit
+from . import cantonese, english, japanese
+from .japanese import has_latin, is_kana_text, keeps_katakana, split_morae, to_hiragana
 
-PROTECTED_SOURCES = ("manual", "ai")
+PROTECTED_SOURCES = ("manual", "ai", "asr")
 # the languages a lyric's reading can come from (en and other have no reading of their own)
 READING_LANGS = ("ja", "zh", "yue")
 # languages a lyric can be sung in, as the user reads them in a warning
@@ -27,7 +27,7 @@ def detect_lang(text: str, hint: Optional[str] = None) -> str:
     has_han = any(japanese.is_kanji(c) for c in text)
     if has_han:
         return hint if hint in READING_LANGS else "ja"
-    if re.search(r"[A-Za-z]", text):
+    if has_latin(text):
         return "en" if hint not in READING_LANGS else hint
     return hint or "other"
 
@@ -134,8 +134,15 @@ def regroup_words(line: Line) -> bool:
     pieces = []
     pos = 0
     for seg in line.segments:
-        barrier = not seg.units or seg.confirmed or seg.lang != "ja"
-        if _kana_splittable(seg):
+        barrier = (
+            not seg.units
+            or seg.confirmed
+            or seg.lang != "ja"
+            or seg.ruby_script is not None
+            or bool((seg.ruby_text or "").strip())
+            or seg.align_mode != "auto"
+        )
+        if not barrier and _kana_splittable(seg):
             for u in seg.units:
                 pieces.append((pos, pos + len(u.surface), seg, [u], u.reading, False))
                 pos += len(u.surface)
@@ -176,7 +183,9 @@ def regroup_words(line: Line) -> bool:
         sources = {o.reading_source for o in uniq}
         seg = Segment(
             surface=surface, reading=reading, lang="ja", units=units,
-            reading_source="ai" if "ai" in sources else ("manual" if "manual" in sources else "rule"),
+            reading_source=("ai" if "ai" in sources
+                            else ("asr" if "asr" in sources
+                                  else ("manual" if "manual" in sources else "rule"))),
             uncertain=any(o.uncertain for o in uniq), candidates=cands,
             note="; ".join(dict.fromkeys(o.note for o in uniq if o.note)),
             # display only, carried over: a katakana reading stays katakana, a line break stays before it
@@ -232,21 +241,28 @@ def prepare_doc(doc: LyricsDoc, *, overwrite_rule: bool = True) -> PrepareReport
     return report
 
 
-def units_from_spec(reading: str, units: Optional[Sequence[str]], lang: str) -> list[Unit]:
+def units_from_spec(reading: str, units: Optional[Sequence[str]], lang: str, *, preserve_ruby: bool = False) -> list[Unit]:
     if units is None:
         if lang == "ja" or is_kana_text(reading):
-            return japanese.reading_units(to_hiragana(reading))
+            return japanese.reading_units(reading, preserve_ruby=preserve_ruby)
         return [Unit(reading=reading)]
-    if "".join(units) != reading:
+    if lang == "ja" or is_kana_text(reading):
+        if "".join(to_hiragana(u) for u in units) != to_hiragana(reading):
+            raise ValueError(f"单元 {list(units)!r} 拼接后与读音 {reading!r} 不一致")
+    elif "".join(units) != reading:
         raise ValueError(f"单元 {list(units)!r} 拼接后与读音 {reading!r} 不一致")
     out = []
-    for u in units:
+    for u_raw in units:
         flags = []
-        if lang == "ja":
-            m = split_morae(u)
+        ruby = ""
+        u = u_raw
+        if lang == "ja" or is_kana_text(reading):
+            m = split_morae(u_raw)
             flags = sorted({f for x in m for f in x.flags})
-            u = to_hiragana(u)
-        out.append(Unit(reading=u, flags=flags))
+            u = to_hiragana(u_raw)
+            if preserve_ruby and u_raw != u:
+                ruby = u_raw
+        out.append(Unit(reading=u, ruby=ruby, flags=flags))
     return out
 
 
@@ -292,27 +308,63 @@ def replace_units_keep_ids(seg: Segment, new_units: list[Unit]) -> None:
 
 
 RUBY_CHOICES = {"auto": None, "show": True, "hide": False}
+RUBY_SCRIPT_CHOICES: dict[str, Optional[SegmentRubyScript]] = {
+    "auto": None,
+    "as_written": "as_written",
+    "hiragana": "hiragana",
+    "katakana": "katakana",
+    "romaji": "romaji",
+}
+ALIGN_MODE_CHOICES: tuple[SegmentAlignMode, ...] = ("auto", "kana", "latin")
 
 
 def set_segment_reading(line: Line, segment_id: str, reading: str, units: Optional[Sequence[str]] = None,
-                        source: str = "manual", confirm: bool = True, ruby: Optional[str] = None) -> Segment:
+                        source: str = "manual", confirm: bool = True, ruby: Optional[str] = None,
+                        ruby_script: Optional[str] = None, ruby_text: Optional[str] = None,
+                        align_mode: Optional[str] = None) -> Segment:
     """``ruby``: this word's ruby in the subtitles — "auto" (as the style says), "show", "hide";
     None leaves it as it is."""
     seg = next((s for s in line.segments if s.id == segment_id), None)
     if seg is None:
         raise KeyError(segment_id)
-    katakana = seg.lang == "ja" and keeps_katakana(seg.surface, reading)
-    if seg.lang == "ja":
-        reading = to_hiragana(reading)
-    new_units = units_from_spec(reading, units, seg.lang)
+    raw_reading = reading.strip()
+    is_kana_in = is_kana_text(raw_reading)
+    if is_kana_in:
+        preserve = not is_kana_text(seg.surface.strip())
+        katakana = keeps_katakana(seg.surface, raw_reading)
+        hira = to_hiragana(raw_reading)
+        new_units = units_from_spec(raw_reading, units, "ja", preserve_ruby=preserve)
+        seg.lang = "ja"
+        seg.reading = hira
+        seg.katakana = katakana
+    elif has_latin(seg.surface):
+        lower = raw_reading.lower()
+        new_units = units_from_spec(lower, units, "en")
+        seg.lang = "en"
+        seg.reading = lower
+        seg.katakana = False
+    else:
+        new_units = units_from_spec(raw_reading, units, seg.lang)
+        seg.reading = raw_reading
+        seg.katakana = False
     replace_units_keep_ids(seg, new_units)
-    seg.reading = reading
-    seg.katakana = katakana
     seg.hidden = False  # a reading: it is sung
     if ruby is not None:
         if ruby not in RUBY_CHOICES:
             raise ValueError(f"注音显示只能是 {' / '.join(RUBY_CHOICES)}")
         seg.show_ruby = RUBY_CHOICES[ruby]
+    if ruby_script is not None:
+        key = ruby_script or "auto"
+        if key not in RUBY_SCRIPT_CHOICES:
+            raise ValueError(f"注音文字只能是 {' / '.join(RUBY_SCRIPT_CHOICES)}")
+        seg.ruby_script = RUBY_SCRIPT_CHOICES[key]
+    if ruby_text is not None:
+        cleaned = ruby_text.strip()
+        seg.ruby_text = cleaned or None
+    if align_mode is not None:
+        if align_mode not in ALIGN_MODE_CHOICES:
+            raise ValueError(f"对齐方式只能是 {' / '.join(ALIGN_MODE_CHOICES)}")
+        seg.align_mode = align_mode  # type: ignore[assignment]
     seg.reading_source = source  # type: ignore[assignment]
     seg.confirmed = confirm
     seg.uncertain = False
@@ -321,18 +373,25 @@ def set_segment_reading(line: Line, segment_id: str, reading: str, units: Option
 
 def set_same_surface_readings(doc: LyricsDoc, *, surface: str, lang: str, reading: str,
                               units: Optional[Sequence[str]] = None, confirm: bool = True,
-                              ruby: Optional[str] = None, skip_id: Optional[str] = None) -> int:
+                              ruby: Optional[str] = None, skip_id: Optional[str] = None,
+                              ruby_script: Optional[str] = None, ruby_text: Optional[str] = None,
+                              align_mode: Optional[str] = None,
+                              match_langs: Optional[Sequence[str]] = None) -> int:
     """Apply a manual reading to every other segment with the same surface and language —
     one fix for 君 fixes them all.  Hidden segments (brackets set aside) stay untouched.
     Returns how many were updated."""
+    allowed_langs = set(match_langs) if match_langs is not None else {lang}
     n = 0
     for ln in doc.lines:
         if ln.kind != "lyric":
             continue
         for seg in ln.segments:
-            if seg.id == skip_id or seg.hidden or seg.surface != surface or seg.lang != lang:
+            if seg.id == skip_id or seg.hidden or seg.surface != surface or seg.lang not in allowed_langs:
                 continue
-            set_segment_reading(ln, seg.id, reading, units, source="manual", confirm=confirm, ruby=ruby)
+            set_segment_reading(
+                ln, seg.id, reading, units, source="manual", confirm=confirm, ruby=ruby,
+                ruby_script=ruby_script, ruby_text=ruby_text, align_mode=align_mode,
+            )
             n += 1
     return n
 

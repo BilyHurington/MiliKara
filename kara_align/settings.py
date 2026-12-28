@@ -20,7 +20,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 from . import audio_versions
 from .audio_versions import AudioVersion
 from .karaoke.styles import warm_style as simple_default_style
-from .models import KaraokeStyle, _Base
+from .models import KaraokeStyle, RubyTargetKind, _Base
 from .project.store import atomic_write_text, home_dir, timestamped
 
 log = logging.getLogger(__name__)
@@ -107,8 +107,9 @@ class TaskStyleOptions(_Base):
     saved_id: str = ""  # a saved style (source == "saved")
     translation: Optional[bool] = True  # shown when the lyrics have one; None = as the style says
     song_info: Optional[bool] = True  # title card at the start; None = as the style says
-    ruby: Literal["style", "hiragana", "katakana", "romaji", "off"] = "hiragana"
+    ruby: Literal["style", "mixed", "hiragana", "katakana", "romaji", "off"] = "hiragana"
     ruby_target: Optional[Literal["kanji", "all"]] = "kanji"  # None = as the style says
+    ruby_targets: Optional[list[RubyTargetKind]] = None
     # the effect as each syllable is sung, chosen on its own (the glow template's sparkles can be turned
     # off without leaving the template); None = as the style says
     effects: Optional[Literal["none", "pulse", "ring", "shine", "sparkle", "petals", "hearts", "ball"]] = None
@@ -130,6 +131,9 @@ class SimpleSettings(_Base):
     separate: bool = True
     separation_preset: str = "karaoke-roformer"
     separation_device: Literal["auto", "cpu"] = "auto"
+    audio_readings: bool = False
+    asr_preset: str = "mms-dict"
+    asr_device: Literal["auto", "cpu"] = "auto"
     # LRC offset of new tasks: "manual" = mark the first line when adding; "auto" = detected after
     # separation, asked only when unsure (pipeline.stage_calibrate)
     calibration: Literal["manual", "auto"] = "manual"
@@ -142,6 +146,16 @@ class SimpleSettings(_Base):
         if v not in PRESET_NAMES:
             raise ValueError(f"未知的分离预设 {v}（可选 {', '.join(PRESET_NAMES)}）")
         return v
+
+    @field_validator("asr_preset")
+    @classmethod
+    def _known_asr_preset(cls, v: str) -> str:
+        from .reading.asr import ASR_PRESET_NAMES, is_known_preset, normalize_preset_name
+
+        canon = normalize_preset_name(v)
+        if not is_known_preset(canon):
+            raise ValueError(f"未知的语音识别预设 {v}（可选 {', '.join(ASR_PRESET_NAMES)}）")
+        return canon
 
     # the complete subtitle style of new tasks (layout, colours, ruby, timing);
     # output.vocal_keep_pct is taken from vocal_keep_pct below

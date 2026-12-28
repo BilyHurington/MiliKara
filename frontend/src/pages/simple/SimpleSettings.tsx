@@ -1,9 +1,9 @@
 // 设置页：极简模式的一键流程用到的全部选项。每项修改立即保存到本机。
 
-import { ArrowUpCircle, Bot, Crosshair, Film, HardDrive, Scissors, Subtitles } from 'lucide-react';
+import { ArrowUpCircle, Bot, Crosshair, Download, Film, HardDrive, Headphones, Loader2, Scissors, Subtitles } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { api } from '@/lib/api';
-import type { AppSettings, FontFamily, KaraokeStyle, StorageInfo } from '@/lib/types';
+import { api, readableError } from '@/lib/api';
+import type { AppSettings, AsrPresetInfo, FontFamily, Job, KaraokeStyle, StorageInfo } from '@/lib/types';
 import { cn, fmtBytes } from '@/lib/format';
 import { loadProjects, run, toast, useApp } from '@/store/app';
 import { loadSettings, saveSettings, useSimple } from '@/store/simple';
@@ -13,7 +13,7 @@ import { AiSettingsForm } from '@/components/AiSettingsForm';
 import { DiagnosticsButton } from '@/components/DiagnosticsButton';
 import { loadStorage, StorageDialog } from '@/components/StorageDialog';
 import { StylePanel } from '@/components/karaoke/StylePanel';
-import { arrowNav, Button, Callout, Card, CardBody, CardHeader, Field, Input, Segmented, Select, Spinner, Switch } from '@/components/ui';
+import { arrowNav, Badge, Button, Callout, Card, CardBody, CardHeader, Field, Input, Progress, Segmented, Select, Spinner, Switch } from '@/components/ui';
 import { HelpButton, resetTips } from '@/components/guide/Help';
 
 type Simple = AppSettings['simple'];
@@ -102,12 +102,15 @@ export function SimpleSettings() {
         <SettingsNav value={tab} onChange={setTab} />
         <div className="min-w-0 space-y-6">
           {tab === 'ai' && (
-            <Card>
-              <CardHeader icon={<Bot className="size-4" />} title="AI 注音" help={<HelpButton k="settings.ai" />} description="用 AI 检查每个字的读音（例如「今君」读 いま きみ，「真新」读 まっさら）。读音越准，对齐越准。" />
-              <CardBody className="space-y-4">
-                <AiSettingsForm />
-              </CardBody>
-            </Card>
+            <div className="space-y-6">
+              <Card>
+                <CardHeader icon={<Bot className="size-4" />} title="AI 注音" help={<HelpButton k="settings.ai" />} description="用 AI 检查每个字的读音（例如「今君」读 いま きみ，「真新」读 まっさら）。读音越准，对齐越准。" />
+                <CardBody className="space-y-4">
+                  <AiSettingsForm />
+                </CardBody>
+              </Card>
+              <AsrSettingsCard s={s} onSave={save} />
+            </div>
           )}
           {tab === 'separation' && (
             <Card>
@@ -312,6 +315,89 @@ function UpdateCard({ enabled }: { enabled: boolean }) {
 
 /** The complete default subtitle style of new tasks, with the few knobs people change most. */
 /** The complete subtitle style of new tasks (the same panel as the detailed mode). */
+function AsrSettingsCard({ s, onSave }: { s: Simple; onSave: (patch: Partial<Simple>) => void }) {
+  const [presets, setPresets] = useState<AsrPresetInfo[]>([]);
+  const [dlJob, setDlJob] = useState<Job | null>(null);
+  const [dlError, setDlError] = useState<string | null>(null);
+  const presetName = s.asr_preset ?? 'mms-dict';
+  const device = s.asr_device ?? 'auto';
+
+  const load = async () => {
+    try {
+      setPresets(await api.get<AsrPresetInfo[]>('/api/asr/presets'));
+    } catch { /* ignore */ }
+  };
+  useEffect(() => { void load(); }, []);
+
+  const current = presets.find((p) => p.name === presetName) ?? null;
+  const downloading = !!dlJob && (dlJob.status === 'queued' || dlJob.status === 'running');
+
+  const download = () => run(async () => {
+    setDlError(null);
+    let cur = await api.post<Job>('/api/asr/download', { preset: presetName });
+    setDlJob(cur);
+    while (cur.status === 'queued' || cur.status === 'running') {
+      await new Promise((r) => setTimeout(r, 500));
+      cur = await api.get<Job>(`/api/jobs/${cur.id}`);
+      setDlJob(cur);
+    }
+    if (cur.status === 'succeeded') {
+      toast('ok', '语音识别模型下载完成', current?.label ?? presetName);
+      await load();
+    } else if (cur.status === 'failed') {
+      setDlError(readableError(cur.error || '下载失败'));
+    }
+  }, '下载模型失败');
+
+  return (
+    <Card>
+      <CardHeader icon={<Headphones className="size-4" />} title="本地听音注音（日语 ASR）"
+        description="按歌曲人声实际发音识别读音（当て字、多音字），支持本地离线运行。可在“制作”页按需开启，或对已完成的任务点“听音重标”。" />
+      <CardBody className="space-y-4">
+        <Switch checked={s.audio_readings ?? false} onChange={(v) => onSave({ audio_readings: v })}
+          label="新任务默认开启“听音注音”（自动采用高置信度改动）" />
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="默认识别模型" hint={current?.notes}>
+            <div className="flex items-center gap-2">
+              <Select aria-label="默认识别模型" value={presetName} onChange={(e) => onSave({ asr_preset: e.target.value })}>
+                {presets.length === 0 ? (
+                  <option value={presetName}>{presetName}</option>
+                ) : presets.map((p) => (
+                  <option key={p.name} value={p.name}>{p.label}（{p.size_hint}）</option>
+                ))}
+              </Select>
+              {current && (
+                <Badge tone={current.downloaded ? 'ok' : 'warn'}>
+                  {current.requires_download ? (current.downloaded ? '已就绪' : '未下载') : '免下载'}
+                </Badge>
+              )}
+            </div>
+          </Field>
+          <Group label="推理设备">
+            <Segmented<'auto' | 'cpu'> label="推理设备" value={device} onChange={(v) => onSave({ asr_device: v })}
+              options={[{ value: 'auto', label: '自动（GPU / MPS）' }, { value: 'cpu', label: '仅 CPU' }]} />
+          </Group>
+        </div>
+        {current && current.requires_download && !current.downloaded && (
+          <div className="flex flex-wrap items-center gap-3">
+            <Button size="sm" variant="soft" icon={<Download className="size-4" />} loading={downloading} onClick={download}>
+              预先下载 {current.label}
+            </Button>
+            {downloading && dlJob && (
+              <div className="flex min-w-48 flex-1 items-center gap-2">
+                <Loader2 className="size-4 animate-spin text-accent" />
+                <Progress value={dlJob.progress} className="flex-1" label="下载进度" />
+                <span className="text-xs text-muted">{dlJob.message}</span>
+              </div>
+            )}
+          </div>
+        )}
+        {dlError && <Callout tone="danger">{dlError}</Callout>}
+      </CardBody>
+    </Card>
+  );
+}
+
 function DefaultStyleCard({ style }: { style: KaraokeStyle }) {
   const projects = useApp((s) => s.projects);
   const [draft, setDraft] = useState(style);

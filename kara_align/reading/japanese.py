@@ -116,22 +116,30 @@ def is_long_mark_text(s: str) -> bool:
     return bool(s) and all(c in LONG_MARKS or c == ASCII_TILDE for c in s)
 
 
+def split_morae_with_raw(kana: str) -> list[tuple[Mora, str]]:
+    """Split a kana string into ``(hiragana_mora, original_written_kana)`` pairs."""
+    norm = unicodedata.normalize("NFKC", kana.replace("～", "ー").replace("〜", "ー"))
+    out: list[tuple[Mora, str]] = []
+    for raw_ch in norm:
+        ch = to_hiragana(raw_ch)
+        if ch in SMALL_MERGE and out and not out[-1][0].flags:
+            m, raw = out[-1]
+            m.text += ch
+            out[-1] = (m, raw + raw_ch)
+        elif ch == SOKUON:
+            out.append((Mora(ch, ["sokuon"]), raw_ch))
+        elif ch == HATSUON:
+            out.append((Mora(ch, ["hatsuon"]), raw_ch))
+        elif ch in LONG_MARKS or ch == ASCII_TILDE:
+            out.append((Mora("ー", ["long"]), "ー"))
+        else:
+            out.append((Mora(ch, []), raw_ch))
+    return out
+
+
 def split_morae(kana: str) -> list[Mora]:
     """Split a kana string (hiragana or katakana) into morae."""
-    h = to_hiragana(kana)
-    morae: list[Mora] = []
-    for ch in h:
-        if ch in SMALL_MERGE and morae and not morae[-1].flags:
-            morae[-1].text += ch
-        elif ch == SOKUON:
-            morae.append(Mora(ch, ["sokuon"]))
-        elif ch == HATSUON:
-            morae.append(Mora(ch, ["hatsuon"]))
-        elif ch in LONG_MARKS or ch == ASCII_TILDE:
-            morae.append(Mora("ー", ["long"]))
-        else:
-            morae.append(Mora(ch, []))
-    return morae
+    return [m for m, _ in split_morae_with_raw(kana)]
 
 
 def kana_units(kana_surface: str, *, with_surface: bool = True) -> list[Unit]:
@@ -146,9 +154,14 @@ def kana_units(kana_surface: str, *, with_surface: bool = True) -> list[Unit]:
     return units
 
 
-def reading_units(reading: str) -> list[Unit]:
-    """Units for a kanji reading (empty surfaces; the segment owns the surface)."""
-    return [Unit(reading=m.text, surface="", flags=list(m.flags)) for m in split_morae(reading)]
+def reading_units(reading: str, *, preserve_ruby: bool = False) -> list[Unit]:
+    """Units for a kanji/ateji/Western reading (empty surfaces; the segment owns the surface)."""
+    if not preserve_ruby:
+        return [Unit(reading=m.text, surface="", flags=list(m.flags)) for m in split_morae(reading)]
+    return [
+        Unit(reading=m.text, surface="", ruby=(raw if raw != m.text else ""), flags=list(m.flags))
+        for m, raw in split_morae_with_raw(reading)
+    ]
 
 
 _kakasi = None
@@ -163,13 +176,21 @@ def _kks():
     return _kakasi
 
 
+_LATIN_CHARS = r"A-Za-zＡ-Ｚａ-ｚ\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF"
+_LATIN_CHAR_RE = re.compile(rf"[{_LATIN_CHARS}]")
+
+
+def has_latin(s: str) -> bool:
+    return bool(_LATIN_CHAR_RE.search(s or ""))
+
+
 _CLASS_RE = re.compile(
     # kana without the marks in _NON_KANA (゛゜゠・ are punctuation)
     # (an ASCII ~ continues a kana run: ラララ~)
     r"(?P<kana>[\u3041-\u3096\u3099\u309a\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ffー〜～]"
     r"[\u3041-\u3096\u3099\u309a\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ffー〜～~]*)"
     r"|(?P<kanji>[一-鿿㐀-䶿豈-﫿々〆ヶ]+)"
-    r"|(?P<latin>[A-Za-zＡ-Ｚａ-ｚ']+)"
+    rf"|(?P<latin>[{_LATIN_CHARS}]+(?:['’\-][{_LATIN_CHARS}]+|['’])*)"
     r"|(?P<digit>[0-9０-９]+)"
     r"|(?P<other>.)",
     re.S,
@@ -253,6 +274,24 @@ def word_spans(text: str) -> Optional[list[tuple[int, int, str, str]]]:
         if not _is_ja(surf):
             reading = ""
         prev = out[-1] if out else None
+        prev_txt = text[prev[0]:prev[1]] if prev is not None else ""
+        join_latin = (
+            prev is not None
+            and prev[1] == start
+            and has_latin(prev_txt)
+            and (
+                (surf in ("'", "’", "-") and start + len(surf) < len(text) and bool(_LATIN_CHAR_RE.match(text[start + len(surf)])))
+                or (surf[0] in ("'", "’", "-") and len(surf) >= 2 and bool(_LATIN_CHAR_RE.match(surf[1])))
+                or (prev_txt[-1] in ("'", "’", "-") and bool(_LATIN_CHAR_RE.match(surf[0])))
+            )
+        )
+        if join_latin:
+            assert prev is not None
+            prev[1] = start + len(surf)
+            prev[2] = ""
+            prev[4] = "名詞"
+            pos = start + len(surf)
+            continue
         lemma = getattr(f, "lemma", "") or ""
         joins = (
             (pos1 == "助動詞" and lemma != "だ")  # ない, た, てく, たい … (not the copula だ / に / で)
@@ -273,7 +312,7 @@ def word_spans(text: str) -> Optional[list[tuple[int, int, str, str]]]:
     return [(a, b, r, p1) for a, b, r, p1, _ in out]
 
 
-_LATIN_RE = re.compile(r"^[A-Za-zＡ-Ｚａ-ｚ']+$")
+_LATIN_RE = re.compile(rf"^[{_LATIN_CHARS}]+(?:['’\-][{_LATIN_CHARS}]+|['’])*$")
 _DIGIT_RE = re.compile(r"^[0-9０-９]+$")
 # particles written は / へ but sung わ / え
 _PARTICLE_SOUND = {"は": "わ", "へ": "え"}
@@ -345,28 +384,33 @@ def rule_segments(text: str) -> list[Segment]:
     return fold_bracket_readings(segs)
 
 
-# a bracketed all-kana note right after a kanji word: the lyric book's own reading
-# for that word (当て字, 琉球语, dialects) — not sung text
+# a bracketed all-kana note right after a kanji or Western word: the lyric book's own reading
+# for that word (当て字, 琉球语, dialects, foreign word ruby like Magica(マジカ)) — not sung text
 def fold_bracket_readings(segs: list[Segment]) -> list[Segment]:
-    """``宿敵（ライバル）`` → 宿敵 reads ライバル (source ``import``), the bracket stays as a
-    hidden, unsung segment.  Only brackets that are all kana and follow a kanji word;
-    backing vocals in brackets (English etc.) and brackets after plain kana stay untouched.
+    """``宿敵（ライバル）`` / ``Magica(マジカ)`` → preceding word carries the reading, the bracket
+    stays as a hidden, unsung segment.  Only brackets that are all kana and follow a kanji or Latin
+    word; backing vocals in brackets (English etc.) and brackets after plain kana stay untouched.
     """
     out: list[Segment] = []
     i = 0
     while i < len(segs):
         if (i + 2 < len(segs)
                 and segs[i].surface in ("（", "(") and segs[i + 2].surface in ("）", ")")
-                and is_kana_text(segs[i + 1].surface) and len(segs[i + 1].surface) <= 12
-                and out and any(is_kanji(c) for c in out[-1].surface) and not out[-1].hidden):
+                and is_kana_text(segs[i + 1].surface) and len(segs[i + 1].surface) <= 16
+                and out and (any(is_kanji(c) for c in out[-1].surface) or has_latin(out[-1].surface))
+                and not out[-1].hidden):
             prev, mid = out[-1], segs[i + 1]
+            was_latin = has_latin(prev.surface) and not any(is_kanji(c) for c in prev.surface)
             reading = to_hiragana(mid.surface)
             prev.reading = reading
-            prev.units = reading_units(reading)
+            prev.units = reading_units(mid.surface, preserve_ruby=True)
             prev.katakana = keeps_katakana(prev.surface, mid.surface)
             prev.reading_source = "import"
             prev.uncertain = False
             prev.candidates = []
+            if was_latin:
+                prev.lang = "ja"
+                prev.show_ruby = True
             bracket = Segment(surface=segs[i].surface + mid.surface + segs[i + 2].surface,
                               reading=None, lang="ja", units=[], reading_source="none", hidden=True)
             out.append(bracket)

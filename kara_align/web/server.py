@@ -131,12 +131,33 @@ class PrepareBody(BaseModel):
 class LanguageBody(BaseModel):
     language: str
 
+class AudioReadingsBody(BaseModel):
+    line_ids: Optional[list[str]] = None
+    scope: Literal["all", "uncertain", "issues"] = "all"
+    preset: Optional[str] = None
+    device: Optional[Literal["auto", "cpu"]] = None
+    audio_role: Optional[Literal["original", "vocals"]] = None
+    use_ctc_verify: bool = True
+
+
+class AudioReadingsApplyBody(BaseModel):
+    report_id: str
+    line_ids: Optional[list[str]] = None
+    segment_overrides: Optional[dict[str, dict[str, str]]] = None
+
+
+class AsrDownloadBody(BaseModel):
+    preset: str = "kana-whisper"
+
 
 class SegmentBody(BaseModel):
     reading: str
     units: Optional[list[str]] = None
     confirm: bool = True
     ruby: Optional[Literal["auto", "show", "hide"]] = None  # this word's ruby; None: unchanged
+    ruby_script: Optional[Literal["auto", "as_written", "hiragana", "katakana", "romaji"]] = None
+    ruby_text: Optional[str] = None
+    align_mode: Optional[Literal["auto", "kana", "latin"]] = None
     apply_same: bool = False  # also apply to every other segment with the same surface
 
 
@@ -319,7 +340,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     # detailed-mode jobs that change the project (readings, stems, results); burns, exports and the
     # offset suggestion only read it
-    CHANGING_JOBS = ("align", "separate", "separation-range-preview", "separation-range-apply", "ai")
+    CHANGING_JOBS = ("align", "separate", "separation-range-preview", "separation-range-apply", "ai", "audio-readings")
 
     def no_jobs(pid: str, doing: str) -> None:
         """A task must not continue (retry / confirm) while the detailed mode changes the same project:
@@ -329,7 +350,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         if busy:
             kind = {"align": "对齐", "separate": "人声分离", "separation-range-preview": "局部二次分离",
                     "separation-range-apply": "应用局部分离结果", "burn": "字幕烧录", "ai": "AI 注音",
-                    "calibrate": "自动匹配偏移"}.get(busy[0].kind, busy[0].kind)
+                    "audio-readings": "听音注音", "calibrate": "自动匹配偏移"}.get(busy[0].kind, busy[0].kind)
             raise HTTPException(409, f"详细模式正在对这个项目进行{kind}；请等它完成后再{doing}")
 
     def not_busy(pid: str) -> None:
@@ -372,15 +393,39 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             sep_ok = True
         except Exception:
             sep_ok = False
+        from ..reading import asr
         return {
             "version": __version__,
             "backends": list_backends(),
             "separation_presets": preset_dicts(),
             "separation_available": sep_ok,
+            "asr_presets": asr.preset_dicts(),
             # another server process on this workspace runs the simple-mode queue: tasks are shown, not run
             "tasks_elsewhere": tq.passive,
             "export_formats": {k: {"filename": v[0], "description": v[2]} for k, v in EXPORT_FORMATS.items()},
         }
+
+    @app.get("/api/asr/presets")
+    def asr_presets():
+        from ..reading import asr
+
+        return asr.preset_dicts()
+
+    @app.post("/api/asr/download")
+    def asr_download(body: AsrDownloadBody):
+        from ..reading import asr
+
+        preset_name = asr.normalize_preset_name(body.preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset}")
+        preset = asr.get_preset(preset_name)
+        if not preset.requires_download:
+            raise HTTPException(400, f"{preset.label} 为内置模型，无需额外下载")
+
+        def run(job: Job):
+            return asr.download_preset(preset_name, cancel=job.cancel_token, progress=progress_setter(job))
+
+        return jm.submit("asr-download", run, heavy=False).to_dict()
 
     # ------------------------------------------------------------------ app settings / AI providers
 
@@ -487,7 +532,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     @app.post("/api/tasks")
     async def add_task(file: UploadFile = File(...), lyrics: str = Form(""), mode: str = Form("lrc"),
                        name: str = Form(""), style: str = Form(""), background: Optional[UploadFile] = File(None),
-                       audio: Optional[UploadFile] = File(None)):
+                       audio: Optional[UploadFile] = File(None), audio_readings: Optional[str] = Form(None)):
         from ..audio.io import AudioError, validate_upload
         from ..pipeline import QueueElsewhere
 
@@ -526,11 +571,21 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                         validate_upload(au_name, f.read(64), au_size, MAX_AUDIO_BYTES)
                 except AudioError as e:
                     raise HTTPException(400, _clean(str(e), td, au_name)) from e
+            parsed_audio_readings: Optional[bool] = None
+            if audio_readings is not None and audio_readings.strip():
+                val = audio_readings.strip().lower()
+                if val in ("true", "1", "yes", "on"):
+                    parsed_audio_readings = True
+                elif val in ("false", "0", "no", "off"):
+                    parsed_audio_readings = False
+                else:
+                    raise HTTPException(400, "audio_readings 必须是布尔值")
             # moving the upload and resolving the style run in a thread: the server keeps answering
             try:
                 t = await run_in_threadpool(tq.add, media=tmp, filename=fname, lyrics=lyrics, mode=mode, name=name,
                                             style=opts, background=bg_tmp, background_filename=bg_name,
-                                            audio=au_tmp, audio_filename=au_name)
+                                            audio=au_tmp, audio_filename=au_name,
+                                            audio_readings=parsed_audio_readings)
             except S.ServiceError as e:
                 raise HTTPException(400, _clean(str(e), td, bg_name or au_name or fname)) from e
         finally:
@@ -583,6 +638,15 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         if text:
             _check_text(text)
         return tq.submit_readings(task_id, text=text, skip=bool((body or {}).get("skip"))).model_dump(mode="json")
+
+    @app.post("/api/tasks/{task_id}/reexport")
+    def reexport_task(task_id: str, body: Optional[dict] = None):
+        task_or_404(task_id)
+        t = tq.get(task_id)
+        if t.project_id and not t.project_deleted:
+            no_jobs(t.project_id, "重新生成")
+        updated = int((body or {}).get("updated_lines") or 0)
+        return tq.rerun_after_readings(task_id, updated_lines=updated).model_dump(mode="json")
 
     @app.delete("/api/tasks/{task_id}")
     def delete_task(task_id: str):
@@ -866,11 +930,57 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         n = S.confirm_all_readings(h)
         return view(h, confirmed=n)
 
+    @app.post("/api/projects/{pid}/readings/audio")
+    def readings_audio(pid: str, body: AudioReadingsBody):
+        from .. import settings as app_settings
+        from ..reading import asr
+
+        h = handle(pid)
+        not_busy(pid)
+        if h.project.asset("original") is None:
+            raise HTTPException(400, "请先上传原曲音频或视频")
+        preset_name = asr.normalize_preset_name(body.preset or app_settings.load().simple.asr_preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset or app_settings.load().simple.asr_preset}")
+        p = asr.get_preset(preset_name)
+        if p.requires_download and not asr.is_preset_downloaded(preset_name):
+            raise HTTPException(400, str(asr.AsrModelNotDownloadedError(p)))
+
+        def run(job: Job):
+            return S.run_audio_readings(
+                h,
+                line_ids=body.line_ids,
+                scope=body.scope,
+                preset=preset_name,
+                device=body.device,
+                audio_role=body.audio_role,
+                use_ctc_verify=body.use_ctc_verify,
+                cancel=job.cancel_token,
+                progress=progress_setter(job),
+            )
+
+        return jm.submit("audio-readings", run, project_id=pid).to_dict()
+
+    @app.post("/api/projects/{pid}/readings/audio/apply")
+    def readings_audio_apply(pid: str, body: AudioReadingsApplyBody):
+        h = handle(pid)
+        try:
+            summary = S.apply_audio_readings(
+                h,
+                body.report_id,
+                body.line_ids,
+                segment_overrides=body.segment_overrides,
+            )
+        except KeyError:
+            h.previews.pop(body.report_id, None)
+            raise HTTPException(409, "听音报告已过期：歌词在识别后改动过，请重新识别") from None
+        return view(h, summary=summary)
+
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}")
     def segment_reading(pid: str, line_id: str, segment_id: str, body: SegmentBody):
         h = handle(pid)
         guard(S.set_segment_reading, h, line_id, segment_id, body.reading, body.units, body.confirm, body.ruby,
-              body.apply_same)
+              body.apply_same, body.ruby_script, body.ruby_text, body.align_mode)
         return view(h)
 
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}/hidden")
