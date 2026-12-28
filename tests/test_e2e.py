@@ -684,3 +684,32 @@ def test_sequence_restores_diagnostics_atomically_across_interleaved_voices(tmp_
         saved = S.open_dir(root / pid).project.result()
         assert saved.lines[0].start_ms == 1000 and saved.lines[0].end_ms == 2000
         assert [i.model_dump(mode="json") for i in saved.issues] == restored["issues"]
+
+
+@pytest.mark.parametrize("start_ms", [2500, 2501, 3000])
+def test_calibrated_overlap_keeps_end_on_the_correct_line(tmp_path, start_ms):
+    from kara_align.lyrics.parse import parse_lyrics_text
+    from kara_align.models import LineAnchor
+
+    h = _project(tmp_path, "lrc")
+    pv = S.parse_lyrics(h, "[00:01.00]きみと\n[00:02.00]\n[00:03.00]あるいた\n[00:04.00]\n", origin="paste")
+    S.apply_lyrics(h, pv["preview_id"])
+    h.project.lyrics.sung_lines()[0].anchor = LineAnchor(abs_ms=start_ms)
+    output = S.export(h, "lrc-calibrated")
+    doc = parse_lyrics_text(output.content, mode="lrc").doc
+    assert [(ln.text, ln.imported_start_ms, ln.imported_end_ms) for ln in doc.sung_lines()] == [
+        ("きみと", start_ms, start_ms + 1000), ("あるいた", 3000, 4000),
+    ]
+
+
+def test_calibrated_overlap_warns_for_untimed_continuation(tmp_path):
+    from kara_align.lyrics.parse import parse_lyrics_text
+    from kara_align.models import LineAnchor
+
+    h = _project(tmp_path, "lrc")
+    pv = S.parse_lyrics(h, "[00:01.00]きみ\nと\n[00:02.00]\n[00:03.00]あるいた\n", origin="paste")
+    S.apply_lyrics(h, pv["preview_id"])
+    h.project.lyrics.sung_lines()[0].anchor = LineAnchor(abs_ms=2500)
+    output = S.export(h, "lrc-calibrated")
+    assert any("结束标记" in w for w in output.warnings)
+    assert parse_lyrics_text(output.content, mode="lrc").doc.sung_lines()[-1].imported_end_ms is None

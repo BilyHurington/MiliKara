@@ -226,7 +226,13 @@ def export_lrc_calibrated(project: Project) -> ExportOutput:
     credits and the timed blank lines that mark where a line ends before an interlude – and
     untimed lines are kept without a tag, so the file re-imports to the same lines.
     """
+    from bisect import bisect_right
+
     from ..align.calibration import effective_line_ends, effective_ms
+    from ..lyrics.lrc import format_lrc_time
+
+    def stamp(value: int) -> str:
+        return format_lrc_time(value, "ms" if value % 10 else "cs")
 
     doc = project.lyrics
     cal = project.calibration
@@ -235,29 +241,47 @@ def export_lrc_calibrated(project: Project) -> ExportOutput:
     warnings = ["仅校准了原始行锚点（整体平移），不含模型对齐结果；已清除 [offset]"]
     if not cal.confirmed:
         warnings.append("校准尚未确认")
+    # LRC readers sort timed rows before folding blank end markers. A marker following
+    # another start would attach to that other row. Equal times retain file order.
+    starts = [effective_ms(doc, cal, ln) for ln in doc.lines]
+    timed = sorted((ms, i) for i, ms in enumerate(starts) if ms is not None and ms >= 0)
+
+    def overlaps(head: tuple[int, int], end: int) -> bool:
+        pos = bisect_right(timed, head)
+        return pos < len(timed) and timed[pos] < (end, head[1])
+
     untimed = dropped = 0
-    for ln in doc.lines:
-        ms = effective_ms(doc, cal, ln)
+    head = None
+    for i, (ln, ms) in enumerate(zip(doc.lines, starts)):
+        if ms is not None:
+            head = (ms, i) if ms >= 0 and ln.is_sung else None
         if ms is None:
             if ln.text.strip():
                 out.append(ln.text)
                 untimed += 1
-                if ln.imported_end_ms is not None and ends.get(ln.id, -1) >= 0:
-                    out.append(f"[{fmt_lrc_ts(ends[ln.id])}]")
+                if ln.imported_end_ms is not None:
+                    end = ends.get(ln.id)
+                    if head is None or end is None or end <= head[0] or overlaps(head, end):
+                        warnings.append(f"行 {ln.id} 没有起点，结束标记可能归到其他行，已省略该结束标记")
+                    else:
+                        out.append(f"[{stamp(end)}]")
             continue
         if ms < 0:
             if ln.is_sung:
                 raise ValueError(f"行 {ln.id} 的校准时间为负，请先修正校准")
             dropped += 1  # a credit / end mark before the audio start
             continue
-        out.append(f"[{fmt_lrc_ts(ms)}]{ln.text}")
-        # an end folded in from a spacer line at import goes back out as one,
-        # so re-importing this file folds it in again
-        if ln.is_sung and ln.imported_start_ms is not None \
-                and ln.imported_end_ms is not None and ln.imported_end_ms > ln.imported_start_ms:
-            end = ms + (ln.imported_end_ms - ln.imported_start_ms)
-            if end >= 0:
-                out.append(f"[{fmt_lrc_ts(end)}]")
+        start_tag = stamp(ms)
+        end = ends.get(ln.id) if ln.imported_end_ms is not None else None
+        if end is not None and end > ms and overlaps((ms, i), end):
+            # Enhanced LRC explicitly binds the end to this word/line even for simultaneous voices.
+            out.append(f"[{start_tag}]<{start_tag}>{ln.text}<{stamp(end)}>")
+        else:
+            out.append(f"[{start_tag}]{ln.text}")
+            if end is not None and end > ms:
+                out.append(f"[{stamp(end)}]")
+            elif ln.is_sung and ln.imported_end_ms is not None:
+                warnings.append(f"行 {ln.id} 的结束标记无法随校准时间还原，已省略")
     if untimed:
         warnings.append(f"{untimed} 行没有时间，按原样写出（不带时间标签）")
     if dropped:
