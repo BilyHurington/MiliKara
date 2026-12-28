@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -6,7 +7,8 @@ import tailwindcss from '@tailwindcss/vite';
 // `npm run dev` proxies the API to a running server (default port 8799).
 export default defineConfig({
   plugins: [react(), tailwindcss()],
-  resolve: { alias: { '@': new URL('./src', import.meta.url).pathname } },
+  // fileURLToPath: URL.pathname is wrong on Windows ("/C:/…") and keeps %20 for spaces
+  resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   base: './',
   build: {
     outDir: '../kara_align/web/static',
