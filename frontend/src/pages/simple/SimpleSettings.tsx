@@ -1,9 +1,11 @@
 // 设置页：极简模式的一键流程用到的全部选项。每项修改立即保存到本机。
 
 import { ArrowUpCircle, Bot, Crosshair, Download, Film, HardDrive, Headphones, Loader2, Scissors, Subtitles } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, readableError } from '@/lib/api';
-import type { AppSettings, AsrPresetInfo, FontFamily, Job, KaraokeStyle, StorageInfo } from '@/lib/types';
+import { isLiveJob, pollJobWithRetry } from '@/lib/jobPoll';
+import type { AppSettings, AsrDownloadSource, AsrPresetInfo, FontFamily, Job, KaraokeStyle, StorageInfo } from '@/lib/types';
+import { AsrModelSetupPanel } from '@/components/AsrModelSetupPanel';
 import { cn, fmtBytes } from '@/lib/format';
 import { loadProjects, run, toast, useApp } from '@/store/app';
 import { loadSettings, saveSettings, useSimple } from '@/store/simple';
@@ -318,36 +320,149 @@ function UpdateCard({ enabled }: { enabled: boolean }) {
 function AsrSettingsCard({ s, onSave }: { s: Simple; onSave: (patch: Partial<Simple>) => void }) {
   const [presets, setPresets] = useState<AsrPresetInfo[]>([]);
   const [dlJob, setDlJob] = useState<Job | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [dlError, setDlError] = useState<string | null>(null);
+  const [downloadSource, setDownloadSource] = useState<AsrDownloadSource>(s.asr_download_source ?? 'auto');
+  const [customEndpoint, setCustomEndpoint] = useState<string>(s.asr_custom_endpoint ?? '');
   const presetName = s.asr_preset ?? 'mms-dict';
   const device = s.asr_device ?? 'auto';
+  const aliveRef = useRef(true);
+  const cancellingRef = useRef<string | null>(null);
+  const terminalJobsRef = useRef<Map<string, Job>>(new Map());
+  const pollingDlIdRef = useRef<string | null>(null);
 
-  const load = async () => {
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    setDownloadSource(s.asr_download_source ?? 'auto');
+    setCustomEndpoint(s.asr_custom_endpoint ?? '');
+  }, [s.asr_download_source, s.asr_custom_endpoint]);
+
+  const load = useCallback(async () => {
     try {
-      setPresets(await api.get<AsrPresetInfo[]>('/api/asr/presets'));
+      const list = await api.get<AsrPresetInfo[]>('/api/asr/presets');
+      if (aliveRef.current) setPresets(list);
     } catch { /* ignore */ }
-  };
-  useEffect(() => { void load(); }, []);
+  }, []);
+  useEffect(() => { void load(); }, [load]);
 
   const current = presets.find((p) => p.name === presetName) ?? null;
-  const downloading = !!dlJob && (dlJob.status === 'queued' || dlJob.status === 'running');
+  const downloading = !!dlJob && isLiveJob(dlJob);
 
-  const download = () => run(async () => {
-    setDlError(null);
-    let cur = await api.post<Job>('/api/asr/download', { preset: presetName });
-    setDlJob(cur);
-    while (cur.status === 'queued' || cur.status === 'running') {
-      await new Promise((r) => setTimeout(r, 500));
-      cur = await api.get<Job>(`/api/jobs/${cur.id}`);
-      setDlJob(cur);
+  const clearCancellingIf = useCallback((jobId: string) => {
+    if (cancellingRef.current === jobId) cancellingRef.current = null;
+    setCancellingId((id) => (id === jobId ? null : id));
+  }, []);
+
+  const updateDlJob = useCallback((j: Job) => {
+    if (terminalJobsRef.current.has(j.id) && isLiveJob(j)) return;
+    if (!isLiveJob(j)) {
+      terminalJobsRef.current.set(j.id, j);
+      clearCancellingIf(j.id);
     }
+    setDlJob(j);
+  }, [clearCancellingIf]);
+
+  const followDownloadJob = useCallback(async (initial: Job, presetLabel: string) => {
+    if (pollingDlIdRef.current === initial.id) return;
+    pollingDlIdRef.current = initial.id;
+    let cur: Job | null = null;
+    try {
+      cur = await pollJobWithRetry(initial, {
+        aliveRef,
+        terminalJobsRef,
+        onUpdate: updateDlJob,
+        intervalMs: 450,
+        maxErrors: 3,
+      });
+    } catch (err) {
+      if (aliveRef.current) setDlJob(null);
+      throw err;
+    } finally {
+      if (pollingDlIdRef.current === initial.id) pollingDlIdRef.current = null;
+    }
+    if (!cur || !aliveRef.current) return;
     if (cur.status === 'succeeded') {
-      toast('ok', '语音识别模型下载完成', current?.label ?? presetName);
+      toast('ok', '语音识别模型下载完成', presetLabel);
       await load();
     } else if (cur.status === 'failed') {
       setDlError(readableError(cur.error || '下载失败'));
+    } else if (cur.status === 'cancelled') {
+      toast('info', '已取消模型下载');
     }
+  }, [load, updateDlJob]);
+
+  useEffect(() => {
+    if (!current?.requires_download) return;
+    let cancelled = false;
+    void api.get<Job[]>('/api/asr/jobs')
+      .then((list) => {
+        if (cancelled || !aliveRef.current || !Array.isArray(list)) return;
+        const live = list.find(
+          (j) => j.kind === 'asr-download' && isLiveJob(j) && j.meta?.preset === presetName,
+        );
+        if (live) {
+          updateDlJob(live);
+          void followDownloadJob(live, current.label ?? presetName).catch((err: any) => {
+            if (aliveRef.current) setDlError(readableError(err?.message ?? '查询下载状态失败'));
+          });
+        }
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [presetName, current?.requires_download, current?.label, updateDlJob, followDownloadJob]);
+
+  const handleSourceChange = (src: AsrDownloadSource, ep: string) => {
+    setDownloadSource(src);
+    setCustomEndpoint(ep);
+    setDlError(null);
+    if (src !== 'custom') {
+      onSave({ asr_download_source: src });
+    }
+  };
+
+  const download = (sourceOverride?: AsrDownloadSource) => run(async () => {
+    setDlError(null);
+    cancellingRef.current = null;
+    setCancellingId(null);
+    const effectiveSource = sourceOverride ?? downloadSource;
+    if (sourceOverride) setDownloadSource(sourceOverride);
+    if (effectiveSource === 'custom' && customEndpoint.trim()) {
+      onSave({ asr_download_source: 'custom', asr_custom_endpoint: customEndpoint.trim() });
+    }
+    const body: Record<string, unknown> = { preset: presetName, source: effectiveSource };
+    if (effectiveSource === 'custom' && customEndpoint.trim()) {
+      body.custom_endpoint = customEndpoint.trim();
+    }
+    const initial = await api.post<Job>('/api/asr/download', body);
+    await followDownloadJob(initial, current?.label ?? presetName);
   }, '下载模型失败');
+
+  const cancelDownload = async (job: Job) => {
+    if (cancellingRef.current === job.id || cancellingId === job.id) return;
+    cancellingRef.current = job.id;
+    setCancellingId(job.id);
+    try {
+      const j = await api.post<Job>(`/api/jobs/${job.id}/cancel`, {});
+      if (!aliveRef.current) return;
+      updateDlJob(j);
+    } catch (e: any) {
+      if (!aliveRef.current) return;
+      try {
+        const latest = await api.get<Job>(`/api/jobs/${job.id}`);
+        if (!aliveRef.current) return;
+        if (!isLiveJob(latest)) {
+          updateDlJob(latest);
+          return;
+        }
+      } catch { /* fall through */ }
+      clearCancellingIf(job.id);
+      toast('error', '取消失败', readableError(e?.message ?? e));
+    }
+  };
 
   return (
     <Card>
@@ -359,7 +474,8 @@ function AsrSettingsCard({ s, onSave }: { s: Simple; onSave: (patch: Partial<Sim
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="默认识别模型" hint={current?.notes}>
             <div className="flex items-center gap-2">
-              <Select aria-label="默认识别模型" value={presetName} onChange={(e) => onSave({ asr_preset: e.target.value })}>
+              <Select aria-label="默认识别模型" value={presetName} disabled={downloading}
+                onChange={(e) => { setDlError(null); onSave({ asr_preset: e.target.value }); }}>
                 {presets.length === 0 ? (
                   <option value={presetName}>{presetName}</option>
                 ) : presets.map((p) => (
@@ -380,19 +496,36 @@ function AsrSettingsCard({ s, onSave }: { s: Simple; onSave: (patch: Partial<Sim
         </div>
         {current && current.requires_download && !current.downloaded && (
           <div className="flex flex-wrap items-center gap-3">
-            <Button size="sm" variant="soft" icon={<Download className="size-4" />} loading={downloading} onClick={download}>
+            <Button size="sm" variant="soft" icon={<Download className="size-4" />} loading={downloading} onClick={() => void download()}>
               预先下载 {current.label}
             </Button>
             {downloading && dlJob && (
               <div className="flex min-w-48 flex-1 items-center gap-2">
                 <Loader2 className="size-4 animate-spin text-accent" />
                 <Progress value={dlJob.progress} className="flex-1" label="下载进度" />
-                <span className="text-xs text-muted">{dlJob.message}</span>
+                <span className="text-xs text-muted">
+                  {cancellingId === dlJob.id ? '正在取消…' : dlJob.message}
+                </span>
+                <Button size="xs" variant="ghost" disabled={cancellingId === dlJob.id}
+                  onClick={() => void cancelDownload(dlJob)}>
+                  {cancellingId === dlJob.id ? '正在取消…' : '取消'}
+                </Button>
               </div>
             )}
           </div>
         )}
-        {dlError && <Callout tone="danger">{dlError}</Callout>}
+        {current && current.requires_download && (
+          <AsrModelSetupPanel
+            preset={current}
+            downloading={downloading}
+            downloadSource={downloadSource}
+            customEndpoint={customEndpoint}
+            onSourceChange={handleSourceChange}
+            onDownload={(src) => void download(src)}
+            downloadError={dlError}
+            onPresetsChanged={load}
+          />
+        )}
       </CardBody>
     </Card>
   );

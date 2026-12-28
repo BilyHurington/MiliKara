@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 from urllib.parse import urlsplit
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import Field, ValidationError, ValidationInfo, field_validator, model_validator
 
 from . import audio_versions
 from .audio_versions import AudioVersion
@@ -134,9 +134,64 @@ class SimpleSettings(_Base):
     audio_readings: bool = False
     asr_preset: str = "mms-dict"
     asr_device: Literal["auto", "cpu"] = "auto"
+    asr_download_source: Literal["auto", "hf-mirror", "huggingface", "custom"] = "auto"
+    asr_custom_endpoint: str = Field(default="", max_length=1000)
+    asr_local_paths: dict[str, str] = Field(default_factory=dict)
     # LRC offset of new tasks: "manual" = mark the first line when adding; "auto" = detected after
     # separation, asked only when unsure (pipeline.stage_calibrate)
     calibration: Literal["manual", "auto"] = "manual"
+
+    @field_validator("asr_custom_endpoint")
+    @classmethod
+    def _validate_asr_custom_endpoint(cls, v: str, info: ValidationInfo) -> str:
+        from .reading.hf_sources import validate_custom_endpoint
+
+        lenient = bool(info.context and info.context.get("lenient"))
+        try:
+            return validate_custom_endpoint(v)
+        except ValueError as exc:
+            if lenient:
+                log.warning("settings.json: ignoring invalid asr_custom_endpoint (%s)", exc)
+                return ""
+            raise
+
+    @field_validator("asr_local_paths")
+    @classmethod
+    def _validate_asr_local_paths(cls, v: Any, info: ValidationInfo) -> dict[str, str]:
+        from .reading.asr import ASR_PRESET_NAMES, get_preset, is_known_preset, normalize_preset_name, validate_local_dir_path
+
+        lenient = bool(info.context and info.context.get("lenient"))
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            if lenient:
+                log.warning("settings.json: ignoring non-dict asr_local_paths")
+                return {}
+            raise ValueError("asr_local_paths 必须是映射对象")
+
+        out: dict[str, str] = {}
+        for k, raw in v.items():
+            canon = normalize_preset_name(str(k))
+            if not is_known_preset(canon) or not get_preset(canon).requires_download:
+                if lenient:
+                    log.warning("settings.json: dropping unknown/non-downloadable asr_local_paths key %r", k)
+                    continue
+                raise ValueError(f"未知或无需导入的可选 ASR 预设 {k}（可选 {', '.join(ASR_PRESET_NAMES)}）")
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                continue
+            if not isinstance(raw, str):
+                if lenient:
+                    log.warning("settings.json: dropping non-string path for %s", canon)
+                    continue
+                raise ValueError(f"本地模型路径（{canon}）必须是字符串")
+            p, err = validate_local_dir_path(raw)
+            if err or p is None:
+                if lenient:
+                    log.warning("settings.json: dropping invalid local path for %s (%s)", canon, err)
+                    continue
+                raise ValueError(err or "本地模型目录无效")
+            out[canon] = str(p)
+        return out
 
     @field_validator("separation_preset")
     @classmethod
@@ -241,7 +296,7 @@ def _validate_leniently(data: dict) -> AppSettings:
     everything else — the API key above all — is kept."""
     for _ in range(100):
         try:
-            return AppSettings.model_validate(data)
+            return AppSettings.model_validate(data, context={"lenient": True})
         except ValidationError as e:
             dropped = False
             for err in e.errors():

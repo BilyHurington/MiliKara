@@ -177,7 +177,12 @@ def cmd_ai_apply(a) -> None:
 def cmd_asr_download(a) -> None:
     from .reading import asr
 
-    out = asr.download_preset(a.preset, progress=_progress)
+    out = asr.download_preset(
+        a.preset,
+        progress=_progress,
+        source=getattr(a, "source", None),
+        custom_endpoint=getattr(a, "custom_endpoint", None),
+    )
     print(file=sys.stderr)
     _print(out)
 
@@ -592,6 +597,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("asr-download", help="下载本地日语听音注音模型到 models/asr")
     p.add_argument("--preset", default="kana-whisper", choices=list(ASR_PRESET_NAMES))
+    p.add_argument("--source", choices=["auto", "hf-mirror", "huggingface", "custom"], default=None)
+    p.add_argument("--custom-endpoint", default=None)
     p.set_defaults(fn=cmd_asr_download)
 
     p = add("audio-readings", cmd_audio_readings, "按歌曲实际演唱发音自动标注日语读音")

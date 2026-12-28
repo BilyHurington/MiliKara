@@ -5,9 +5,13 @@ import { ArrowRight, CheckCircle2, ChevronDown, ChevronRight, Download, Headphon
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, readableError } from '@/lib/api';
 import { cn, fmtMs, toKatakana } from '@/lib/format';
-import type { AsrPresetInfo, AudioLineMeta, AudioReadingOutput, AudioSegmentMeta, Job, ProjectView } from '@/lib/types';
+import { isLiveJob, pollJobWithRetry } from '@/lib/jobPoll';
+import type {
+  AsrDownloadSource, AsrPresetInfo, AudioLineMeta, AudioReadingOutput, AudioSegmentMeta, Job, ProjectView,
+} from '@/lib/types';
 import { run, toast } from '@/store/app';
-import { reexportTask, useSimple } from '@/store/simple';
+import { reexportTask, saveSettings, useSimple } from '@/store/simple';
+import { AsrModelSetupPanel } from '@/components/AsrModelSetupPanel';
 import {
   Badge, Button, Callout, Dialog, Input, Progress, Segmented, Select,
 } from '@/components/ui';
@@ -35,13 +39,20 @@ export function AudioReadingsDialog({
   const [presets, setPresets] = useState<AsrPresetInfo[]>([]);
   const [preset, setPreset] = useState<string>(settings?.simple.asr_preset ?? 'mms-dict');
   const [device, setDevice] = useState<'auto' | 'cpu'>(settings?.simple.asr_device ?? 'auto');
+  const [downloadSource, setDownloadSource] = useState<AsrDownloadSource>(settings?.simple.asr_download_source ?? 'auto');
+  const [customEndpoint, setCustomEndpoint] = useState<string>(settings?.simple.asr_custom_endpoint ?? '');
   const [scope, setScope] = useState<Scope>(initialLineIds?.length ? 'all' : 'all');
   const [onlyChanged, setOnlyChanged] = useState(true);
   const [showRejected, setShowRejected] = useState(false);
 
   const [dlJob, setDlJob] = useState<Job | null>(null);
   const [runJob, setRunJob] = useState<Job | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const cancellingRef = useRef<string | null>(null);
+  const terminalJobsRef = useRef<Map<string, Job>>(new Map());
+  const pollingDlIdRef = useRef<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [dlError, setDlError] = useState<string | null>(null);
 
   const [output, setOutput] = useState<AudioReadingOutput | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -61,6 +72,11 @@ export function AudioReadingsDialog({
     aliveRef.current = true;
     return () => { aliveRef.current = false; };
   }, []);
+
+  useEffect(() => {
+    if (settings?.simple.asr_download_source) setDownloadSource(settings.simple.asr_download_source);
+    if (settings?.simple.asr_custom_endpoint !== undefined) setCustomEndpoint(settings.simple.asr_custom_endpoint);
+  }, [settings?.simple.asr_download_source, settings?.simple.asr_custom_endpoint]);
 
   const stopPlayback = useCallback(() => {
     audioRef.current?.pause();
@@ -89,40 +105,147 @@ export function AudioReadingsDialog({
   );
   const needsDownload = !!selectedPreset && selectedPreset.requires_download && !selectedPreset.downloaded;
 
-  const pollJob = async (
+  const isLive = isLiveJob;
+
+  const clearCancellingIf = useCallback((jobId: string) => {
+    if (cancellingRef.current === jobId) cancellingRef.current = null;
+    setCancellingId((id) => (id === jobId ? null : id));
+  }, []);
+
+  const applyJobUpdate = useCallback((j: Job, setter: (job: Job) => void) => {
+    if (terminalJobsRef.current.has(j.id) && isLiveJob(j)) return;
+    if (!isLiveJob(j)) {
+      terminalJobsRef.current.set(j.id, j);
+      clearCancellingIf(j.id);
+    }
+    setter(j);
+  }, [clearCancellingIf]);
+
+  const updateDlJob = useCallback((j: Job) => applyJobUpdate(j, setDlJob), [applyJobUpdate]);
+  const updateRunJob = useCallback((j: Job) => applyJobUpdate(j, setRunJob), [applyJobUpdate]);
+
+  const pollJob = useCallback(async (
     initial: Job,
     onUpdate: (j: Job) => void,
+    onClear: () => void,
     onDone: (j: Job) => void | Promise<void>,
   ) => {
-    let cur = initial;
-    onUpdate(cur);
-    while (aliveRef.current && (cur.status === 'queued' || cur.status === 'running')) {
-      await new Promise((r) => setTimeout(r, 450));
-      if (!aliveRef.current) return;
-      cur = await api.get<Job>(`/api/jobs/${cur.id}`);
-      if (!aliveRef.current) return;
-      onUpdate(cur);
+    let cur: Job | null = null;
+    try {
+      cur = await pollJobWithRetry(initial, {
+        aliveRef,
+        terminalJobsRef,
+        onUpdate,
+        intervalMs: 450,
+        maxErrors: 3,
+      });
+    } catch (err) {
+      if (aliveRef.current) onClear();
+      throw err;
     }
-    if (!aliveRef.current) return;
+    if (!cur || !aliveRef.current) return;
     await onDone(cur);
+  }, []);
+
+  useEffect(() => {
+    if (!selectedPreset?.requires_download) return;
+    let cancelled = false;
+    void api.get<Job[]>('/api/asr/jobs')
+      .then((list) => {
+        if (cancelled || !aliveRef.current || !Array.isArray(list)) return;
+        const live = list.find(
+          (j) => j.kind === 'asr-download' && isLiveJob(j) && j.meta?.preset === preset,
+        );
+        if (!live || pollingDlIdRef.current === live.id) return;
+        pollingDlIdRef.current = live.id;
+        void pollJob(live, updateDlJob, () => setDlJob(null), async (done) => {
+          if (pollingDlIdRef.current === live.id) pollingDlIdRef.current = null;
+          if (done.status === 'succeeded') {
+            toast('ok', '语音识别模型已下载', selectedPreset.label ?? preset);
+            await loadPresets();
+          } else if (done.status === 'failed') {
+            setDlError(readableError(done.error || '下载失败'));
+          } else if (done.status === 'cancelled') {
+            toast('info', '已取消模型下载');
+          }
+        }).catch((err: any) => {
+          if (pollingDlIdRef.current === live.id) pollingDlIdRef.current = null;
+          if (aliveRef.current) setDlError(readableError(err?.message ?? '查询下载状态失败'));
+        });
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [preset, selectedPreset?.requires_download, selectedPreset?.label, pollJob, updateDlJob, loadPresets]);
+
+  const cancelActiveJob = async (job: Job, onUpdate: (j: Job) => void) => {
+    if (cancellingRef.current === job.id || cancellingId === job.id) return;
+    cancellingRef.current = job.id;
+    setCancellingId(job.id);
+    try {
+      const j = await api.post<Job>(`/api/jobs/${job.id}/cancel`, {});
+      if (!aliveRef.current) return;
+      onUpdate(j);
+    } catch (e: any) {
+      if (!aliveRef.current) return;
+      try {
+        const latest = await api.get<Job>(`/api/jobs/${job.id}`);
+        if (!aliveRef.current) return;
+        if (!isLive(latest)) {
+          onUpdate(latest);
+          return;
+        }
+      } catch { /* fall through to original cancel error */ }
+      clearCancellingIf(job.id);
+      toast('error', '取消失败', readableError(e?.message ?? e));
+    }
   };
 
-  const startDownload = () => run(async () => {
+  const handleSourceChange = (src: AsrDownloadSource, ep: string) => {
+    setDownloadSource(src);
+    setCustomEndpoint(ep);
+    setDlError(null);
+    if (src !== 'custom') {
+      void saveSettings({ simple: { asr_download_source: src } }).catch(() => undefined);
+    }
+  };
+
+  const startDownload = (sourceOverride?: AsrDownloadSource) => run(async () => {
     setError(null);
-    const j = await api.post<Job>('/api/asr/download', { preset });
-    await pollJob(j, setDlJob, async (done) => {
-      if (done.status === 'succeeded') {
-        toast('ok', '语音识别模型已下载', selectedPreset?.label ?? preset);
-        await loadPresets();
-      } else if (done.status === 'failed') {
-        setError(readableError(done.error || '下载失败'));
-      }
-    });
+    setDlError(null);
+    cancellingRef.current = null;
+    setCancellingId(null);
+    const effectiveSource = sourceOverride ?? downloadSource;
+    if (sourceOverride) setDownloadSource(sourceOverride);
+    if (effectiveSource === 'custom' && customEndpoint.trim()) {
+      await saveSettings({ simple: { asr_download_source: 'custom', asr_custom_endpoint: customEndpoint.trim() } }).catch(() => undefined);
+    }
+    const body: Record<string, unknown> = { preset, source: effectiveSource };
+    if (effectiveSource === 'custom' && customEndpoint.trim()) {
+      body.custom_endpoint = customEndpoint.trim();
+    }
+    const j = await api.post<Job>('/api/asr/download', body);
+    pollingDlIdRef.current = j.id;
+    try {
+      await pollJob(j, updateDlJob, () => setDlJob(null), async (done) => {
+        if (done.status === 'succeeded') {
+          toast('ok', '语音识别模型已下载', selectedPreset?.label ?? preset);
+          await loadPresets();
+        } else if (done.status === 'failed') {
+          setDlError(readableError(done.error || '下载失败'));
+        } else if (done.status === 'cancelled') {
+          toast('info', '已取消模型下载');
+        }
+      });
+    } finally {
+      if (pollingDlIdRef.current === j.id) pollingDlIdRef.current = null;
+    }
   }, '下载模型失败');
 
   const startAnalyze = () => run(async () => {
     setError(null);
     stopPlayback();
+    cancellingRef.current = null;
+    setCancellingId(null);
     const body: Record<string, unknown> = {
       preset,
       device,
@@ -131,7 +254,7 @@ export function AudioReadingsDialog({
     };
     if (initialLineIds?.length) body.line_ids = initialLineIds;
     const j = await api.post<Job>(`/api/projects/${projectId}/readings/audio`, body);
-    await pollJob(j, setRunJob, (done) => {
+    await pollJob(j, updateRunJob, () => setRunJob(null), (done) => {
       if (done.status === 'succeeded') {
         const res = done.output as AudioReadingOutput | null;
         if (!res?.report) {
@@ -162,6 +285,8 @@ export function AudioReadingsDialog({
         setSelected(autoChecked);
       } else if (done.status === 'failed') {
         setError(readableError(done.error || '听音识别失败'));
+      } else if (done.status === 'cancelled') {
+        toast('info', '已取消听音识别');
       }
     });
   }, '听音识别失败');
@@ -381,7 +506,7 @@ export function AudioReadingsDialog({
             <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
               {needsDownload && (
                 <Button size="sm" variant="soft" icon={<Download className="size-4" />}
-                  loading={downloading} disabled={running} onClick={startDownload}>
+                  loading={downloading} disabled={running} onClick={() => void startDownload()}>
                   下载模型
                 </Button>
               )}
@@ -395,14 +520,33 @@ export function AudioReadingsDialog({
           </div>
         </div>
 
+        {selectedPreset && selectedPreset.requires_download && (
+          <AsrModelSetupPanel
+            preset={selectedPreset}
+            disabled={running}
+            downloading={downloading}
+            downloadSource={downloadSource}
+            customEndpoint={customEndpoint}
+            onSourceChange={handleSourceChange}
+            onDownload={(src) => void startDownload(src)}
+            downloadError={dlError}
+            onPresetsChanged={loadPresets}
+          />
+        )}
+
         {downloading && dlJob && (
           <div className="flex items-center gap-3 rounded-lg border border-line px-3 py-2">
             <Loader2 className="size-4 animate-spin text-accent" />
             <div className="min-w-0 flex-1 space-y-1">
-              <div className="text-xs text-muted">{dlJob.message || '正在下载模型…'}</div>
+              <div className="text-xs text-muted">
+                {cancellingId === dlJob.id ? '正在取消…' : (dlJob.message || '正在下载模型…')}
+              </div>
               <Progress value={dlJob.progress} label="模型下载进度" />
             </div>
-            <Button size="xs" variant="ghost" onClick={() => void api.post(`/api/jobs/${dlJob.id}/cancel`, {})}>取消</Button>
+            <Button size="xs" variant="ghost" disabled={cancellingId === dlJob.id}
+              onClick={() => void cancelActiveJob(dlJob, updateDlJob)}>
+              {cancellingId === dlJob.id ? '正在取消…' : '取消'}
+            </Button>
           </div>
         )}
 
@@ -410,10 +554,15 @@ export function AudioReadingsDialog({
           <div className="flex items-center gap-3 rounded-lg border border-line px-3 py-2">
             <Loader2 className="size-4 animate-spin text-accent" />
             <div className="min-w-0 flex-1 space-y-1">
-              <div className="text-xs text-muted">{runJob.message || '正在听音识别…'}</div>
+              <div className="text-xs text-muted">
+                {cancellingId === runJob.id ? '正在取消…' : (runJob.message || '正在听音识别…')}
+              </div>
               <Progress value={runJob.progress} label="听音识别进度" />
             </div>
-            <Button size="xs" variant="ghost" onClick={() => void api.post(`/api/jobs/${runJob.id}/cancel`, {})}>取消</Button>
+            <Button size="xs" variant="ghost" disabled={cancellingId === runJob.id}
+              onClick={() => void cancelActiveJob(runJob, updateRunJob)}>
+              {cancellingId === runJob.id ? '正在取消…' : '取消'}
+            </Button>
           </div>
         )}
 

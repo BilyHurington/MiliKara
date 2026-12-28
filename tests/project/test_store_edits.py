@@ -1,16 +1,17 @@
 import json
+import threading
 import time
 import zipfile
 
 import pytest
 
-from kara_align.interfaces import Cancelled
+from kara_align.interfaces import CancelToken, Cancelled
 from kara_align.models import (
     AlignConfig, AlignmentResult, AudioAsset, BackendInfo, Coverage, InputSnapshot, Line, LineTiming,
     LyricsDoc, Project, Segment, Unit, UnitTiming,
 )
 from kara_align.project import edits, exports, store
-from kara_align.project.jobs import JobManager, progress_setter
+from kara_align.project.jobs import HEAVY_LOCK, JobManager, progress_setter, run_heavy
 
 
 def _project() -> Project:
@@ -139,6 +140,98 @@ def test_jobs_success_failure_cancel():
     assert ok.status == "succeeded" and ok.output == 42
     assert bad.status == "failed" and "ZeroDivisionError" in bad.error
     assert c.status == "cancelled" and c.output is None
+    jm.shutdown()
+
+
+def test_cancel_of_a_running_job_says_it_is_cancelling_at_once():
+    jm = JobManager()
+    started, release = threading.Event(), threading.Event()
+
+    def blocked(job):
+        started.set()
+        release.wait(5)
+        return "done"
+
+    job = jm.submit("t", blocked)
+    assert started.wait(2)
+    assert jm.cancel(job.id)
+    assert job.status == "running" and job.to_dict()["message"] == "正在取消…"
+    # Even if a worker field were mutated before check, serializer derives "正在取消…" while running+cancelled
+    job.message = "不应看到此消息"
+    assert job.to_dict()["message"] == "正在取消…"
+    with pytest.raises(Cancelled):
+        progress_setter(job)(0.5, "不应覆盖取消提示")
+    assert job.to_dict()["message"] == "正在取消…"
+    release.set()
+    for _ in range(200):
+        if job.status == "cancelled":
+            break
+        time.sleep(0.02)
+    assert job.status == "cancelled" and job.output is None
+    assert job.to_dict()["message"] == "已取消"
+    jm.shutdown()
+
+
+def test_job_manager_cancel_races_and_run_heavy_lock_safety():
+    # 1. Cancel vs worker start: a cancelled queued job must never transition to running or succeed
+    jm = JobManager(heavy_workers=1, light_workers=1)
+    gate = threading.Event()
+    jm.submit("blocker", lambda _j: gate.wait(5))
+    ran = []
+    queued = jm.submit("t", lambda _j: ran.append("ran") or "bad")
+    assert queued.status == "queued"
+    assert jm.cancel(queued.id) is True
+    assert queued.status == "cancelled"
+    gate.set()
+    time.sleep(0.05)
+    assert queued.status == "cancelled" and ran == [] and queued.output is None
+
+    # 2. Cancel on terminal job returns False and never overwrites message with "正在取消…"
+    done = jm.submit("t", lambda _j: "ok", heavy=False)
+    for _ in range(200):
+        if done.status == "succeeded":
+            break
+        time.sleep(0.01)
+    assert done.status == "succeeded"
+    assert jm.cancel(done.id) is False
+    assert done.to_dict()["message"] == "完成"
+
+    # 3. run_heavy cancelled while waiting or immediately after acquiring still releases HEAVY_LOCK
+    tok = CancelToken()
+    messages = []
+    HEAVY_LOCK.acquire()
+    try:
+        tok.cancel()
+        with pytest.raises(Cancelled):
+            run_heavy(lambda: "nope", wait_message=messages.append, cancel=tok)
+    finally:
+        HEAVY_LOCK.release()
+    assert messages == []  # check happens before wait_message
+
+    tok2 = CancelToken()
+    with HEAVY_LOCK:
+        pass
+    tok2.cancel()
+    with pytest.raises(Cancelled):
+        run_heavy(lambda: "nope", cancel=tok2)
+    # Lock must have been released by try/finally
+    assert HEAVY_LOCK.acquire(timeout=0.5)
+    HEAVY_LOCK.release()
+
+    # 4. Stress loop: concurrent submit + cancel + finish with no deadlock or invalid terminal transitions
+    for _ in range(250):
+        j = jm.submit("t", lambda job: progress_setter(job)(0.5, "working") or "ok", heavy=False)
+        jm.cancel(j.id)
+    for _ in range(400):
+        if all(j.status in ("succeeded", "cancelled") for j in jm.list()):
+            break
+        time.sleep(0.01)
+    for j in jm.list():
+        assert j.status in ("succeeded", "cancelled")
+        if j.status == "succeeded":
+            assert j.to_dict()["message"] == "完成"
+        else:
+            assert j.to_dict()["message"] == "已取消" and j.output is None
     jm.shutdown()
 
 

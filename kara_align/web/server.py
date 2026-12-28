@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 from urllib.parse import quote, urlsplit
@@ -148,6 +151,23 @@ class AudioReadingsApplyBody(BaseModel):
 
 class AsrDownloadBody(BaseModel):
     preset: str = "kana-whisper"
+    source: Optional[Literal["auto", "hf-mirror", "huggingface", "custom"]] = None
+    custom_endpoint: Optional[str] = None
+
+
+class AsrLocalInspectBody(BaseModel):
+    preset: str
+    path: str
+
+
+class AsrLocalImportBody(BaseModel):
+    preset: str
+    path: str
+    mode: Literal["copy", "link"] = "copy"
+
+
+class AsrLocalUnlinkBody(BaseModel):
+    preset: str
 
 
 class SegmentBody(BaseModel):
@@ -281,6 +301,12 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        try:
+            from ..reading import asr
+
+            asr.cleanup_stale_import_dirs(max_age_s=0.0)
+        except Exception:
+            pass
         yield
         # stopping the server: cancel running work (separation / AI / ffmpeg subprocesses stop with it)
         tq.shutdown()
@@ -405,27 +431,253 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             "export_formats": {k: {"filename": v[0], "description": v[2]} for k, v in EXPORT_FORMATS.items()},
         }
 
+    _asr_op_lock = threading.Lock()
+    _pick_lock = threading.Lock()
+
+    def _require_local_client(request: Request) -> None:
+        host = request.headers.get("host", "")
+        host_name = (urlsplit(f"//{host}").hostname or "").lower().strip("[]") if host else ""
+        if host_name not in LOCAL_HOSTS:
+            raise HTTPException(403, "仅允许本机请求访问本地模型下载、检测或目录操作")
+        client_host = (request.client.host if request.client else "") or ""
+        if client_host == "testclient":
+            if host_name == "testserver":
+                return
+            raise HTTPException(403, "仅允许本机请求访问本地模型下载、检测或目录操作")
+        raw_ip = client_host.strip("[]").split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise HTTPException(403, "仅允许本机请求访问本地模型下载、检测或目录操作") from exc
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_loopback:
+            raise HTTPException(403, "仅允许本机请求访问本地模型下载、检测或目录操作")
+
+    def _check_asr_preset_conflict(preset_name: str, *, for_inference: bool = False) -> None:
+        for j in jm.list():
+            if j.status not in ("queued", "running"):
+                continue
+            j_preset = (j.meta or {}).get("preset")
+            if j.kind in ("asr-download", "asr-import") and j_preset == preset_name:
+                raise HTTPException(409, f"模型「{preset_name}」正在下载或导入中，请等待完成或取消后再操作")
+            if not for_inference and j.kind == "audio-readings" and j_preset == preset_name:
+                raise HTTPException(409, f"当前有听音识别任务正在使用模型「{preset_name}」，请等待完成或取消后再操作")
+        if not for_inference:
+            for t in tq.snapshot():
+                if t.status != "running":
+                    continue
+                if any(st.key == "audio_readings" and st.status == "running" for st in t.stages):
+                    proc_preset = getattr(t.processing, "asr_preset", None)
+                    if proc_preset == preset_name or (proc_preset is None):
+                        raise HTTPException(409, f"极简模式任务「{t.name or t.media_filename}」正在使用语音识别模型，请等待完成或取消后再操作")
+
+    def _pick_local_folder() -> Optional[str]:
+        import subprocess
+        import sys
+
+        try:
+            if sys.platform == "darwin":
+                res = subprocess.run(
+                    [
+                        "osascript",
+                        "-e",
+                        'tell application "System Events" to activate',
+                        "-e",
+                        'POSIX path of (choose folder with prompt "选择离线 ASR 模型文件夹")',
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if res.returncode == 0:
+                    return res.stdout.lstrip("\ufeff").strip() or None
+                if "-128" in (res.stderr or "") or "User canceled" in (res.stderr or ""):
+                    return None
+                raise HTTPException(400, "无法打开系统文件夹选择窗口，请直接粘贴模型目录路径")
+            if os.name == "nt":
+                sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+                ps_exe = str(Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+                ps_script = (
+                    "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
+                    "Add-Type -AssemblyName System.Windows.Forms\n"
+                    "$owner = New-Object System.Windows.Forms.Form\n"
+                    "$owner.TopMost = $true\n"
+                    "$owner.ShowInTaskbar = $false\n"
+                    "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog\n"
+                    '$dlg.Description = "选择离线 ASR 模型文件夹"\n'
+                    "$dlg.ShowNewFolderButton = $false\n"
+                    "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {\n"
+                    "  Write-Output $dlg.SelectedPath\n"
+                    "}\n"
+                    "$owner.Dispose()\n"
+                )
+                res = subprocess.run(
+                    [ps_exe, "-NoProfile", "-STA", "-Command", ps_script],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if res.returncode == 0:
+                    return res.stdout.lstrip("\ufeff").strip() or None
+                raise HTTPException(400, "无法打开系统文件夹选择窗口，请直接粘贴模型目录路径")
+            for cmd in (
+                ["zenity", "--file-selection", "--directory", "--title=选择离线 ASR 模型文件夹"],
+                ["kdialog", "--getexistingdirectory", str(Path.home())],
+            ):
+                if shutil.which(cmd[0]):
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                    if res.returncode == 0:
+                        return res.stdout.lstrip("\ufeff").strip() or None
+                    if res.returncode == 1:
+                        return None
+            raise HTTPException(400, "当前环境不支持系统弹窗选文件夹，请直接粘贴本地目录路径")
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(400, "选择文件夹超时，请重试或直接粘贴本地目录路径") from exc
+
+    def _open_local_folder(target: Path) -> None:
+        import subprocess
+        import sys
+
+        target.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        elif os.name == "nt":
+            sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+            explorer_exe = str(Path(sys_root) / "explorer.exe")
+            subprocess.Popen([explorer_exe, str(target)])
+        elif shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(target)])
+        else:
+            raise HTTPException(400, f"无法自动打开文件夹，请手动前往：{target}")
+
     @app.get("/api/asr/presets")
     def asr_presets():
         from ..reading import asr
 
         return asr.preset_dicts()
 
-    @app.post("/api/asr/download")
-    def asr_download(body: AsrDownloadBody):
-        from ..reading import asr
+    @app.get("/api/asr/jobs")
+    def asr_jobs():
+        return [
+            j.to_dict()
+            for j in jm.list()
+            if j.kind in ("asr-download", "asr-import") and j.status in ("queued", "running")
+        ]
 
+    @app.post("/api/asr/download")
+    def asr_download(request: Request, body: AsrDownloadBody):
+        from ..reading import asr, hf_sources
+
+        _require_local_client(request)
         preset_name = asr.normalize_preset_name(body.preset)
         if not asr.is_known_preset(preset_name):
             raise HTTPException(400, f"未知的语音识别预设 {body.preset}")
         preset = asr.get_preset(preset_name)
         if not preset.requires_download:
             raise HTTPException(400, f"{preset.label} 为内置模型，无需额外下载")
+        custom_ep = body.custom_endpoint
+        if body.source == "custom":
+            try:
+                custom_ep = hf_sources.validate_custom_endpoint(body.custom_endpoint or "")
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+            if not custom_ep:
+                raise HTTPException(400, "选择自定义镜像时请填写镜像地址")
 
-        def run(job: Job):
-            return asr.download_preset(preset_name, cancel=job.cancel_token, progress=progress_setter(job))
+        with _asr_op_lock:
+            _check_asr_preset_conflict(preset_name)
 
-        return jm.submit("asr-download", run, heavy=False).to_dict()
+            def run(job: Job):
+                return asr.download_preset(
+                    preset_name,
+                    cancel=job.cancel_token,
+                    progress=progress_setter(job),
+                    source=body.source,
+                    custom_endpoint=custom_ep,
+                )
+
+            return jm.submit("asr-download", run, heavy=False, meta={"preset": preset_name}).to_dict()
+
+    @app.post("/api/asr/local/pick")
+    async def asr_local_pick(request: Request):
+        _require_local_client(request)
+        if not _pick_lock.acquire(blocking=False):
+            raise HTTPException(409, "文件夹选择窗口已在打开中，请先完成或关闭当前窗口")
+        try:
+            picked = await run_in_threadpool(_pick_local_folder)
+            return {"cancelled": picked is None, "path": picked}
+        finally:
+            _pick_lock.release()
+
+    @app.post("/api/asr/local/open-dir")
+    def asr_local_open_dir(request: Request):
+        from ..project import store
+
+        _require_local_client(request)
+        d = store.models_dir("asr")
+        _open_local_folder(d)
+        return {"ok": True, "path": str(d)}
+
+    @app.post("/api/asr/local/inspect")
+    async def asr_local_inspect(request: Request, body: AsrLocalInspectBody):
+        from ..reading import asr
+
+        _require_local_client(request)
+        preset_name = asr.normalize_preset_name(body.preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset}")
+        if not asr.get_preset(preset_name).requires_download:
+            raise HTTPException(400, "内置模型无需导入")
+        return await run_in_threadpool(asr.inspect_local_model, body.path, preset_name)
+
+    @app.post("/api/asr/local/import")
+    async def asr_local_import(request: Request, body: AsrLocalImportBody):
+        from ..reading import asr
+
+        _require_local_client(request)
+        preset_name = asr.normalize_preset_name(body.preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset}")
+        if not asr.get_preset(preset_name).requires_download:
+            raise HTTPException(400, "内置模型无需导入")
+        info = await run_in_threadpool(asr.inspect_local_model, body.path, preset_name)
+        if not info["valid"]:
+            raise HTTPException(400, info["error"] or "本地模型校验未通过")
+
+        with _asr_op_lock:
+            _check_asr_preset_conflict(preset_name)
+
+            def run(job: Job):
+                return asr.import_local_model(
+                    preset_name,
+                    body.path,
+                    mode=body.mode,
+                    cancel=job.cancel_token,
+                    progress=progress_setter(job),
+                    prevalidated=info,
+                )
+
+            return jm.submit("asr-import", run, heavy=False, meta={"preset": preset_name}).to_dict()
+
+    @app.post("/api/asr/local/unlink")
+    def asr_local_unlink(request: Request, body: AsrLocalUnlinkBody):
+        from .. import settings as app_settings
+        from ..reading import asr
+
+        _require_local_client(request)
+        preset_name = asr.normalize_preset_name(body.preset)
+        if not asr.is_known_preset(preset_name):
+            raise HTTPException(400, f"未知的语音识别预设 {body.preset}")
+        preset = asr.get_preset(preset_name)
+        with _asr_op_lock:
+            _check_asr_preset_conflict(preset_name)
+            app_settings.update({"simple": {"asr_local_paths": {preset.name: ""}}})
+            asr._evict_asr_cache(preset.model_id)
+        return asr.preset_dicts()
 
     # ------------------------------------------------------------------ app settings / AI providers
 
@@ -439,11 +691,14 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     def put_settings(body: dict):
         from .. import settings as app_settings
 
+        patch = dict(body or {})
+        if isinstance(patch.get("simple"), dict) and "asr_local_paths" in patch["simple"]:
+            patch["simple"] = {k: v for k, v in patch["simple"].items() if k != "asr_local_paths"}
         try:
-            out = app_settings.public(app_settings.update(body or {}))
+            out = app_settings.public(app_settings.update(patch))
         except ValueError as e:
             raise HTTPException(400, f"设置无效：{e}") from e
-        if isinstance((body or {}).get("ai"), dict) and {"claude_cli", "codex_cli"} & set(body["ai"]):
+        if isinstance(patch.get("ai"), dict) and {"claude_cli", "codex_cli"} & set(patch["ai"]):
             from ..reading.llm import _detect_cache
 
             _detect_cache.clear()  # the CLI in use changed: detected again on the next look
@@ -946,20 +1201,23 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         if p.requires_download and not asr.is_preset_downloaded(preset_name):
             raise HTTPException(400, str(asr.AsrModelNotDownloadedError(p)))
 
-        def run(job: Job):
-            return S.run_audio_readings(
-                h,
-                line_ids=body.line_ids,
-                scope=body.scope,
-                preset=preset_name,
-                device=body.device,
-                audio_role=body.audio_role,
-                use_ctc_verify=body.use_ctc_verify,
-                cancel=job.cancel_token,
-                progress=progress_setter(job),
-            )
+        with _asr_op_lock:
+            _check_asr_preset_conflict(preset_name, for_inference=True)
 
-        return jm.submit("audio-readings", run, project_id=pid).to_dict()
+            def run(job: Job):
+                return S.run_audio_readings(
+                    h,
+                    line_ids=body.line_ids,
+                    scope=body.scope,
+                    preset=preset_name,
+                    device=body.device,
+                    audio_role=body.audio_role,
+                    use_ctc_verify=body.use_ctc_verify,
+                    cancel=job.cancel_token,
+                    progress=progress_setter(job),
+                )
+
+            return jm.submit("audio-readings", run, project_id=pid, meta={"preset": preset_name}).to_dict()
 
     @app.post("/api/projects/{pid}/readings/audio/apply")
     def readings_audio_apply(pid: str, body: AudioReadingsApplyBody):

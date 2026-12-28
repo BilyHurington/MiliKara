@@ -408,6 +408,7 @@ def analyze_audio_readings(
         if cancel is not None:
             cancel.check()
 
+    check_cancel()
     prog(0.02, "准备歌词与读音")
     with h.lock:
         if any(not ln.units() for ln in h.project.lyrics.sung_lines()):
@@ -458,7 +459,9 @@ def analyze_audio_readings(
             ctc_info = ctc_backend.info()
             ctc_profile = get_profile(ctc_info.profile)
             cache = EmissionCache(store.cache_dir("emissions"))
+            check_cancel()
             sr = ctc_backend.sample_rate
+            check_cancel()
             key = emission_cache_key(
                 asset.sha256,
                 role,
@@ -469,10 +472,12 @@ def analyze_audio_readings(
                 f"resample_poly->{sr}",
             )
             emission = cache.get(key)
+            check_cancel()
             if emission is None:
                 prog(0.08, "计算声学特征（可复用于后续对齐）")
                 check_cancel()
                 audio_sig = S._load_for_backend(h, asset, sr)
+                check_cancel()
                 origin = int(round(asset.origin_offset_samples * sr / asset.sample_rate))
                 emission = ctc_backend.emissions(
                     audio_sig,
@@ -518,6 +523,8 @@ def analyze_audio_readings(
                     cancel=cancel,
                     progress=lambda f, m="": prog(0.30 + 0.08 * f, "定位每句歌词时间"),
                 )
+            except Cancelled:
+                raise
             except Exception:
                 if trial_mode == "lrc":
                     trial_res = run_alignment(
@@ -560,12 +567,16 @@ def analyze_audio_readings(
     audio_16k: Optional[np.ndarray] = None
     if transcribe_fn is not None or preset_info.engine != "mms_dict":
         prog(0.40, "读取 16 kHz 人声音频")
+        check_cancel()
         audio_16k = _timeline_mono_16k(h, asset, original.duration_ms)
+        check_cancel()
 
     ctc_vocab: dict[str, int] = {}
     if preset_info.engine == "mms_dict":
         if hasattr(ctc_backend, "_load"):
+            check_cancel()
             ctc_vocab = ctc_backend._load()["vocab"]
+            check_cancel()
         elif hasattr(ctc_backend, "vocab"):
             ctc_vocab = dict(ctc_backend.vocab)
         else:
@@ -587,6 +598,7 @@ def analyze_audio_readings(
         stage1_winners, base_scores, base_line_mean = _stage1_mms_dict_select(
             ln, emission, ctc_backend, ctc_profile, s_ms, e_ms
         )
+        check_cancel()
         accepted: dict[int, tuple[SegmentProposal, str]] = {
             sidx: (prop, conf) for sidx, (prop, conf, _, _) in stage1_winners.items()
         }
@@ -620,6 +632,7 @@ def analyze_audio_readings(
                 f0 = max(0, int(np.floor(fm.ms_to_frame(s_ms))))
                 f1 = min(emission.num_frames, int(np.ceil(fm.ms_to_frame(e_ms))))
                 heard_kana = decode_mora_ctc(emission.logp[f0:f1], ctc_vocab, emission.blank_id) if f1 > f0 else ""
+                check_cancel()
                 if heard_kana:
                     aligned: LineAlignmentResult = extract_segment_readings(working_line, heard_kana)
                     anchor_quality = aligned.anchor_quality
@@ -634,6 +647,7 @@ def analyze_audio_readings(
                 heard_kana = asr.transcribe_slice(
                     audio_16k[a0:a1], preset=preset, device=device, lyric_text=ln.text, cancel=cancel
                 )
+            check_cancel()
             aligned = extract_segment_readings(working_line, heard_kana)
             anchor_quality = max(anchor_quality, aligned.anchor_quality)
             stage2_proposals = aligned.proposals
@@ -661,6 +675,7 @@ def analyze_audio_readings(
 
         stage2_metas: dict[int, dict[str, Any]] = {}
         for p in stage2_proposals:
+            check_cancel()
             if p.seg_index in stage1_locked or p.match_kind == "kept":
                 continue
             work_seg = working_line.segments[p.seg_index]
@@ -790,6 +805,7 @@ def analyze_audio_readings(
         "lines": patch_lines,
     }
     report = reading_ai.validate_patch(h.project.lyrics, patch_obj, ())
+    check_cancel()
     report_id = new_id("aud")
     with h.lock:
         h.previews[report_id] = (report, None)

@@ -8,6 +8,7 @@ import { useLibrary } from '@/store/styles';
 import { fixtureInfo, fixturePV, mockApi, renderUI } from '@/test/helpers';
 import { builtinSaved, defaultStyle } from '@/test/style';
 import { SimpleHome } from '@/pages/simple/SimpleHome';
+import { SimpleSettings } from '@/pages/simple/SimpleSettings';
 import { AudioReadingsDialog } from './AudioReadingsDialog';
 
 const STYLE: KaraokeStyle = defaultStyle();
@@ -382,5 +383,383 @@ describe('audio-grounded readings UI', () => {
     expect(screen.queryByText('そらあ')).not.toBeInTheDocument();
     expect(screen.queryByText('空へ')).not.toBeInTheDocument();
     expect(screen.queryByText('声学未通过')).not.toBeInTheDocument();
+  });
+
+  it('cancel acknowledges immediately and does not repeat the request while the job winds down', async () => {
+    seed();
+    const state = { cancelled: false, finished: false };
+    const job = () => ({
+      id: 'jc',
+      kind: 'audio-readings',
+      project_id: 'p4',
+      status: state.finished ? 'cancelled' : 'running',
+      progress: 0.2,
+      message: state.cancelled ? '正在取消…' : '听音识别第 1/20 句…',
+      error: null,
+      created: 'z',
+      finished: state.finished ? 'z' : null,
+      output: null,
+    });
+    const api = mockApi({
+      'GET /api/asr/presets': () => PRESETS,
+      'POST /api/projects/p4/readings/audio': () => job(),
+      'POST /api/jobs/jc/cancel': () => {
+        state.cancelled = true;
+        return { ...job(), status: 'running', message: '正在取消…' };
+      },
+      'GET /api/jobs/jc': () => job(),
+    });
+
+    renderUI(<AudioReadingsDialog projectId="p4" onClose={() => undefined} />);
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '语音识别模型' }), 'mms-dict');
+    await userEvent.click(screen.getByRole('button', { name: /开始听音识别/ }));
+
+    await userEvent.click(await screen.findByRole('button', { name: '取消' }));
+    await waitFor(() => expect(api.find('POST', '/api/jobs/jc/cancel')).toHaveLength(1));
+
+    const cancellingBtn = await screen.findByRole('button', { name: '正在取消…' });
+    expect(cancellingBtn).toBeDisabled();
+    expect(screen.getAllByText('正在取消…').length).toBeGreaterThanOrEqual(2);
+    await userEvent.click(cancellingBtn);
+    expect(api.find('POST', '/api/jobs/jc/cancel')).toHaveLength(1);
+
+    state.finished = true;
+    await waitFor(() => expect(screen.queryByRole('button', { name: '正在取消…' })).not.toBeInTheDocument(), { timeout: 3000 });
+    expect(screen.getByRole('button', { name: /开始听音识别/ })).not.toBeDisabled();
+  });
+
+  it('cancelling a queued job clears state at once and ignores stale queued polls', async () => {
+    seed();
+    let getCount = 0;
+    const api = mockApi({
+      'GET /api/asr/presets': () => PRESETS,
+      'POST /api/projects/p4/readings/audio': () => ({
+        id: 'jq',
+        kind: 'audio-readings',
+        project_id: 'p4',
+        status: 'queued',
+        progress: 0,
+        message: '',
+        error: null,
+        created: 'z',
+        finished: null,
+        output: null,
+      }),
+      'POST /api/jobs/jq/cancel': () => ({
+        id: 'jq',
+        kind: 'audio-readings',
+        project_id: 'p4',
+        status: 'cancelled',
+        progress: 0,
+        message: '已取消',
+        error: null,
+        created: 'z',
+        finished: 'z2',
+        output: null,
+      }),
+      'GET /api/jobs/jq': () => {
+        getCount += 1;
+        // Stale response returning queued even after cancel finished
+        return {
+          id: 'jq',
+          kind: 'audio-readings',
+          project_id: 'p4',
+          status: 'queued',
+          progress: 0,
+          message: '',
+          error: null,
+          created: 'z',
+          finished: null,
+          output: null,
+        };
+      },
+    });
+
+    renderUI(<AudioReadingsDialog projectId="p4" onClose={() => undefined} />);
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '语音识别模型' }), 'mms-dict');
+    await userEvent.click(screen.getByRole('button', { name: /开始听音识别/ }));
+
+    await userEvent.click(await screen.findByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '取消' })).not.toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '正在取消…' })).not.toBeInTheDocument();
+    expect(api.find('POST', '/api/jobs/jq/cancel')).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 600));
+    expect(screen.queryByRole('button', { name: '取消' })).not.toBeInTheDocument();
+    expect(getCount).toBeLessThanOrEqual(1);
+  });
+
+  it('does not show error toast when cancel fails on an already-finished job and handles unmount mid-cancel', async () => {
+    seed();
+    let resolveCancel!: (v: unknown) => void;
+    const cancelGate = new Promise((res) => { resolveCancel = res; });
+    const finishedJob = {
+      id: 'jf',
+      kind: 'audio-readings',
+      project_id: 'p4',
+      status: 'failed',
+      progress: 0.9,
+      message: '失败',
+      error: 'boom',
+      created: 'z',
+      finished: 'z2',
+      output: null,
+    };
+
+    mockApi({
+      'GET /api/asr/presets': () => PRESETS,
+      'POST /api/projects/p4/readings/audio': () => ({
+        id: 'jf',
+        kind: 'audio-readings',
+        project_id: 'p4',
+        status: 'running',
+        progress: 0.5,
+        message: '听音识别中',
+        error: null,
+        created: 'z',
+        finished: null,
+        output: null,
+      }),
+      'POST /api/jobs/jf/cancel': () => {
+        throw new Error('job already finished');
+      },
+      'GET /api/jobs/jf': () => finishedJob,
+    });
+
+    const view1 = renderUI(<AudioReadingsDialog projectId="p4" onClose={() => undefined} />);
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '语音识别模型' }), 'mms-dict');
+    await userEvent.click(screen.getByRole('button', { name: /开始听音识别/ }));
+    await userEvent.click(await screen.findByRole('button', { name: '取消' }));
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: '正在取消…' })).not.toBeInTheDocument());
+    expect(useApp.getState().toasts.filter((t) => t.kind === 'error')).toHaveLength(0);
+    view1.unmount();
+
+    // Unmount mid-cancel without errors
+    mockApi({
+      'GET /api/asr/presets': () => PRESETS,
+      'POST /api/projects/p4/readings/audio': () => ({
+        id: 'ju',
+        kind: 'audio-readings',
+        project_id: 'p4',
+        status: 'running',
+        progress: 0.2,
+        message: '运行中',
+        error: null,
+        created: 'z',
+        finished: null,
+        output: null,
+      }),
+      'POST /api/jobs/ju/cancel': () => cancelGate,
+      'GET /api/jobs/ju': () => ({
+        id: 'ju',
+        kind: 'audio-readings',
+        project_id: 'p4',
+        status: 'running',
+        progress: 0.2,
+        message: '运行中',
+        error: null,
+        created: 'z',
+        finished: null,
+        output: null,
+      }),
+    });
+    const view2 = renderUI(<AudioReadingsDialog projectId="p4" onClose={() => undefined} />);
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '语音识别模型' }), 'mms-dict');
+    await userEvent.click(screen.getByRole('button', { name: /开始听音识别/ }));
+    await userEvent.click(await screen.findByRole('button', { name: '取消' }));
+    view2.unmount();
+    resolveCancel({
+      id: 'ju',
+      kind: 'audio-readings',
+      project_id: 'p4',
+      status: 'cancelled',
+      progress: 0.2,
+      message: '已取消',
+      error: null,
+      created: 'z',
+      finished: 'z2',
+      output: null,
+    });
+    await new Promise((r) => setTimeout(r, 50));
+  });
+
+  it('allows selecting download source, recovering from failure, and importing local model with yellow warning', async () => {
+    seed();
+    let presetDownloaded = false;
+    const api = mockApi({
+      'GET /api/asr/presets': () => PRESETS.map((p) => (
+        p.name === 'kana-whisper'
+          ? { ...p, downloaded: presetDownloaded, manual_dir: 'C:\\MiliKara\\models\\asr\\kana-whisper', models_dir: 'C:\\MiliKara\\models\\asr' }
+          : p
+      )),
+      'PUT /api/settings': () => SETTINGS,
+      'POST /api/asr/download': () => ({
+        id: 'jdl',
+        kind: 'asr-download',
+        project_id: null,
+        status: 'failed',
+        progress: 0.1,
+        message: '失败',
+        error: '连接超时',
+        created: 'z',
+        finished: 'z2',
+        output: null,
+      }),
+      'POST /api/asr/local/pick': () => ({ cancelled: false, path: 'D:\\USB\\whisper-small' }),
+      'POST /api/asr/local/inspect': () => ({
+        valid: true,
+        preset: 'kana-whisper',
+        detected_preset: 'kana-whisper',
+        resolved_path: 'D:\\USB\\whisper-small',
+        file_count: 4,
+        total_bytes: 500_000_000,
+        warnings: ['检测到其他规格的 Whisper 模型（非原版 sbintuitions/kana-whisper），仍允许导入使用，但日语假名直出准确率可能有所差异。'],
+        error: null,
+      }),
+      'POST /api/asr/local/import': () => {
+        presetDownloaded = true;
+        return {
+          id: 'jimp',
+          kind: 'asr-import',
+          project_id: null,
+          status: 'succeeded',
+          progress: 1.0,
+          message: '本地模型导入完成',
+          error: null,
+          created: 'z',
+          finished: 'z2',
+          output: { preset: 'kana-whisper', mode: 'copy', warnings: ['检测到其他规格的 Whisper 模型'] },
+        };
+      },
+    });
+
+    renderUI(<AudioReadingsDialog projectId="p4" onClose={() => undefined} />);
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '语音识别模型' }), 'kana-whisper');
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '模型下载源' }), 'hf-mirror');
+    await userEvent.click(screen.getByRole('button', { name: '下载模型' }));
+
+    await waitFor(() => expect(api.find('POST', '/api/asr/download')).toHaveLength(1));
+    expect(api.find('POST', '/api/asr/download')[0].body).toMatchObject({ preset: 'kana-whisper', source: 'hf-mirror' });
+    expect(await screen.findByText('模型下载失败')).toBeInTheDocument();
+    expect(screen.getByText(/C:\\MiliKara\\models\\asr\\kana-whisper/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: /选择本地模型文件夹/ }));
+    expect(await screen.findByText('模型校验通过')).toBeInTheDocument();
+    expect(screen.getByText(/检测到其他规格的 Whisper 模型/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: '确认导入' }));
+    await waitFor(() => expect(api.find('POST', '/api/asr/local/import')).toHaveLength(1));
+    expect(api.find('POST', '/api/asr/local/import')[0].body).toMatchObject({
+      preset: 'kana-whisper',
+      path: 'D:\\USB\\whisper-small',
+      mode: 'copy',
+    });
+    expect(await screen.findByText('已离线就绪')).toBeInTheDocument();
+  });
+
+  it('retries transient poll errors, re-attaches to live jobs on remount, and guards stale inspect races', async () => {
+    seed();
+    let getJobCalls = 0;
+    let resolveSlowInspect!: (v: unknown) => void;
+    const slowInspectPromise = new Promise((res) => { resolveSlowInspect = res; });
+
+    mockApi({
+      'GET /api/asr/presets': () => PRESETS,
+      'GET /api/asr/jobs': () => [{
+        id: 'jdl_live',
+        kind: 'asr-download',
+        project_id: null,
+        status: 'running',
+        progress: 0.4,
+        message: '正在从 HF-Mirror 下载…',
+        error: null,
+        created: 'z',
+        finished: null,
+        output: null,
+        meta: { preset: 'kana-whisper' },
+      }],
+      'GET /api/jobs/jdl_live': () => {
+        getJobCalls += 1;
+        if (getJobCalls === 1) throw new Error('temporary network blip');
+        return {
+          id: 'jdl_live',
+          kind: 'asr-download',
+          project_id: null,
+          status: 'succeeded',
+          progress: 1.0,
+          message: '下载完成',
+          error: null,
+          created: 'z',
+          finished: 'z2',
+          output: { preset: 'kana-whisper', downloaded: true },
+          meta: { preset: 'kana-whisper' },
+        };
+      },
+      'POST /api/asr/local/inspect': (c) => {
+        if (c.body?.preset === 'kana-whisper') return slowInspectPromise;
+        return {
+          valid: true,
+          preset: c.body?.preset,
+          detected_preset: c.body?.preset,
+          resolved_path: c.body?.path,
+          file_count: 3,
+          total_bytes: 1000,
+          warnings: [],
+          error: null,
+        };
+      },
+    });
+
+    const view1 = renderUI(<AudioReadingsDialog projectId="p_race" onClose={() => undefined} />);
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '语音识别模型' }), 'kana-whisper');
+
+    // Re-attached live download should finish after transient poll error retry (toast shown)
+    expect(await screen.findByText(/正在从 HF-Mirror 下载/)).toBeInTheDocument();
+    await waitFor(() => expect(getJobCalls).toBeGreaterThanOrEqual(2), { timeout: 3000 });
+    await waitFor(() => expect(useApp.getState().toasts.some((t) => t.title.includes('已下载'))).toBe(true), { timeout: 3000 });
+
+    // Trigger slow inspect on kana-whisper, then edit path -> clears inspect, and switch preset -> ignores stale kana-whisper response
+    await userEvent.click(screen.getByRole('button', { name: /选择本地文件夹导入/ }));
+    const pathInput = screen.getByLabelText('本地模型文件夹路径');
+    await userEvent.type(pathInput, '/tmp/kana-dir');
+    await userEvent.click(screen.getByRole('button', { name: '校验目录' }));
+
+    // Edit path immediately clears / invalidates stale inspect result & switches preset
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: '语音识别模型' }), 'qwen3-asr');
+    resolveSlowInspect({
+      valid: true,
+      preset: 'kana-whisper',
+      detected_preset: 'kana-whisper',
+      resolved_path: '/tmp/kana-dir',
+      file_count: 5,
+      total_bytes: 100,
+      warnings: [],
+      error: null,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(screen.queryByText('模型校验通过')).not.toBeInTheDocument();
+
+    // Now inspect valid path on qwen3-asr, then edit path -> result disappears
+    await userEvent.clear(screen.getByLabelText('本地模型文件夹路径'));
+    await userEvent.type(screen.getByLabelText('本地模型文件夹路径'), '/tmp/q3-dir');
+    await userEvent.click(screen.getByRole('button', { name: '校验目录' }));
+    expect(await screen.findByText('模型校验通过')).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText('本地模型文件夹路径'), '-edited');
+    expect(screen.queryByText('模型校验通过')).not.toBeInTheDocument();
+    view1.unmount();
+
+    // SimpleSettings source change sends partial patch without overwriting asr_local_paths
+    const settingsWithPreset = structuredClone(SETTINGS);
+    settingsWithPreset.simple.asr_preset = 'kana-whisper';
+    seed(settingsWithPreset);
+    const api2 = mockApi({
+      'GET /api/asr/presets': () => PRESETS,
+      'GET /api/asr/jobs': () => [],
+      'PUT /api/settings': () => settingsWithPreset,
+    });
+    renderUI(<SimpleSettings />);
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '模型下载源' }), 'hf-mirror');
+    await waitFor(() => expect(api2.find('PUT', '/api/settings')).toHaveLength(1));
+    expect(api2.find('PUT', '/api/settings')[0].body.simple).toEqual({ asr_download_source: 'hf-mirror' });
   });
 });

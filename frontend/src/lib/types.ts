@@ -483,8 +483,11 @@ export interface Job {
   created: string;
   finished: string | null;
   output: any;
+  meta?: Record<string, any> | null;
   label?: string;
 }
+
+export type AsrDownloadSource = 'auto' | 'hf-mirror' | 'huggingface' | 'custom';
 
 export interface AsrPresetInfo {
   name: string;
@@ -497,7 +500,22 @@ export interface AsrPresetInfo {
   requires_download: boolean;
   downloaded: boolean;
   local_path: string | null;
+  models_dir?: string;
+  manual_dir?: string;
+  linked_path?: string | null;
+  source_kind?: 'bundled' | 'local' | 'linked' | 'linked_missing' | 'hf_cache' | 'modelscope_cache' | null;
   notes: string;
+}
+
+export interface AsrLocalInspectResult {
+  valid: boolean;
+  preset: string;
+  detected_preset: string | null;
+  resolved_path: string | null;
+  file_count: number;
+  total_bytes: number;
+  warnings: string[];
+  error: string | null;
 }
 
 export interface AudioSegmentMeta {
@@ -620,6 +638,7 @@ export interface AppSettings {
     default_mode: Mode; separate: boolean; separation_preset: string;
     separation_device: 'auto' | 'cpu';
     audio_readings?: boolean; asr_preset?: string; asr_device?: 'auto' | 'cpu';
+    asr_download_source?: AsrDownloadSource; asr_custom_endpoint?: string; asr_local_paths?: Record<string, string>;
     karaoke: KaraokeStyle; auto_export: boolean;
     /** LRC offset of new tasks: mark the first line by hand, or detect it after separation */
     calibration: 'manual' | 'auto';

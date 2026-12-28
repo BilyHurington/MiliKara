@@ -1,6 +1,8 @@
 import builtins
 import json
+import logging
 import os
+import types
 
 import numpy as np
 import pytest
@@ -255,3 +257,300 @@ def test_backend_info_names_the_device_without_loading_the_model():
     b = MMSJapaneseBackend(device="cpu")
     assert b.info().extra["device"] == "cpu" and b._entry is None  # recorded in results, nothing loaded
     assert MMSJapaneseBackend(device="auto").info().extra["device"] in ("cpu", "mps", "cuda")
+
+
+def test_alignment_model_loads_local_snapshot_without_the_hub(tmp_path, monkeypatch, caplog):
+    from kara_align.align.backends import wav2vec2_ctc as W
+
+    snap = tmp_path / "local-model"
+    snap.mkdir()
+    (snap / "config.json").write_text("{}")
+    (snap / "vocab.json").write_text('{"<pad>": 0}')
+    (snap / "model.safetensors").write_bytes(b"w")
+
+    calls = []
+
+    class _Model:
+        config = types.SimpleNamespace(conv_kernel=[3], conv_stride=[2], vocab_size=4, pad_token_id=0)
+
+        def eval(self):
+            return self
+
+        def to(self, device):
+            return self
+
+    class _Tok:
+        pad_token_id = 0
+        all_special_tokens = ["[PAD]"]
+        word_delimiter_token = "|"
+
+        def get_vocab(self):
+            return {"<pad>": 0}
+
+    class _Fe:
+        sampling_rate = 16000
+        do_normalize = True
+
+    def _from_pretrained(source, **kw):
+        calls.append((source, kw))
+        return _Model()
+
+    def _tok_from_pretrained(source, **kw):
+        calls.append((source, kw))
+        return _Tok()
+
+    def _fe_from_pretrained(source, **kw):
+        calls.append((source, kw))
+        return _Fe()
+
+    fake_transformers = types.SimpleNamespace(
+        Wav2Vec2ForCTC=types.SimpleNamespace(from_pretrained=_from_pretrained),
+        AutoTokenizer=types.SimpleNamespace(from_pretrained=_tok_from_pretrained),
+        AutoFeatureExtractor=types.SimpleNamespace(from_pretrained=_fe_from_pretrained),
+    )
+    monkeypatch.setattr(W, "_import_ml", lambda: (object(), fake_transformers))
+    W._MODEL_CACHE.pop((str(snap), None, "cpu"), None)
+    try:
+        entry = W.load_model(str(snap), None, "cpu")
+    finally:
+        W._MODEL_CACHE.pop((str(snap), None, "cpu"), None)
+
+    assert entry["sample_rate"] == 16000
+    assert calls == [(str(snap), {"local_files_only": True})] * 3
+
+    # Feature-extractor fallback logs a warning and uses safe defaults
+    def _fe_fail(source, **kw):
+        raise FileNotFoundError("no preprocessor_config.json")
+
+    fake_transformers_no_fe = types.SimpleNamespace(
+        Wav2Vec2ForCTC=types.SimpleNamespace(from_pretrained=_from_pretrained),
+        AutoTokenizer=types.SimpleNamespace(from_pretrained=_tok_from_pretrained),
+        AutoFeatureExtractor=types.SimpleNamespace(from_pretrained=_fe_fail),
+    )
+    monkeypatch.setattr(W, "_import_ml", lambda: (object(), fake_transformers_no_fe))
+    W._MODEL_CACHE.pop((str(snap), None, "cpu"), None)
+    try:
+        with caplog.at_level(logging.WARNING, logger=W.__name__):
+            entry2 = W.load_model(str(snap), None, "cpu")
+        assert entry2["sample_rate"] == 16000 and entry2["do_normalize"] is True
+        assert any("AutoFeatureExtractor load failed" in r.message for r in caplog.records)
+    finally:
+        W._MODEL_CACHE.pop((str(snap), None, "cpu"), None)
+
+    # Configured model_id + revision remain in info() and emission cache keys when loaded from Hub snapshot
+    cache_root = tmp_path / "models"
+    hub_snap = cache_root / "alignment" / "models--org--m" / "snapshots" / "rev123"
+    hub_snap.mkdir(parents=True)
+    (hub_snap / "config.json").write_text("{}")
+    (hub_snap / "vocab.json").write_text('{"<pad>": 0}')
+    (hub_snap / "model.safetensors").write_bytes(b"w")
+    monkeypatch.setenv("KARA_ALIGN_MODELS", str(cache_root))
+    monkeypatch.setattr(W, "_import_ml", lambda: (object(), fake_transformers))
+    calls.clear()
+    W._MODEL_CACHE.pop(("org/m", "rev123", "cpu"), None)
+    try:
+        be = W.Wav2Vec2CTCBackend(model_id="org/m", revision="rev123", device="cpu")
+        assert be.sample_rate == 16000
+        assert calls == [(str(hub_snap), {"local_files_only": True})] * 3
+        info = be.info()
+        assert info.model_id == "org/m" and info.model_revision == "rev123"
+        # Compare local snapshot load vs Hub fallback load: info() and emission cache key must be identical
+        monkeypatch.setattr(W, "_local_snapshot_path", lambda *a: None)
+        monkeypatch.setattr(W, "_download_hub_snapshot", lambda *a: None)
+        W._MODEL_CACHE.pop(("org/m", "rev123", "cpu"), None)
+        be_hub = W.Wav2Vec2CTCBackend(model_id="org/m", revision="rev123", device="cpu")
+        be_hub.sample_rate
+        info_hub = be_hub.info()
+        assert info == info_hub
+        assert emission_cache_key("sha", "vocals", 0, info, 20.0, 3.0, "resample_poly->16000") == emission_cache_key(
+            "sha", "vocals", 0, info_hub, 20.0, 3.0, "resample_poly->16000"
+        )
+    finally:
+        W._MODEL_CACHE.pop(("org/m", "rev123", "cpu"), None)
+
+
+def test_local_snapshot_path_requires_complete_weights_and_tokenizer(tmp_path):
+    from kara_align.align.backends import wav2vec2_ctc as W
+
+    cache = tmp_path / "alignment"
+    snap = cache / "models--org--m" / "snapshots" / "rev"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}")
+    (snap / "vocab.json").write_text('{"<pad>": 0}')
+    (snap / "model.safetensors").write_bytes(b"w")
+    assert W._local_snapshot_path("org/m", "rev", str(cache)) == str(snap)
+
+    # Missing vocab.json/tokenizer.json (even with tokenizer_config.json present) must fall back to Hub
+    (snap / "vocab.json").unlink()
+    (snap / "tokenizer_config.json").write_text("{}")
+    assert W._local_snapshot_path("org/m", "rev", str(cache)) is None
+
+    # tokenizer.json also satisfies tokenizer completeness
+    (snap / "tokenizer.json").write_text("{}")
+    assert W._local_snapshot_path("org/m", "rev", str(cache)) == str(snap)
+
+    # Sharded weights must verify all shards exist
+    (snap / "model.safetensors").unlink()
+    (snap / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "s1.safetensors", "b": "s2.safetensors"}}))
+    (snap / "s1.safetensors").write_bytes(b"1")
+    assert W._local_snapshot_path("org/m", "rev", str(cache)) is None
+    (snap / "s2.safetensors").write_bytes(b"2")
+    assert W._local_snapshot_path("org/m", "rev", str(cache)) == str(snap)
+
+    # fetch_models.py dereferenced layout (no blobs/, no refs/) still resolves pinned revision
+    fetch_cache = tmp_path / "fetch_models_layout" / "alignment"
+    fetch_snap = fetch_cache / f"models--{W.DEFAULT_MODEL_ID.replace('/', '--')}" / "snapshots" / W.DEFAULT_REVISION
+    fetch_snap.mkdir(parents=True)
+    (fetch_snap / "config.json").write_text("{}")
+    (fetch_snap / "vocab.json").write_text('{"<pad>": 0}')
+    (fetch_snap / "model.safetensors").write_bytes(b"w")
+    assert W._local_snapshot_path(W.DEFAULT_MODEL_ID, W.DEFAULT_REVISION, str(fetch_cache)) == str(fetch_snap)
+
+
+def test_emissions_mps_fallback_respects_cancel(monkeypatch):
+    from kara_align.align.backends import wav2vec2_ctc as W
+
+    tok = CancelToken()
+    load_calls = []
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def unsqueeze(self, _d):
+            return self
+
+        def to(self, _dev):
+            return self
+
+    class _FakeModel:
+        def __call__(self, _inp):
+            tok.cancel()
+            raise RuntimeError("mps op unsupported")
+
+    class _CM:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *a):
+            return False
+
+    fake_torch = types.SimpleNamespace(
+        inference_mode=lambda: _CM(),
+        from_numpy=lambda arr: _FakeTensor(arr),
+    )
+    monkeypatch.setattr(W, "_import_ml", lambda: (fake_torch, object()))
+    monkeypatch.setattr(W, "load_model", lambda *a: load_calls.append(a) or {})
+
+    be = W.MMSJapaneseBackend(device="mps")
+    be.device = "mps"
+    be._entry = {
+        "model": _FakeModel(),
+        "vocab": {"<pad>": 0},
+        "blank_id": 0,
+        "word_delimiter": "|",
+        "special": {"[PAD]"},
+        "sample_rate": 16000,
+        "do_normalize": False,
+        "kernels": [10],
+        "strides": [2],
+        "vocab_size": 4,
+    }
+
+    with pytest.raises(Cancelled):
+        be.emissions(np.zeros(3200, dtype=np.float32), cancel=tok)
+    assert load_calls == []
+
+
+def test_wav2vec2_fast_path_respects_hf_endpoint_offline_and_shard_safety(tmp_path, monkeypatch):
+    from pathlib import Path
+    from kara_align import settings as app_settings
+    from kara_align.align.backends import wav2vec2_ctc as W
+    from kara_align.reading import hf_sources
+
+    # 1. Shard path traversal rejected in _local_snapshot_path
+    cache = tmp_path / "alignment"
+    trav = cache / "models--org--trav" / "snapshots" / "rev"
+    trav.mkdir(parents=True)
+    (trav / "config.json").write_text("{}")
+    (trav / "vocab.json").write_text('{"<pad>": 0}')
+    (trav / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "../escape.safetensors"}}))
+    assert W._local_snapshot_path("org/trav", "rev", str(cache)) is None
+
+    # 2. Setting HF_ENDPOINT still uses _download_hub_snapshot fast path & passes token=False for mirrors
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("KARA_ALIGN_MODELS", str(tmp_path / "models"))
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.example")
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
+
+    resolve_calls = []
+    snap_calls = []
+
+    def fake_resolve(source, model_id, *, custom_endpoint="", timeout=4.5, **_kw):
+        resolve_calls.append((source, custom_endpoint))
+        return [("custom", custom_endpoint or "https://hf-mirror.example")], []
+
+    def fake_snap(**kw):
+        snap_calls.append((kw.get("endpoint"), kw.get("token"), os.environ.get("HF_HUB_DISABLE_XET")))
+        s = Path(kw["cache_dir"]) / ("models--" + kw["repo_id"].replace("/", "--")) / "snapshots" / (kw["revision"] or "main")
+        s.mkdir(parents=True, exist_ok=True)
+        (s / "config.json").write_text("{}")
+        (s / "vocab.json").write_text('{"<pad>": 0}')
+        (s / "model.safetensors").write_bytes(b"w")
+        return str(s)
+
+    monkeypatch.setattr(hf_sources, "resolve_endpoints", fake_resolve)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_snap)
+
+    out_snap = W._download_hub_snapshot("org/fast", "rev1", str(tmp_path / "dl_cache"))
+    assert out_snap is not None
+    assert resolve_calls == [("custom", "https://hf-mirror.example")]
+    assert snap_calls == [("https://hf-mirror.example", False, "1")]
+
+    # 3. Custom with empty endpoint in settings falls back to auto instead of crashing
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    app_settings.update({"simple": {"asr_download_source": "custom", "asr_custom_endpoint": ""}})
+    resolve_calls.clear()
+    monkeypatch.setattr(
+        hf_sources,
+        "resolve_endpoints",
+        lambda source, mid, custom_endpoint="", timeout=4.5, **_kw: resolve_calls.append((source, custom_endpoint))
+        or ([("hf-mirror", "https://hf-mirror.com")], []),
+    )
+    W._download_hub_snapshot("org/empty_custom", "rev2", str(tmp_path / "dl_cache2"))
+    assert resolve_calls == [("auto", "")]
+
+    # 4. HF_HUB_OFFLINE=1 skips _download_hub_snapshot entirely (zero Hub download calls)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(W, "_local_snapshot_path", lambda *a: None)
+    monkeypatch.setattr(W, "_download_hub_snapshot", lambda *a: (_ for _ in ()).throw(AssertionError("should not download offline")))
+
+    class _Model:
+        config = types.SimpleNamespace(conv_kernel=[3], conv_stride=[2], vocab_size=4, pad_token_id=0)
+
+        def eval(self):
+            return self
+
+        def to(self, _d):
+            return self
+
+    class _Tok:
+        pad_token_id = 0
+        all_special_tokens = ["[PAD]"]
+        word_delimiter_token = "|"
+
+        def get_vocab(self):
+            return {"<pad>": 0}
+
+    fake_tf = types.SimpleNamespace(
+        Wav2Vec2ForCTC=types.SimpleNamespace(from_pretrained=lambda *a, **kw: _Model()),
+        AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda *a, **kw: _Tok()),
+        AutoFeatureExtractor=types.SimpleNamespace(from_pretrained=lambda *a, **kw: types.SimpleNamespace(sampling_rate=16000, do_normalize=True)),
+    )
+    monkeypatch.setattr(W, "_import_ml", lambda: (object(), fake_tf))
+    W._MODEL_CACHE.pop(("org/offline", None, "cpu"), None)
+    try:
+        W.load_model("org/offline", None, "cpu")
+    finally:
+        W._MODEL_CACHE.pop(("org/offline", None, "cpu"), None)
