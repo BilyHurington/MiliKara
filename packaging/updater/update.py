@@ -37,7 +37,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
-UPDATER_VERSION = 1
+UPDATER_VERSION = 2
 REPO = "BilyHurington/MiliKara"
 RELEASES = f"https://github.com/{REPO}/releases"
 USER_AGENT = f"MiliKara-updater/{UPDATER_VERSION}"
@@ -169,14 +169,13 @@ def vkey(v: str) -> tuple:
 
 def unmet_requirements(wheel: Path) -> list[str]:
     """The new program's dependencies this Python does not have (a version that does not fit, or none).
-    Checked with ``packaging`` when available; without it nothing is reported here (the start check
-    after installing still catches a missing one)."""
+    Decline an incremental upgrade if this runtime cannot verify the dependencies."""
     try:
         from importlib import metadata
 
         from packaging.requirements import Requirement
-    except Exception:
-        return []
+    except ImportError as exc:
+        raise UpdateError("无法检查依赖，请下载完整离线包。") from exc
     with zipfile.ZipFile(wheel) as z:
         meta = next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
         lines = z.read(meta).decode("utf-8").splitlines()
@@ -186,8 +185,8 @@ def unmet_requirements(wheel: Path) -> list[str]:
             continue
         try:
             req = Requirement(ln.split(":", 1)[1].strip())
-        except Exception:
-            continue
+        except ValueError as exc:
+            raise UpdateError("无法识别依赖声明，请下载完整离线包。") from exc
         if req.marker is not None and not any(req.marker.evaluate({"extra": e}) for e in ("", "ml", "separation", "yue", "fa")):
             continue  # dev tools, or not for this system
         try:

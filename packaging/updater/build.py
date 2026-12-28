@@ -19,6 +19,9 @@ a cmd line (Python skips it with -x) on Windows, an sh line inside a Python stri
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
+import io
 import hashlib
 import json
 import os
@@ -109,6 +112,42 @@ def build_wheel(out: Path) -> Path:
     return next(out.glob("*.whl"))
 
 
+def portable_wheel(wheel: Path, dest: Path) -> Path:
+    """Teach the v1 offline updater about portable-only extras without changing pip installs.
+
+    v1 reads only the base, ml and separation markers. It never self-updates
+    for a local zip. In this private copy of the wheel, let the same language
+    dependencies apply to ml too. Keep any platform predicates intact.
+    """
+    marker = re.compile(r"""\bextra\s*==\s*(['"])(yue|fa)\1""")
+    with zipfile.ZipFile(wheel) as src:
+        meta = next(n for n in src.namelist() if n.endswith(".dist-info/METADATA"))
+        lines = src.read(meta).decode("utf-8").splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            if not line.strip():
+                break
+            if line.startswith("Requires-Dist:"):
+                lines[i] = marker.sub(lambda m: f'({m.group()} or extra == "ml")', line)
+        data = "".join(lines).encode("utf-8")
+        if data == src.read(meta):
+            return wheel
+        rec = meta.removesuffix("METADATA") + "RECORD"
+        rows = list(csv.reader(io.StringIO(src.read(rec).decode("utf-8"))))
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        record = io.StringIO()
+        writer = csv.writer(record, lineterminator="\n")
+        for row in rows:
+            writer.writerow([meta, "sha256=" + digest, len(data)] if row[0] == meta else row)
+        replacements = {meta: data, rec: record.getvalue().encode("utf-8")}
+        dest.mkdir(parents=True, exist_ok=True)
+        out = dest / wheel.name
+        with zipfile.ZipFile(out, "w") as dst:
+            for entry in src.infolist():
+                name = entry.filename
+                dst.writestr(entry, replacements[name] if name in replacements else src.read(entry))
+        return out
+
+
 def cmd_release(a: argparse.Namespace) -> None:
     import notes
 
@@ -120,6 +159,7 @@ def cmd_release(a: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmpd = Path(tmp)
         wheel = next(Path(a.wheel).glob("*.whl")) if a.wheel else build_wheel(tmpd / "wheel")
+        wheel = portable_wheel(wheel, tmpd / "portable")
         # fonts
         fonts_dir = Path(a.fonts) if a.fonts else tmpd / "fonts"
         if not a.fonts:

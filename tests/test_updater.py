@@ -28,6 +28,8 @@ def make_wheel(d: Path, version: str, requires=("numpy>=1",)) -> Path:
         z.writestr("kara_align/__init__.py", f'__version__ = "{version}"\n')
         meta = ["Name: milikara", f"Version: {version}", "Provides-Extra: ml"] + [f"Requires-Dist: {r}" for r in requires]
         z.writestr(f"milikara-{version}.dist-info/METADATA", "\n".join(meta) + "\n")
+        z.writestr(f"milikara-{version}.dist-info/RECORD",
+                   f"milikara-{version}.dist-info/METADATA,,\nmilikara-{version}.dist-info/RECORD,,\n")
     return whl
 
 
@@ -196,7 +198,8 @@ def test_the_updater_updates_itself(tmp_path, monkeypatch):
     base = make_release(tmp_path, "1.1.0", updater_version=update.UPDATER_VERSION + 1)
     # the release's updater file says it is newer
     rel = base / "download" / "v1.1.0"
-    newer = build.make_updater("macos").replace(b"UPDATER_VERSION = 1", f"UPDATER_VERSION = {update.UPDATER_VERSION + 1}".encode())
+    newer = build.make_updater("macos").replace(f"UPDATER_VERSION = {update.UPDATER_VERSION}".encode(),
+                                                 f"UPDATER_VERSION = {update.UPDATER_VERSION + 1}".encode())
     with zipfile.ZipFile(rel / "MiliKara-updater-macos.zip", "w") as z:
         z.writestr("更新.command", newer)
     m = json.loads((base / "latest/download/manifest.json").read_text())
@@ -231,3 +234,35 @@ def test_the_app_knows_its_portable_folder_and_asks_only_when_allowed(tmp_path, 
     monkeypatch.setattr(updates, "_fetch", lambda: (_ for _ in ()).throw(AssertionError("asked GitHub")))
     assert c.get("/api/update").json() == {"enabled": False, "current": updates.__version__}
     assert c.get("/api/settings").json()["check_updates"] is False
+
+
+def test_language_extras_reach_v1_offline_before_any_replacement(tmp_path, monkeypatch, started):
+    import base64
+    import hashlib
+    from packaging.requirements import Requirement
+
+    root = old_folder(tmp_path)
+    reqs = ("missing-jyutping>=1; extra == 'yue'", 'missing-onnx>=1; extra == "fa"',
+            'skip-platform; sys_platform == "other" and extra=="fa"', 'skip-dev; extra == "dev"')
+    rel = make_release(tmp_path, "1.4.0", requires=reqs) / "download" / "v1.4.0"
+    app = shutil.copy(next(rel.glob("MiliKara-*-app.zip")), root)
+    with zipfile.ZipFile(app) as z:
+        assert json.loads(z.read("manifest.json"))["updater"]["version"] >= 2
+        whl = Path(z.extract(next(n for n in z.namelist() if n.endswith(".whl")), tmp_path))
+    with zipfile.ZipFile(whl) as z:
+        meta = next(n for n in z.namelist() if n.endswith("/METADATA"))
+        data = z.read(meta)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        assert f"{meta},sha256={digest},{len(data)}" in z.read(meta.replace("METADATA", "RECORD")).decode()
+    # v1 cannot self-update when given a local archive.
+    visible = []
+    for line in data.decode().splitlines():
+        if line.startswith("Requires-Dist:"):
+            req = Requirement(line.partition(":")[2].strip())
+            if any(req.marker.evaluate({"extra": e}) for e in ("", "ml", "separation")):
+                visible.append(req.name)
+    assert visible == ["missing-jyutping", "missing-onnx"]
+    before = snapshot(root)
+    with pytest.raises(update.UpdateError, match="完整离线包"):
+        run(root, None, monkeypatch=monkeypatch)
+    assert snapshot(root) == before and not started
