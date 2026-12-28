@@ -20,8 +20,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable, Optional, Sequence
 
 from ..models import FMT_READING_PATCH, AiRoundtrip, Line, LyricsDoc, ReadingSource, Segment, stable_hash
-from .japanese import has_latin, is_kana, is_kana_text, keeps_katakana, letter_name, split_morae, to_hiragana, to_katakana
-from .prepare import _assign_surfaces, units_from_spec
+from .japanese import has_latin, is_kana, is_kana_text, is_kanji, keeps_katakana, letter_name, split_morae, to_hiragana, to_katakana
+from .prepare import _assign_surfaces, detect_lang, units_from_spec
 
 MAX_REPLY_CHARS = 2_000_000
 PATCH_VERSION = 1
@@ -36,7 +36,7 @@ _OMISSION_RE = re.compile(r"^\s*[\(（\[]?\s*(同上|同前|略|repeat|x\s*\d+|�
 
 
 def line_reading_hash(line: Line) -> str:
-    return stable_hash([line.text, [(s.surface, s.reading, [u.reading for u in s.units], s.confirmed)
+    return stable_hash([line.text, [(s.surface, s.lang, s.reading, [u.reading for u in s.units], s.confirmed)
                                     for s in line.segments]])
 
 
@@ -63,10 +63,10 @@ def _is_locked(seg: Segment) -> bool:
     return seg.confirmed or seg.reading_source == "manual"
 
 
-def _line_payload(line: Line, heard_kana: Optional[str] = None) -> dict[str, Any]:
+def _line_payload(line: Line, lang: str, heard_kana: Optional[str] = None) -> dict[str, Any]:
     segs = []
     for s in line.segments:
-        item: dict[str, Any] = {"surface": s.surface}
+        item: dict[str, Any] = {"surface": s.surface, "lang": s.lang}
         if s.reading:
             kata = s.katakana and s.lang == "ja"
             item["reading"] = to_katakana(s.reading) if kata else s.reading
@@ -78,13 +78,13 @@ def _line_payload(line: Line, heard_kana: Optional[str] = None) -> dict[str, Any
         if s.uncertain:
             item["uncertain"] = True
         segs.append(item)
-    out: dict[str, Any] = {"id": line.id, "text": line.text, "current_segments": segs}
+    out: dict[str, Any] = {"id": line.id, "text": line.text, "lang": detect_lang(line.text, lang), "current_segments": segs}
     if heard_kana:
         out["heard_kana"] = heard_kana
     return out
 
 
-def build_prompt(doc: LyricsDoc, line_ids: Optional[Sequence[str]] = None, lang: str = "ja",
+def build_prompt(doc: LyricsDoc, line_ids: Optional[Sequence[str]] = None, lang: Optional[str] = None,
                  lang_hint: str = "", heard_by_line: Optional[dict[str, str]] = None) -> PromptBundle:
     if line_ids is None:
         lines = doc.sung_lines()
@@ -94,7 +94,9 @@ def build_prompt(doc: LyricsDoc, line_ids: Optional[Sequence[str]] = None, lang:
     ids = [ln.id for ln in lines]
     snap = snapshot_id_for(doc, ids)
     heard_map = heard_by_line or {}
-    payload = [_line_payload(ln, heard_map.get(ln.id)) for ln in lines]
+    lang = lang or doc.language
+    payload = [_line_payload(ln, lang, heard_map.get(ln.id)) for ln in lines]
+    languages = {lang, *(row["lang"] for row in payload), *(s.lang for ln in lines for s in ln.segments)}
     example = {
         "format": FMT_READING_PATCH,
         "version": PATCH_VERSION,
@@ -108,45 +110,59 @@ def build_prompt(doc: LyricsDoc, line_ids: Optional[Sequence[str]] = None, lang:
             ],
         }],
     }
-    lang_note = {
-        "ja": "歌词为日语。reading 一般使用平假名（外来语也写平假名），units 按拍（mora）切分：拗音（きゃ）合为一拍，促音っ、拨音ん、长音ー各自单独一拍。",
-        "zh": "歌词为中文。reading 使用不带声调的拼音，每个汉字一个 unit。",
-        "yue": "歌词为粤语（Cantonese）。reading 使用不带声调的粤拼（Jyutping，如 我＝ngo、香＝hoeng、咗＝zo），"
+    if lang in ("zh", "yue"):
+        sample = [("我", "ngo"), ("哋", "dei")] if lang == "yue" else [("我", "wo"), ("们", "men")]
+        example["lines"][0]["segments"] = [
+            {"surface": ch, "reading": syllable, "units": [syllable]} for ch, syllable in sample
+        ]
+    notes = {
+        "ja": "日语片段（ja）：reading 一般使用平假名（外来语也写平假名），units 按拍（mora）切分：拗音（きゃ）合为一拍，促音っ、拨音ん、长音ー各自单独一拍。",
+        "zh": "普通话片段（zh）：reading 使用不带声调的拼音，每个汉字一个 unit。",
+        "yue": "粤语片段（yue，Cantonese）：reading 使用不带声调的粤拼（Jyutping，如 我＝ngo、香＝hoeng、咗＝zo），"
                "每个汉字一个 unit；粤语的口语字（唔、係、嘅、咗、喺…）按粤语读音注音，不要按普通话读。",
-        "en": "Lyrics are English. reading is the lowercase word, one unit per word.",
-    }.get(lang, "")
+        "en": "English segments (en): reading is the lowercase word, one unit per word.",
+    }
+    lang_note = "\n".join(note for key, note in notes.items() if key in languages)
     if lang_hint.strip():
         lang_note += f"\n用户补充说明（优先遵守）：{lang_hint.strip()}"
     rules = [
         "原样保留每行的 id、text 和行的顺序；不得增删、合并、拆分或改写任何歌词行。",
         "每行所有 segments 的 surface 按顺序拼接后必须与该行 text 完全一致（包括标点和空格）。",
-        "segments 按词切分：汉字词连同它的送假名是一个 segment（好き、始まり、震える、聞いた，不要切成 好／き…），"
-        "助词单独成段（に、を、は）；熟字训、当て字等只能整体读的词作为一个 segment（真新＝まっさら，不要拆成 真／新）。"
-        "current_segments 的切分只是程序给的参考，可以合并或重新切分（locked 片段除外）。",
-        "reading 写实际发音（助词は读作わ时写わ，へ读作え时写え），units 拼接后必须等于 reading。",
-        "逐个念出的拉丁字母（如 R O M A N T I C）：每个字母单独一个 segment，reading 写字母名的读法"
-        "（R＝あーる、M＝えむ、C＝しー、W＝だぶりゅー），整个字母只算一个 unit（units 为 [\"あーる\"]），不要按拍拆开。"
-        "日语歌词里的英文或西文单词按歌里实际的唱法写成假名（now＝なう、friends＝ふれんず；非英语或片假名唱法可写片假名，"
-        "如 Magica＝マジカ、étoile＝エトワール），units 照常按拍切分。",
-        "歌词本里给汉字另标了读法、并且用片假名写的（当て字，如 宿敵＝ライバル、敬意＝リスペクト、本気＝マジ），"
-        "reading 和 units 写成片假名，字幕上会照样用片假名显示；其他读音一律写平假名。",
-        "紧跟在词后面的括号（如「宿敵(ライバル)」）：先判断括号里是不是前面那个词的读音。是读音时，读音写在前面那个词上"
-        "（歌词本用片假名的照写片假名），括号连同里面的文字单独作为一个 segment，设 \"hidden\": true，不写 reading 和 units"
-        "（字幕里不显示，也不算演唱）；括号里是和声、另一句歌词或补充说明时照常注音，不要设 hidden。"
-        "括号里的读音即使是方言、琉球语（うちなーぐち）或其他非标准读法（如 くゎっちー、ちゅら），也必须原样采用，"
-        "不要改成标准日语发音，不要因读法少见而标 uncertain。",
-        "用阿拉伯数字写的数字也要注音，按歌里实际的唱法写成假名（24＝にじゅうよん 或 にじゅうよ，3＝さん，"
-        "英语唱法 1＝わん），units 按拍切分；current_segments 里数字的读音只是常见读法，不一定是歌里的唱法。",
+        "优先按 current_segments 中各片段的 lang 注音，未标注时按行的 lang。不要合并不同语言的词。",
+        "units 按实际发音顺序切分，拼接后必须等于 reading。拼音、粤拼用小写字母，不加空格或声调数字。",
+        "读音不确定时，uncertain 设为 true，并在 candidates 中给出同一语言的其他可能读音。",
+    ]
+    if "ja" in languages:
+        rules.extend([
+            "以下日语规则仅适用于日语片段。",
+            "segments 按词切分：汉字词连同它的送假名是一个 segment（好き、始まり、震える、聞いた，不要切成 好／き…），"
+            "助词单独成段（に、を、は）；熟字训、当て字等只能整体读的词作为一个 segment（真新＝まっさら，不要拆成 真／新）。"
+            "current_segments 的切分只是程序给的参考，可以合并或重新切分（locked 片段除外）。",
+            "reading 写实际发音（助词は读作わ时写わ，へ读作え时写え），units 拼接后必须等于 reading。",
+            "逐个念出的拉丁字母（如 R O M A N T I C）：每个字母单独一个 segment，reading 写字母名的读法"
+            "（R＝あーる、M＝えむ、C＝しー、W＝だぶりゅー），整个字母只算一个 unit（units 为 [\"あーる\"]），不要按拍拆开。"
+            "日语歌词里的英文或西文单词按歌里实际的唱法写成假名（now＝なう、friends＝ふれんず；非英语或片假名唱法可写片假名，"
+            "如 Magica＝マジカ、étoile＝エトワール），units 照常按拍切分。",
+            "歌词本里给汉字另标了读法、并且用片假名写的（当て字，如 宿敵＝ライバル、敬意＝リスペクト、本気＝マジ），"
+            "reading 和 units 写成片假名，字幕上会照样用片假名显示；其他读音一律写平假名。",
+            "紧跟在词后面的括号（如「宿敵(ライバル)」）：先判断括号里是不是前面那个词的读音。是读音时，读音写在前面那个词上"
+            "（歌词本用片假名的照写片假名），括号连同里面的文字单独作为一个 segment，设 \"hidden\": true，不写 reading 和 units"
+            "（字幕里不显示，也不算演唱）；括号里是和声、另一句歌词或补充说明时照常注音，不要设 hidden。"
+            "括号里的读音即使是方言、琉球语（うちなーぐち）或其他非标准读法（如 くゎっちー、ちゅら），也必须原样采用，"
+            "不要改成标准日语发音，不要因读法少见而标 uncertain。",
+            "用阿拉伯数字写的数字也要注音，按歌里实际的唱法写成假名（24＝にじゅうよん 或 にじゅうよ，3＝さん，"
+            "英语唱法 1＝わん），units 按拍切分；current_segments 里数字的读音只是常见读法，不一定是歌里的唱法。",
+            "不要为了表现拖长演唱而新增元音或长音（例如不要把「空」写成そおおら）。",
+            "日语不要输出罗马字或音素；模型用的拼写由程序按固定规则生成。",
+        ])
+    rules.extend([
         "卡拉OK字幕里一行放不下时需要折成两行：歌词行较长（约 18 个字以上）时，在最适合换行的位置（意思和节奏的停顿处），"
         "给从新一行开始的那个 segment 加上 \"wrap\": true（每行最多一处）；短的行不要加。",
         "重复的副歌也必须逐行完整输出，禁止用“同上”“略”“x2”等省略。",
         "不要输出任何时间、时间戳、偏移或时长字段；不要猜测时间。",
-        "不要为了表现拖长演唱而新增元音或长音（例如不要把「空」写成そおおら）。",
-        "不要输出罗马字或音素；模型用的拼写由程序按固定规则生成。",
-        "读音不确定时，uncertain 设为 true，并在 candidates 中给出其他可能读音（平假名）。",
         "标记为 locked 的片段是人工确认的读音，请原样照抄，不要修改。",
         "只返回一个 JSON 对象（可放在 ```json 代码块中），不要附加解释。",
-    ]
+    ])
     prompt = (
         "你是日语/中文歌词注音助手。请为下面的歌词逐行标注读音，并按指定 JSON 格式返回。\n"
         "You are a lyrics reading annotator. Annotate readings line by line and return JSON exactly in the format below.\n\n"
@@ -276,11 +292,20 @@ def _kana_reading_ok(surface: str, reading: str) -> Optional[str]:
     return None
 
 
-def _validate_segments(line: Line, raw_segs: Any, reasons: list[str], *, audio_preview: bool = False) -> list[dict]:
+def _romanized(value: str, lang: str) -> str:
+    return value.lower().replace("ü", "v") if lang == "zh" else value.lower()
+
+
+def _validate_segments(line: Line, raw_segs: Any, reasons: list[str], *,
+                       lang_hint: str, audio_preview: bool = False) -> list[dict]:
     if not isinstance(raw_segs, list) or not raw_segs:
         reasons.append("segments 缺失或不是数组")
         return []
     out = []
+    # Match by character offset, even if a reply has regrouped individual words.
+    line_lang = detect_lang(line.text, lang_hint)
+    char_langs = [seg.lang for seg in line.segments for _ in seg.surface]
+    pos = 0
     for i, rs in enumerate(raw_segs):
         if not isinstance(rs, dict):
             reasons.append(f"segment[{i}] 不是对象")
@@ -289,6 +314,8 @@ def _validate_segments(line: Line, raw_segs: Any, reasons: list[str], *, audio_p
         if not isinstance(surface, str):
             reasons.append(f"segment[{i}].surface 缺失")
             continue
+        langs = set(char_langs[pos:pos + len(surface)])
+        pos += len(surface)
         if audio_preview and "keep_id" in rs:
             cur = line.segments[i] if i < len(line.segments) else None
             if cur is None or cur.id != rs["keep_id"] or cur.surface != surface:
@@ -324,14 +351,31 @@ def _validate_segments(line: Line, raw_segs: Any, reasons: list[str], *, audio_p
             reasons.append(f"segment[{i}].candidates 必须是字符串数组")
             continue
         reading = (reading or "").strip()
-        has_jp = any(is_kana(c) or (0x3400 <= ord(c) <= 0x9FFF) for c in surface)
-        is_latin = has_latin(surface) and not has_jp
-        lang = "ja"
+        han_count = sum(is_kanji(c) for c in surface)
+        has_cjk = bool(han_count) or any(is_kana(c) for c in surface)
+        is_latin = has_latin(surface) and not has_cjk
+        if len(langs) > 1 and langs.intersection({"zh", "yue"}):
+            reasons.append(f"segment[{i}] 不可合并不同语言的片段（{surface}）")
+            continue
+        expected_lang = next(iter(langs), line_lang) if len(langs) <= 1 else line_lang
+        lang = expected_lang if expected_lang in ("zh", "yue") and not is_latin else "ja"
         katakana = False
         raw_reading = reading
         raw_units = list(units) if units is not None else None
         if reading:
-            if is_kana_text(reading):
+            if lang in ("zh", "yue"):
+                name = "拼音" if lang == "zh" else "粤拼"
+                reading = _romanized(reading, lang)
+                units = [_romanized(u, lang) for u in units] if units is not None else [reading]
+                cands = [_romanized(c, lang) for c in cands if c]
+                if rs.get("lang", lang) != lang or not all(re.fullmatch("[a-z]+", u) for u in [reading, *units, *cands]):
+                    reasons.append(f"segment[{i}] 读音必须是不带声调的{name}（{surface}）")
+                    continue
+                if han_count and (len(units) != han_count or han_count != len(surface)):
+                    reasons.append(f"segment[{i}] {name}每个汉字需要一个单元（{surface}）")
+                    continue
+                raw_reading, raw_units = reading, units
+            elif is_kana_text(reading):
                 katakana = keeps_katakana(surface, reading)  # 宿敵 → ライバル, as the lyrics book writes it
                 reading = to_hiragana(reading)
                 units = [to_hiragana(u) for u in units] if units else None
@@ -355,7 +399,7 @@ def _validate_segments(line: Line, raw_segs: Any, reasons: list[str], *, audio_p
                 units = [reading]  # a spelled-out letter is one unit, however the reply split it
                 raw_units = None
         else:
-            if has_jp:
+            if has_cjk:
                 reasons.append(f"segment[{i}] 缺少读音（{surface}）")
                 continue
             units = None
@@ -448,7 +492,7 @@ def validate_patch(doc: LyricsDoc, patch_obj: Any, roundtrips: Sequence[AiRoundt
         else:
             status_reading_changed = False
         reasons: list[str] = []
-        segs = _validate_segments(ln, pl.get("segments"), reasons, audio_preview=audio_preview)
+        segs = _validate_segments(ln, pl.get("segments"), reasons, lang_hint=doc.language, audio_preview=audio_preview)
         if reasons:
             rep.lines.append(LinePatchResult(line_id=lid, status="invalid", reasons=reasons))
             continue
@@ -499,7 +543,7 @@ def _diff(line: Line, segs: list[dict]) -> list[SegmentDiff]:
         locked = bool(cur and _is_locked(cur))
         kata, hidden = bool(s.get("katakana")), bool(s.get("hidden")) and not locked_before
         locked_before = locked or (locked_before and bool(s.get("hidden")))
-        changed = (old_reading != s["reading"] or old_units != new_units or cur is None
+        changed = (old_reading != s["reading"] or old_units != new_units or cur is None or cur.lang != s["lang"]
                    or (cur.katakana, cur.hidden) != (kata, hidden))
         out.append(SegmentDiff(surface=s["surface"], old_reading=old_reading, new_reading=s["reading"],
                                old_units=old_units, new_units=new_units, changed=changed, locked=locked,
@@ -575,6 +619,9 @@ def _segment_from_spec(spec: dict, *, reading_source: ReadingSource = "ai") -> S
                       confirmed=False, uncertain=spec["uncertain"], candidates=list(spec["candidates"]),
                       wrap_before=bool(spec.get("wrap_before")), katakana=bool(spec.get("katakana")))
         _assign_surfaces(seg)
+        if lang in ("zh", "yue") and len(seg.surface) == len(seg.units):
+            for u, ch in zip(seg.units, seg.surface):
+                u.surface = ch
         if lang == "en":
             for u in seg.units:
                 u.surface = spec["surface"] if len(seg.units) == 1 else ""

@@ -288,3 +288,54 @@ def test_prompt_lang_hint_and_dialect_bracket_rule():
     assert "不要改成标准日语发音" in b.prompt
     # 无提示时不出现
     assert "用户补充说明" not in build_prompt(doc).prompt
+
+
+@pytest.mark.parametrize("lang,words,readings,hint", [
+    ("yue", "我哋", ["ngo", "dei"], "粤拼"),
+    ("zh", "我们", ["wo", "men"], "拼音"),
+    ("ja", "きみ", ["き", "み"], "平假名"),
+])
+def test_ai_roundtrip_uses_selected_language(tmp_path, monkeypatch, lang, words, readings, hint):
+    from kara_align import service as S
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = S.create_dir(tmp_path / lang, lang, "lrc")
+    S.apply_lyrics(h, S.parse_lyrics(h, "[00:01]" + words, origin="paste")["preview_id"])
+    S.set_lyrics_language(h, lang)
+    out = S.ai_prompt(h)
+    assert hint in out["prompt"] and f'"lang": "{lang}"' in out["prompt"]
+    if lang != "ja":
+        assert "平假名" not in out["prompt"]
+    line = h.project.lyrics.sung_lines()[0]
+    segments = [{"surface": c, "reading": r, "units": [r]} for c, r in zip(words, readings)]
+    patch = {"format": FMT_READING_PATCH, "version": 1, "snapshot": out["snapshot_id"],
+             "lines": [{"id": line.id, "text": words, "segments": segments}]}
+    response = S.ai_validate(h, json.dumps(patch, ensure_ascii=False))
+    assert response["report"]["ok"]
+    assert S.ai_apply(h, response["report_id"])["applied"] == [line.id]
+    saved = S.open_dir(h.dir).project.lyrics.line(line.id)
+    assert [u.reading for u in saved.units()] == readings
+    assert all(s.lang == lang and s.reading_source == "ai" for s in saved.segments)
+
+
+def test_ai_mixed_segments_and_invalid_romanization():
+    from kara_align.models import Segment
+
+    line = Line(text="我哋と你", segments=[
+        Segment(surface="我", lang="yue"), Segment(surface="哋", lang="yue"),
+        Segment(surface="と", lang="ja"), Segment(surface="你", lang="zh"),
+    ])
+    doc = LyricsDoc(language="zh", lines=[line])
+    segments = [{"surface": "我哋", "reading": "ngodei", "units": ["ngo", "dei"]},
+                {"surface": "と", "reading": "と"}, {"surface": "你", "reading": "ni"}]
+    patch = {"lines": [{"id": line.id, "text": line.text, "segments": segments}]}
+    report = validate_patch(doc, patch)
+    assert report.ok
+    saved, _ = apply_patch(doc, report)
+    assert [s.lang for s in saved.lines[0].segments] == ["yue", "ja", "zh"]
+    assert [(u.surface, u.reading) for u in saved.lines[0].units()] == [
+        ("我", "ngo"), ("哋", "dei"), ("と", "と"), ("你", "ni")]
+    for wrong in ({"units": ["ngodei"]}, {"units": ["ngo", "dei6"], "reading": "ngodei6"},
+                  {"lang": "zh"}, {"reading": "ごだ", "units": ["ご", "だ"]}):
+        patch["lines"][0]["segments"] = [{**segments[0], **wrong}, *segments[1:]]
+        assert not validate_patch(doc, patch).ok
