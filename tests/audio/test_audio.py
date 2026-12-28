@@ -53,7 +53,7 @@ def test_av3a_original_downmix_preserves_signal_without_clipping(tmp_path):
     io.write_wav(path, stereo, sr, subtype="FLOAT")
     rendered, rendered_sr = io.load_audio(path)
     assert rendered_sr == sr and rendered.shape == (2, sr)
-    assert np.max(np.abs(rendered)) <= 0.981
+    assert np.max(np.abs(rendered)) <= np.max(np.abs(surround)) + 1e-5
     assert np.max(np.abs(rendered)) > 0.75
     assert np.allclose(rendered[0], rendered[1], atol=1e-5)
 

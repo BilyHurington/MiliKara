@@ -52,8 +52,10 @@ def to_stereo(x: np.ndarray) -> np.ndarray:
         # source channel is safe. Keep the speaker balance while protecting
         # the original-audio export (and the separator input) from clipping.
         peak = float(np.max(np.abs(stereo))) if stereo.size else 0.0
-        if peak > 0.98:
-            stereo *= 0.98 / peak
+        source_peak = float(np.max(np.abs(x))) if x.size else 0.0
+        ceiling = min(0.98, source_peak)
+        if peak > ceiling:
+            stereo *= ceiling / peak
         return stereo.astype(np.float32)
     mono = x.mean(axis=0, dtype=np.float32)
     return np.repeat(mono[None, :], 2, axis=0)
