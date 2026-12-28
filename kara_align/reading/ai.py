@@ -42,7 +42,7 @@ def line_reading_hash(line: Line) -> str:
 
 def audio_line_fingerprint(line: Line) -> str:
     """Identity of the text spans and readings shown in an audio preview."""
-    return stable_hash([line.text, [(s.id, s.surface, s.reading, s.reading_source,
+    return stable_hash([line.text, [(s.id, s.surface, s.lang, s.reading, s.reading_source,
                                      s.confirmed, s.hidden, [(u.id, u.reading) for u in s.units])
                                     for s in line.segments]])
 
@@ -275,7 +275,7 @@ def _kana_reading_ok(surface: str, reading: str) -> Optional[str]:
     return None
 
 
-def _validate_segments(line: Line, raw_segs: Any, reasons: list[str]) -> list[dict]:
+def _validate_segments(line: Line, raw_segs: Any, reasons: list[str], *, audio_preview: bool = False) -> list[dict]:
     if not isinstance(raw_segs, list) or not raw_segs:
         reasons.append("segments 缺失或不是数组")
         return []
@@ -287,6 +287,15 @@ def _validate_segments(line: Line, raw_segs: Any, reasons: list[str]) -> list[di
         surface = rs.get("surface")
         if not isinstance(surface, str):
             reasons.append(f"segment[{i}].surface 缺失")
+            continue
+        if audio_preview and "keep_id" in rs:
+            cur = line.segments[i] if i < len(line.segments) else None
+            if cur is None or cur.id != rs["keep_id"] or cur.surface != surface:
+                reasons.append(f"segment[{i}] 听音预览的词组与原文不一致")
+                continue
+            out.append({"surface": surface, "reading": cur.reading, "lang": cur.lang,
+                        "units": [u.reading for u in cur.units], "katakana": cur.katakana,
+                        "hidden": cur.hidden, "keep_id": cur.id})
             continue
         reading = rs.get("reading")
         units = rs.get("units")
@@ -370,7 +379,8 @@ def _spans(segs: Iterable) -> list[tuple[int, int, Any]]:
     return out
 
 
-def validate_patch(doc: LyricsDoc, patch_obj: Any, roundtrips: Sequence[AiRoundtrip] = ()) -> PatchReport:
+def validate_patch(doc: LyricsDoc, patch_obj: Any, roundtrips: Sequence[AiRoundtrip] = (),
+                   *, audio_preview: bool = False) -> PatchReport:
     rep = PatchReport(ok=False, snapshot=None, roundtrip_id=None)
     if not isinstance(patch_obj, dict):
         rep.errors.append("回传内容不是 JSON 对象")
@@ -437,7 +447,7 @@ def validate_patch(doc: LyricsDoc, patch_obj: Any, roundtrips: Sequence[AiRoundt
         else:
             status_reading_changed = False
         reasons: list[str] = []
-        segs = _validate_segments(ln, pl.get("segments"), reasons)
+        segs = _validate_segments(ln, pl.get("segments"), reasons, audio_preview=audio_preview)
         if reasons:
             rep.lines.append(LinePatchResult(line_id=lid, status="invalid", reasons=reasons))
             continue
@@ -522,6 +532,11 @@ def apply_patch(doc: LyricsDoc, report: PatchReport, *, include_line_ids: Option
         locked_before = False  # the word before kept its confirmed reading
         for a, b, spec in _spans(lr.segments):
             cur = cur_spans.get((a, b))
+            if reading_source == "asr" and "keep_id" in spec:
+                if cur is None or cur.id != spec["keep_id"]:
+                    raise ValueError("听音预览的词组已变化")
+                new_segs.append(cur)
+                continue
             if cur is not None and _is_locked(cur):
                 # the reading stays as confirmed; the line-break hint is display only and still taken
                 new_segs.append(cur.model_copy(update={"wrap_before": bool(spec.get("wrap_before"))}))
@@ -533,6 +548,9 @@ def apply_patch(doc: LyricsDoc, report: PatchReport, *, include_line_ids: Option
             locked_before = locked_before and seg.hidden
             if cur is not None:
                 seg.id = cur.id
+                if reading_source == "asr":
+                    seg.show_ruby, seg.ruby_script, seg.ruby_text = cur.show_ruby, cur.ruby_script, cur.ruby_text
+                    seg.wrap_before, seg.align_mode, seg.note = cur.wrap_before, cur.align_mode, cur.note
                 if [u.reading for u in cur.units] == [u.reading for u in seg.units]:
                     for nu, ou in zip(seg.units, cur.units):
                         nu.id = ou.id

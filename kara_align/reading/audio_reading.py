@@ -370,11 +370,8 @@ def _build_line_patch_segments(
     """Convert line + accepted proposals into ``kara-align/reading-patch`` segment specs."""
     out: list[dict[str, Any]] = []
     for idx, seg in enumerate(line.segments):
-        if seg.hidden:
-            out.append({"surface": seg.surface, "hidden": True})
-            continue
         prop_pair = proposals.get(idx)
-        if prop_pair is not None and not _is_locked(seg):
+        if prop_pair is not None and seg.lang == "ja" and not seg.hidden and not _is_locked(seg):
             prop, _conf = prop_pair
             r = prop.new_reading
             units = [m.text for m in split_morae(r)]
@@ -389,18 +386,9 @@ def _build_line_patch_segments(
                 "wrap": bool(seg.wrap_before),
             })
             continue
-        if seg.reading:
-            kata = seg.katakana and seg.lang == "ja"
-            out.append({
-                "surface": seg.surface,
-                "reading": to_katakana(seg.reading) if kata else seg.reading,
-                "units": [to_katakana(u.reading) if kata else u.reading for u in seg.units] if seg.units else None,
-                "candidates": list(seg.candidates),
-                "uncertain": bool(seg.uncertain),
-                "wrap": bool(seg.wrap_before),
-            })
-        else:
-            out.append({"surface": seg.surface, "reading": "", "wrap": bool(seg.wrap_before)})
+        # An unchanged word may have non-kana units or a custom display.
+        # Reference its original segment rather than reinterpreting it as Japanese.
+        out.append({"surface": seg.surface, "keep_id": seg.id})
     return out
 
 
@@ -837,7 +825,7 @@ def analyze_audio_readings(
         "snapshot": snap_id,
         "lines": patch_lines,
     }
-    report = reading_ai.validate_patch(snap.lyrics, patch_obj, ())
+    report = reading_ai.validate_patch(snap.lyrics, patch_obj, audio_preview=True)
     check_cancel()
     report_id = new_id("aud")
     with h.lock:

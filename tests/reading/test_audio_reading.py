@@ -182,6 +182,29 @@ def test_audio_reading_mms_dict_stage1_end_to_end(tmp_path):
     assert line_meta["segments"][0]["new_reading"] == "さだめ"
 
 
+@pytest.mark.parametrize("language,reading", [("zh", "wo"), ("yue", "ngo")])
+def test_listening_preserves_other_languages_and_custom_ruby(tmp_path, language, reading):
+    h = S.create_dir(tmp_path / "song", "song", mode="lrc")
+    S.add_media(h, _write_wav(tmp_path / "song.wav", 3.0), "original")
+    pv = S.parse_lyrics(h, "[00:00.40]この運命を我\n", mode="lrc")
+    S.apply_lyrics(h, pv["preview_id"])
+    S.calibration_op(h, "confirm-zero")
+    line = h.project.lyrics.sung_lines()[0]
+    line.segments[-1] = Segment(surface="我", reading=reading, lang=language, units=[Unit(reading=reading)],
+                                reading_source="rule", ruby_text="このまま")
+    target = next(s for s in line.segments if s.surface == "運命")
+    before = [s.model_dump() for s in line.segments if s.id != target.id]
+    out = analyze_audio_readings(h, preset="mms-dict", backend=ScriptedBackend([("konosadameo", 400, 2000)]))
+    assert out["report"]["lines"][0]["status"] == "ok"
+    target.ruby_text = "custom"
+    summary = S.apply_audio_readings(h, out["report_id"], [line.id])
+    assert summary["applied"] == [line.id]
+    updated = h.project.lyrics.sung_lines()[0].segments
+    changed = next(s for s in updated if s.id == target.id)
+    assert (changed.reading, changed.ruby_text) == ("さだめ", "custom")
+    assert [s.model_dump() for s in updated if s.id != target.id] == before
+
+
 def test_soba_dict_candidate_precedes_noisy_rescue(tmp_path):
     h = S.create_dir(tmp_path / "song", "song", mode="lrc")
     S.add_media(h, _write_wav(tmp_path / "song.wav", 3.0), "original")
