@@ -404,6 +404,7 @@ class TailConfig(_Base):
 
 class AlignConfig(_Base):
     backend: str = "mms-ja"
+    backend_auto: bool = True  # follow the lyrics until a backend is explicitly selected
     model_id: Optional[str] = None  # override weights (e.g. HF repo id)
     model_revision: Optional[str] = None
     device: str = "auto"

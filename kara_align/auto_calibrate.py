@@ -116,7 +116,7 @@ def estimate_lrc_shift(h: "S.ProjectHandle", *, cancel: Optional[CancelToken] = 
 
     langs = S.backend_languages(h.project)
     bad = unsupported_languages(doc, langs) if langs else []
-    if bad and fit["confident"]:
+    if bad:
         fit["confident"] = False
         fit["reason"] = (f"歌词含 {'、'.join(LANG_NAMES.get(x, x) for x in bad)} 片段，当前对齐模型（"
                          f"{h.project.config.backend}）不支持这些语言，自动偏移不可信；请手动校准或换后端")

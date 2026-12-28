@@ -362,6 +362,8 @@ def update_settings(h: ProjectHandle, *, name: Optional[str] = None, mode: Optio
         new_config = None
         if config:
             try:
+                if "backend" in config and "backend_auto" not in config:
+                    config = {**config, "backend_auto": False}
                 new_config = AlignConfig.model_validate(_deep_merge(p.config.model_dump(mode="json"), config))
             except ValueError as e:
                 raise ServiceError(f"对齐设置无效：{e}") from e
@@ -372,6 +374,8 @@ def update_settings(h: ProjectHandle, *, name: Optional[str] = None, mode: Optio
             p.mode = mode  # type: ignore[assignment]
         if new_config is not None:
             p.config = new_config
+            if config and config.get("backend_auto"):
+                _auto_backend_for(p)
         if new_mix is not None:
             p.mix = new_mix
         h.save()
@@ -520,7 +524,7 @@ def _auto_backend_for(p: Project) -> list[str]:
     from .reading.prepare import LANG_NAMES
 
     cfg, lang = p.config, p.lyrics.language
-    if cfg.model_id is not None or cfg.backend not in ("mms-ja", "mms-mixed"):
+    if not cfg.backend_auto or cfg.model_id is not None or cfg.backend not in ("mms-ja", "mms-mixed"):
         return []
     want = "mms-mixed" if lang in ("zh", "yue") else "mms-ja"
     if cfg.backend == want:
@@ -632,8 +636,11 @@ def set_lyrics_language(h: ProjectHandle, lang: str) -> list[str]:
             return []
         set_doc_language(p.lyrics, lang)
         rep = prepare_doc(p.lyrics, overwrite_rule=True)
+        messages = [f"语言已改为{LANG_NAMES.get(lang, lang)}，{len(rep.prepared)} 行规则读音已重新生成"]
+        messages.extend(rep.messages)
+        messages.extend(_auto_backend_for(p))
         h.save()
-    return [f"语言已改为{LANG_NAMES.get(lang, lang)}：{len(rep.prepared)} 行规则读音已重新生成"] + _auto_backend_for(p)
+        return messages
 
 
 def fetch_translation(h: ProjectHandle) -> int:

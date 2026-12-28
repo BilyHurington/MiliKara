@@ -158,7 +158,11 @@ function RunCard() {
             )}
           </Field>
           <Field label="声学后端">
-            <Select value={cfg.backend} onChange={(e) => patchConfig({ backend: e.target.value })}>
+            <Select value={cfg.backend_auto && !cfg.model_id && ['mms-ja', 'mms-mixed'].includes(cfg.backend) ? 'auto' : cfg.backend}
+              onChange={(e) => patchConfig(e.target.value === 'auto'
+                ? { backend: 'mms-ja', backend_auto: true, model_id: null, model_revision: null }
+                : { backend: e.target.value, backend_auto: false, model_id: null, model_revision: null })}>
+              <option value="auto">随歌词语言自动选择{cfg.backend_auto && !cfg.model_id ? `（${cfg.backend}）` : ''}</option>
               {(info?.backends ?? [{ name: cfg.backend, available: true } as any]).map((b) => (
                 <option key={b.name} value={b.name} disabled={!b.available}>
                   {b.name}{b.available ? '' : '（未安装）'}
@@ -168,6 +172,9 @@ function RunCard() {
           </Field>
         </div>
 
+        {cfg.backend === 'mms-fa' && (
+          <Callout tone="info">首次对齐需下载约 317 MB 权重。未缓存且离线时，请选择随歌词语言自动切换。</Callout>
+        )}
         {backend && (
           <div className="rounded-xl border border-line bg-surface-2/50 px-4 py-3 text-[13px]">
             <div className="flex flex-wrap items-center gap-2">

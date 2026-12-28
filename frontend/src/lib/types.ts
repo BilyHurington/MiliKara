@@ -133,6 +133,7 @@ export interface DecodeConfig {
   band_frames: number | null;
 }
 export interface AlignConfig {
+  backend_auto?: boolean;
   backend: string;
   model_id: string | null;
   model_revision: string | null;

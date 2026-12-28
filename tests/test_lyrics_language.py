@@ -99,3 +99,24 @@ def test_calibration_stays_confident_for_a_language_the_model_knows(tmp_path):
                  config={"backend": "scripted"})
     S.add_audio(h, _wav(tmp_path / "a.wav"), "original")
     assert suggest_calibration(h)["confident"] is True
+
+
+def test_language_backend_choice_survives_reopen(tmp_path):
+    h = _project(tmp_path, "[00:01.00]きみと")
+    S.set_lyrics_language(h, "zh")
+    assert S.open_dir(h.dir).project.config.backend == "mms-mixed"
+    S.set_lyrics_language(h, "ja")
+    assert S.open_dir(h.dir).project.config.backend == "mms-ja"
+
+
+def test_explicit_backend_is_sticky_until_auto_is_requested(tmp_path):
+    h = _project(tmp_path, "[00:01.00]我爱你", config={"backend": "mms-ja"})
+    assert h.project.config.backend == "mms-ja"
+    h = S.open_dir(h.dir)
+    S.set_lyrics_language(h, "yue")
+    assert h.project.config.backend == "mms-ja"
+    S.update_settings(h, config={"backend_auto": True})
+    assert S.open_dir(h.dir).project.config.backend == "mms-mixed"
+    S.update_settings(h, config={"backend": "mms-mixed"})
+    S.set_lyrics_language(h, "ja")
+    assert h.project.config.backend == "mms-mixed"
