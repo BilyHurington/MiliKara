@@ -296,7 +296,8 @@ def test_audio_preview_rejects_switched_track(tmp_path):
         S.apply_audio_readings(h, out["report_id"])
 
 
-def test_audio_recognition_uses_start_snapshot_and_japanese_backend(tmp_path, monkeypatch):
+@pytest.mark.parametrize("align_backend", ["mms-ja", "mms-mixed", "mms-fa"])
+def test_audio_recognition_uses_start_snapshot_and_japanese_backend(tmp_path, monkeypatch, align_backend):
     from kara_align.align import backends
 
     h = S.create_dir(tmp_path / "proj", "song", mode="lrc")
@@ -304,7 +305,7 @@ def test_audio_recognition_uses_start_snapshot_and_japanese_backend(tmp_path, mo
     pv = S.parse_lyrics(h, "[00:00.50]この運命を\n", mode="lrc")
     S.apply_lyrics(h, pv["preview_id"])
     S.calibration_op(h, "confirm-zero")
-    h.project.config.backend = "mms-mixed"
+    h.project.config.backend = align_backend
     h.project.config.model_id = "custom-alignment-model"
     line = h.project.lyrics.sung_lines()[0]
     original_text = line.text
@@ -1648,4 +1649,3 @@ def test_opus_review_server_security_concurrency_and_picker(tmp_path, monkeypatc
             if client.get(f"/api/jobs/{r_imp1.json()['id']}").json()["status"] == "succeeded":
                 break
             time.sleep(0.02)
-
