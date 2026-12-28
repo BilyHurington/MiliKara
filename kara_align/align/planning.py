@@ -125,6 +125,27 @@ def plan_plain_local(doc: LyricsDoc, line_ids: list[str], ranges: dict[str, tupl
     return tasks
 
 
+def plan_bounded_lines(doc: LyricsDoc, line_ids: list[str], ranges: dict[str, tuple[int, int]],
+                       frame_map: FrameMap, num_frames: int,
+                       exclude: Optional[set[str]] = None) -> list[Task]:
+    """Decode each requested line alone inside its explicit user-selected time range."""
+    excluded = exclude or set()
+    lines = {line.id: line for line in doc.sung_lines() if line.id not in excluded}
+    tasks = []
+    for lid in line_ids:
+        line = lines.get(lid)
+        if line is None:
+            continue
+        start_ms, end_ms = ranges[lid]
+        start, end = _frames(start_ms, end_ms, frame_map, num_frames)
+        if num_frames == 0:
+            continue
+        start = min(num_frames - 1, start)
+        end = min(num_frames, max(start + 1, end))
+        tasks.append(Task(f"bounded-{lid}", line.voice, [lid], [lid], start, end, [], "window"))
+    return tasks
+
+
 def _line_gap_ms(ends: dict[str, int], prev: Line, nxt_start: int) -> Optional[int]:
     """Gap between line end and next start, when the LRC marks the line end."""
     end = ends.get(prev.id)

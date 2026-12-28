@@ -421,10 +421,12 @@ def test_check_residuals_follow_every_shift_change(tmp_path):
 
 # --- A-L17 end marks behind untimed lines ---------------------------------------------------------
 
-def test_end_mark_after_untimed_line_belongs_to_it():
+def test_blank_line_folds_into_previous_line_end():
     doc = parse_lyrics_text("[00:01.00]きみと\nあるいた\n[00:05.00]\n[00:20.00]みち", mode="lrc").doc
+    # LRC 模式：无时间的「あるいた」被忽略；空时间标记并入「きみと」的结束
+    assert [ln.text for ln in doc.lines] == ["きみと", "みち"]
     ends = C.effective_line_ends(doc, Calibration(user_shift_ms=100))
-    assert ends == {doc.lines[1].id: 5100}
+    assert ends == {doc.lines[0].id: 5100}
 
 
 # --- A-L4 adopting lines updates the issues -------------------------------------------------------
@@ -470,7 +472,9 @@ def test_ai_validate_keeps_line_hashes(tmp_path):
 def test_exports_warn_about_stale_results_and_keep_lrc_lines(tmp_path):
     lrc = "[00:01.00]きみと\n[00:02.50]\n[00:03.00]Mix it up: yeah\n[00:04.00]あるいた\n"
     h = _project(tmp_path, lrc, "lrc")
-    S.update_line(h, h.project.lyrics.lines[3].id, sing=False)
+    # the blank spacer folded into きみと's end at import; あるいた is lines[2] now
+    assert [ln.text for ln in h.project.lyrics.lines] == ["きみと", "Mix it up: yeah", "あるいた"]
+    S.update_line(h, h.project.lyrics.lines[2].id, sing=False)
     S.run_align(h)
     S.update_line(h, h.project.lyrics.lines[0].id, text="きみが")
     for fmt in ("csv", "lrc-line", "lrc-unit", "alignment"):

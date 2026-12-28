@@ -155,6 +155,40 @@ def retime_line(result: AlignmentResult, line_id: str, start_ms: Optional[int], 
     return retime_units(result, ids, start_ms, end_ms, duration_ms=duration_ms, what="行")
 
 
+def align_line_sequence(result: AlignmentResult, line_id: str, start_ms: int,
+                        *, duration_ms: Optional[int] = None) -> list[UnitTiming]:
+    """Anchor a line's first unit, preserve unit durations and existing pauses, and remove overlaps."""
+    if start_ms < 0:
+        raise EditError("行首时间不能为负")
+    units = [u for u in result.units if u.line_id == line_id]
+    if not units:
+        raise EditError(f"结果中没有行 {line_id}")
+    if any(u.start_ms is None or u.end_ms is None or u.end_ms <= u.start_ms for u in units):
+        raise EditError("本行有单元缺少有效时间，无法自动对齐")
+
+    planned: list[tuple[UnitTiming, int, int]] = []
+    previous_end: Optional[int] = None
+    previous_original_end: Optional[int] = None
+    for u in units:
+        assert u.start_ms is not None and u.end_ms is not None
+        if previous_end is None:
+            unit_start = start_ms
+        else:
+            assert previous_original_end is not None
+            unit_start = previous_end + max(0, u.start_ms - previous_original_end)
+        unit_end = unit_start + (u.end_ms - u.start_ms)
+        if duration_ms is not None and unit_end > duration_ms:
+            raise EditError("一键对齐后的时间超出音频长度")
+        planned.append((u, unit_start, unit_end))
+        previous_end = unit_end
+        previous_original_end = u.end_ms
+
+    for u, unit_start, unit_end in planned:
+        set_manual(result, u.unit_id, unit_start, unit_end, locked=True, note="一键对齐",
+                   duration_ms=duration_ms)
+    return [u for u, _, _ in planned]
+
+
 def _refresh_line(result: AlignmentResult, line_id: str) -> None:
     units = [u for u in result.units if u.line_id == line_id]
     starts = [u.start_ms for u in units if u.start_ms is not None]

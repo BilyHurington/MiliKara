@@ -8,23 +8,33 @@
 // changing an old result.
 
 import { api } from '@/lib/api';
-import type { AlignmentResult, ManualEdit, ProjectView, UnitTiming } from '@/lib/types';
+import type { AlignmentResult, Issue, LineTiming, ManualEdit, ProjectView, UnitTiming } from '@/lib/types';
 import { currentResult, patchResult, resultFrom, run, setPV, toast, useApp, type UndoEntry } from './app';
 
-function applyUnit(pid: string, rid: string, ut: UnitTiming) {
+function applyUnits(pid: string, rid: string, updated: UnitTiming[], line?: LineTiming, lineIssues?: Issue[]) {
   const pv = useApp.getState().pv;
   if (!pv || pv.project.id !== pid) return;  // another project was opened meanwhile
   const r = pv.project.results.find((x) => x.id === rid);
   if (!r) return;
-  const units = r.units.map((u) => (u.unit_id === ut.unit_id ? ut : u));
-  // keep the line range in sync (the server does the same)
-  const lineUnits = units.filter((u) => u.line_id === ut.line_id);
-  const starts = lineUnits.map((u) => u.start_ms).filter((x): x is number => x !== null);
-  const ends = lineUnits.map((u) => u.end_ms).filter((x): x is number => x !== null);
-  const lines = r.lines.map((l) => (l.line_id === ut.line_id
-    ? { ...l, start_ms: starts.length ? Math.min(...starts) : null, end_ms: ends.length ? Math.max(...ends) : null }
-    : l));
-  patchResult({ ...r, units, lines } as AlignmentResult);
+  const updatedById = new Map(updated.map((u) => [u.unit_id, u]));
+  const units = r.units.map((u) => updatedById.get(u.unit_id) ?? u);
+  const changedLines = new Set(updated.map((u) => u.line_id));
+  const lines = r.lines.map((l) => {
+    if (line?.line_id === l.line_id) return line;
+    if (!changedLines.has(l.line_id)) return l;
+    const lineUnits = units.filter((u) => u.line_id === l.line_id);
+    const starts = lineUnits.map((u) => u.start_ms).filter((x): x is number => x !== null);
+    const ends = lineUnits.map((u) => u.end_ms).filter((x): x is number => x !== null);
+    return { ...l, start_ms: starts.length ? Math.min(...starts) : null, end_ms: ends.length ? Math.max(...ends) : null };
+  });
+  const issues = line && lineIssues
+    ? [...r.issues.filter((i) => i.line_id !== line.line_id), ...lineIssues]
+    : r.issues;
+  patchResult({ ...r, units, lines, issues } as AlignmentResult);
+}
+
+function applyUnit(pid: string, rid: string, ut: UnitTiming) {
+  applyUnits(pid, rid, [ut]);
 }
 
 function unitOf(rid: string, uid: string): UnitTiming | undefined {
@@ -84,12 +94,34 @@ function retime(rid: string | undefined, unitIds: string[], url: (pid: string, r
     const ids = new Set(unitIds);
     const before = new Map((r?.units ?? []).filter((u) => ids.has(u.unit_id)).map((u) => [u.unit_id, u.manual ?? null]));
     const res = await api.post<{ units: UnitTiming[] }>(url(pid, rid), body);
-    for (const ut of res.units) applyUnit(pid, rid, ut);
+    applyUnits(pid, rid, res.units);
     if (useApp.getState().pid !== pid || !res.units.length) return;
     const items = res.units.map((ut) => ({ uid: ut.unit_id, before: before.get(ut.unit_id) ?? null, after: ut.manual }));
     const stretch = !!res.units[0].manual?.note?.endsWith('伸缩');
     push({ rid, uid: items[0].uid, before: items[0].before, after: items[0].after, label: label(stretch, items.length), items });
   }, '调整失败'));
+}
+
+/** Align a line's units in sequence and save them as one undoable manual edit. */
+export function alignLineSequence(lineId: string, startMs: number, rid = currentResult()?.id) {
+  const pid = useApp.getState().pid;
+  if (!rid || !pid) return Promise.resolve();
+  return serial(() => run(async () => {
+    const r = useApp.getState().pv?.project.results.find((x) => x.id === rid);
+    const lineUnits = (r?.units ?? []).filter((u) => u.line_id === lineId);
+    const before = new Map(lineUnits.map((u) => [u.unit_id, u.manual ?? null]));
+    const response = await api.post<{ units: UnitTiming[]; line: LineTiming; issues: Issue[] }>(
+      `/api/projects/${pid}/results/${rid}/lines/${lineId}/align-sequence`,
+      { start_ms: startMs },
+    );
+    applyUnits(pid, rid, response.units, response.line, response.issues);
+    if (useApp.getState().pid !== pid || !response.units.length) return;
+    const items = response.units.map((u) => ({ uid: u.unit_id, before: before.get(u.unit_id) ?? null, after: u.manual }));
+    push({
+      rid, uid: items[0].uid, before: items[0].before, after: items[0].after,
+      label: '一键对齐整行', items,
+    });
+  }, '一键对齐失败'));
 }
 
 /** Move a whole line: a start alone shifts it, a start and end stretch it (every unit locked); one undo step. */

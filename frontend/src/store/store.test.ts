@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { fixturePV, mockApi, seedStore, tick } from '@/test/helpers';
 import { currentResult, resultFrom, setPV, useApp } from './app';
-import { clearUnitManual, redo, setUnitLock, setUnitTimes, undo } from './edits';
+import { alignLineSequence, clearUnitManual, redo, setUnitLock, setUnitTimes, undo } from './edits';
 import { stepStatus } from './steps';
 
 const unit = () => currentResult()!.units[0];
@@ -45,6 +45,42 @@ describe('result selection', () => {
 
 describe('manual edits with undo/redo', () => {
   beforeEach(() => seedStore('review'));
+
+  it('aligns a whole line in one saved request and one undo step', async () => {
+    const r = currentResult()!;
+    const lineId = r.units[0].line_id;
+    const units = r.units.filter((u) => u.line_id === lineId);
+    const startMs = units[0].start_ms! + 100;
+    const aligned = units.map((u) => ({
+      ...structuredClone(u),
+      start_ms: u.start_ms! + 100,
+      end_ms: u.end_ms! + 100,
+      manual: { start_ms: u.start_ms! + 100, end_ms: u.end_ms! + 100, locked: true, at: '', note: '一键对齐' },
+    }));
+    const line = {
+      ...r.lines.find((x) => x.line_id === lineId)!,
+      start_ms: startMs,
+      end_ms: Math.max(...aligned.map((u) => u.end_ms!)),
+    };
+    const api = mockApi({
+      [`POST /api/projects/${useApp.getState().pid}/results/${r.id}/lines/${lineId}/align-sequence`]: () => ({
+        units: aligned,
+        line,
+        issues: [],
+      }),
+    });
+
+    await alignLineSequence(lineId, startMs, r.id);
+
+    expect(api.find('POST', '/align-sequence')[0].body).toEqual({ start_ms: startMs });
+    expect(currentResult()!.units.filter((u) => u.line_id === lineId).map((u) => u.start_ms))
+      .toEqual(aligned.map((u) => u.start_ms));
+    expect(currentResult()!.issues.some((i) => i.line_id === lineId)).toBe(false);
+    expect(useApp.getState().undo.at(-1)).toMatchObject({
+      label: '一键对齐整行',
+      items: aligned.map((u) => expect.objectContaining({ uid: u.unit_id, after: u.manual })),
+    });
+  });
 
   it('edit → undo → redo goes through the server and restores exact states', async () => {
     const calls: any[] = [];
