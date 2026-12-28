@@ -1997,7 +1997,7 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
         # the size the video is shown at (non-square pixels applied), like the burn: same layout, no squash
         size = frame_size(video, resolution(h.project)) if video else resolution(h.project)
         split_panel = bg[0].cover == "split" if bg else bool(auto is not None and k.background.mode == "split")
-        text, _ = build_ass(h.project, r, k, size=size, split_panel=split_panel)
+        text, _ = build_ass(h.project, r, k, size=size, split_panel=split_panel, pitch_overlay=k.pitch.enabled)
         if k.pitch.enabled:
             from .karaoke.pitch import append_pitch_overlay
 
@@ -2371,9 +2371,9 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
             if auto is not None:
                 burn_bg = (auto, "image", None)
         split_panel = bg[0].cover == "split" if bg else bool(burn_bg and k.background.mode == "split")
-        text, warnings = build_ass(h.project, r, k, time_offset_ms=offset_s * 1000, size=size,
-                                   split_panel=split_panel)
         show_pitch = k.pitch.enabled if pitch_overlay is None else pitch_overlay
+        text, warnings = build_ass(h.project, r, k, time_offset_ms=offset_s * 1000, size=size,
+                                   split_panel=split_panel, pitch_overlay=show_pitch)
         if show_pitch:
             from .karaoke.pitch import append_pitch_overlay
 

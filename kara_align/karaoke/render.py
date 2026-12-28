@@ -202,7 +202,8 @@ def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional
         out = Path(td, "p.png")
         # the frame gets pts = t so the subtitles filter draws the state at t
         # millisecond timebase first: a 1 fps source would round t to whole seconds
-        vf = f"settb=1/1000,setpts=PTS-STARTPTS+{t:.3f}/TB,{_subtitles_filter('k.ass')}"
+        # Match the burn's video colour range when composing over RGB stills.
+        vf = f"format=yuv420p,settb=1/1000,setpts=PTS-STARTPTS+{t:.3f}/TB,{_subtitles_filter('k.ass')}"
         retry_video = None
         if background is not None:
             background_t = t / background_stretch + background_offset_s

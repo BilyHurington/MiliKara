@@ -936,7 +936,8 @@ def sweep_clip(segs: list[tuple[int, int, float, float]], hi: float, instant: bo
 Rect = tuple[float, float, float, float]  # x0, y0, x1, y1
 
 
-def band_clip(moves: list[Move], rect: Rect, sung: bool, hi: float, dy: float = 0.0, dur: int = 0) -> str:
+def band_clip(moves: list[Move], rect: Rect, sung: bool, hi: float, dy: float = 0.0, dur: int = 0,
+              bounds: Optional[tuple[int, int]] = None) -> str:
     """An animated rectangular \\clip showing one band (``rect``) of a chunk: its part left of the sweep
     edge (``sung``) or right of it.  The two meet at the same rounded x, and neighbouring bands share
     their rounded edges, so every pixel of the chunk comes from exactly one of them.  ``dy``: how far the
@@ -949,7 +950,11 @@ def band_clip(moves: list[Move], rect: Rect, sung: bool, hi: float, dy: float = 
 
     def clip(x: float, t: float = 0.0) -> str:
         e, d = at(x), shift_y(t)
-        return f"\\clip({x0},{y0 + d},{e},{y1 + d})" if sung else f"\\clip({e},{y0 + d},{x1},{y1 + d})"
+        top, bottom = y0 + d, y1 + d
+        if bounds:
+            top = min(bounds[1], max(bounds[0], top))
+            bottom = min(bounds[1], max(bounds[0], bottom))
+        return f"\\clip({x0},{top},{e},{bottom})" if sung else f"\\clip({e},{top},{x1},{bottom})"
 
     if not moves:
         out = clip(hi)
@@ -1097,7 +1102,7 @@ L_FX, L_TRANS_GLOW, L_TRANS, L_GLOW, L_GLOW_SUNG, L_MAIN, L_RUBY = 0, 1, 2, 3, 4
 
 def build_ass(project: Project, result: AlignmentResult, style: Optional[KaraokeStyle] = None, *,
               time_offset_ms: float = 0.0, size: Optional[tuple[int, int]] = None,
-              split_panel: bool = True) -> tuple[str, list[str]]:
+              split_panel: bool = True, pitch_overlay: bool = False) -> tuple[str, list[str]]:
     """Return (ASS text, warnings).  ``size``: the frame the subtitles are drawn on (PlayRes)."""
     from .effects import FX_STYLE, Syllable, ball_room, syllable_events
     from .info import (block_height, centered_block, column_lines, info_events, info_style, legend_entries,
@@ -1112,6 +1117,16 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     k = W / REF_WIDTH  # by width: the text takes the same share of the frame's width at any size
     lay, txt, rb, tr, glow, tm = style.layout, style.text, style.ruby, style.translation, style.glow, style.timing
     info = style.info
+    lyric_top, lyric_bottom = 0, H
+    if pitch_overlay:
+        from .pitch import pitch_panel
+
+        panel = pitch_panel(H, style.pitch)
+        if style.pitch.position == "top":
+            lyric_top = panel.bottom + panel.padding * 3
+        else:
+            lyric_bottom = panel.top - panel.padding * 3
+    lyric_height = lyric_bottom - lyric_top
     # a style may name a font this machine does not have (styles travel between machines, the built-in
     # 暖阳 uses macOS fonts): then the default font is used for measuring *and* drawing, so the layout
     # still matches what libass draws
@@ -1200,7 +1215,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
             card_slot = (geo["cx"] + geo["side_len"] / 2, float(geo["side_len"]),
                          geo["cy"] + geo["side_len"] + 24 * k, float(H) - 8 * k)
         else:
-            card_slot = (center_x, avail, 8 * k, float(H) - 8 * k)
+            card_slot = (center_x, avail, lyric_top + 8 * k, lyric_bottom - 8 * k)
     orig = project.asset("original")
     orig_duration = orig.duration_ms if orig is not None and orig.duration_ms else 0.0
     song_end = (orig_duration + audio_offset_ms) if orig_duration else None
@@ -1266,9 +1281,13 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     n = max(1, lay.lines)
     # the bouncing ball hops above each line: rows keep room for it
     spacing = max(lay.line_spacing * k, ball_room(style, main_size, k))
-    margin_v = min(lay.margin_v * k, H * 0.4)
+    margin_v = min(lay.margin_v * k, lyric_height * 0.4)
     block_h = n * slot_h + (n - 1) * spacing
-    block_top = max(0.0, H - margin_v - block_h) if lay.position == "bottom" else margin_v
+    if pitch_overlay:
+        margin_v = min(margin_v, max(0.0, lyric_height - block_h))
+    block_top = (max(lyric_top, lyric_bottom - margin_v - block_h) if lay.position == "bottom"
+                 else lyric_top + margin_v)
+    opposite_margin = margin_v + (lyric_top if lay.position == "bottom" else H - lyric_bottom)
     top_row = min((ll.slot for ll in laid), default=0)
     # 和声 rows lie outside the block: a translation "beside the block" keeps clear of them too
     ham_rows = {ll.slot for ll in laid
@@ -1283,10 +1302,10 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     # ---- centred scrolling (position="center"): the column of entries (the title, each lyric, the
     # credits) moves past the reading line.  scroll(t) is the fractional entry on the reading line at
     # song time t, linear between the entries' anchors; y_of(entry, t) is that entry's baseline.
-    read_y = lay.reading_line * H if center else 0.0
+    read_y = lyric_top + lay.reading_line * lyric_height if center else 0.0
     pitch = slot_h + spacing
-    rows_above = (read_y / pitch + 1.0) if pitch else 0.0   # rows still off the top of the frame
-    rows_below = ((H - read_y) / pitch + 1.0) if pitch else 0.0
+    rows_above = ((read_y - lyric_top) / pitch + 1.0) if pitch else 0.0   # rows still off the top of the frame
+    rows_below = ((lyric_bottom - read_y) / pitch + 1.0) if pitch else 0.0
     fade_from = max(0.0, min(rows_above, rows_below) - 2.0) if lay.edge_fade else 0.0
     title_lines: list[str] = []
     credit_lines: list[str] = []
@@ -1401,7 +1420,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
             hold = max(0, tm.hold_ms)
             least = min_hold_ms(style)
             row_step = pitch * max(1.0, lay.current_scale / 100.0)
-            direction = 1 if read_y <= H / 2 else -1
+            direction = 1 if read_y <= lyric_top + lyric_height / 2 else -1
             row_ends: list[float] = []
             for i, ll in enumerate(laid):
                 previous_end = laid[i - 1].show_to if i else 0
@@ -1420,12 +1439,10 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
                 pinned_y[i] += direction * offset * row_step
             _prompter_card()  # the card owns the reading line before the first lyric
         else:
-            below = (H - read_y) / pitch + 1.0  # rows still below the reading line (off the bottom)
-            above = read_y / pitch + 1.0        # rows above the reading line (off the top)
             for li, ll in enumerate(laid):
                 e = float(li + 1) + entry_shift
-                ll.show_from = int(round(scroll_inv(e - below)))
-                ll.show_to = int(round(scroll_inv(e + above)))
+                ll.show_from = int(round(scroll_inv(e - rows_below)))
+                ll.show_to = int(round(scroll_inv(e + rows_above)))
             if stepped:
                 _prompter_card()  # the column is still until the first lyric, so the card owns the line
 
@@ -1439,8 +1456,14 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     events: list[str] = []
     boxes: list[Box] = []  # where the lyrics and translations are, and when (for the title card)
 
+    # ASS supports only one clip per event. Intersect scrolling singer
+    # bands and animated sweeps with the same viewport as plain lyrics.
+    bounds = (lyric_top, lyric_bottom) if pitch_overlay and center else None
+
     def emit(layer: int, t_from: float, t_to: float, name: str, tags: str, body: str, fad: str,
              actor: str = "") -> None:
+        if bounds and "\\clip(" not in tags:
+            tags += f"\\clip(0,{lyric_top},{W},{lyric_bottom})"
         events.append(f"Dialogue: {layer},{ass_time(t_from + time_offset_ms)},{ass_time(t_to + time_offset_ms)},"
                       f"{name},{actor},0,0,0,,{{{tags}{fad}}}{body}")
 
@@ -1464,11 +1487,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
         the same cut moving with it: a fixed cut would let the band's edge drift through the glyphs."""
         if b.rect is None:
             return ""
-        x0, y0, x1, y1 = (int(round(v)) for v in b.rect)
-        out = f"\\clip({x0},{y0},{x1},{y1})"
-        if dy and dur > 0:
-            out += f"\\t(0,{dur},\\clip({x0},{y0 + int(round(dy))},{x1},{y1 + int(round(dy))}))"
-        return out
+        return band_clip([], b.rect, True, b.rect[2], dy, dur, bounds)
 
     def emit_text(layer: int, t_from: float, t_to: float, name: str, pos: str, parts: list[Part],
                   fad: str, fill: list[Band], dy: float = 0.0) -> None:
@@ -1496,11 +1515,15 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
 
         def cuts(b: Band) -> tuple[str, str]:
             nonlocal moves
+            if b.rect is None and bounds:
+                moves = moves or sweep_moves(segs, hi, instant)
+                rect = (0, lyric_top, W, lyric_bottom)
+                return band_clip(moves, rect, True, hi), band_clip(moves, rect, False, hi)
             if b.rect is None:
                 return sweep_clip(segs, hi, instant, H), sweep_clip(segs, hi, instant, H, True)
             moves = moves or sweep_moves(segs, hi, instant)
-            return (band_clip(moves, b.rect, True, hi, dy, dur),
-                    band_clip(moves, b.rect, False, hi, dy, dur))
+            return (band_clip(moves, b.rect, True, hi, dy, dur, bounds),
+                    band_clip(moves, b.rect, False, hi, dy, dur, bounds))
 
         fill, glows = bands
         if glow.enabled and with_glow:
@@ -1960,7 +1983,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     if tr.enabled and not per_line_trans:
         fad = f"\\fad({fade_in},{fade_out})" if (fade_in or fade_out) else ""
         for t0, t1, pos, text, (bx0, by0, bx1, by1), ll in translation_placements(
-                laid, style, W, H, group_top, group_h, trans_size, m_trans, margin_h, margin_v):
+                laid, style, W, H, group_top, group_h, trans_size, m_trans, margin_h, opposite_margin):
             emit_trans(t0, t1, pos, text, fad, line_singers(ll), (bx0, bx1))
             boxes.append((t0 + time_offset_ms, t1 + time_offset_ms, bx0, by0, bx1, by1))
 

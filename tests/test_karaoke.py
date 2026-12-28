@@ -962,10 +962,10 @@ def test_pitch_overlay_style_options():
                          show_grid=False, show_hz=False, opacity=90)
     text = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=1000, style=style)
     assert "A4" in text and "~440 Hz" not in text  # Hz left out
-    assert "\\1c&H000000FF&" in text  # red curve (BGR)
+    assert "\\3c&H0000FF&" in text  # red curve (BGR)
     assert "\\bord6\\" in text  # the thicker curve
     assert "C4" not in text  # grid labels hidden
-    assert "\\1c&H1A000000&" in text  # 90 % opaque panel
+    assert "\\1c&H000000&\\1a&H1A&" in text  # 90 % opaque panel
     # bottom: the note label sits in the lower half of the frame
     import re
 
@@ -992,6 +992,78 @@ def test_pitch_overlay_renders_above_the_lyrics(tmp_path):
     top = np.asarray(image)[:300]
     curve_pixels = ((top[..., 0] < 160) & (top[..., 1] > 170) & (top[..., 2] > 150)).sum()
     assert int(curve_pixels) > 10
+
+
+@needs_ffmpeg
+def test_pitch_panel_opacity_and_open_curve_pixels(tmp_path):
+    from kara_align.karaoke.pitch import append_pitch_overlay, pitch_panel
+    from kara_align.karaoke.render import preview_png
+
+    h = _project(tmp_path)
+    base, _ = S.karaoke_ass(h)
+    bg = tmp_path / "white.png"
+    Image.new("RGB", (1920, 1080), "white").save(bg)
+    st = h.project.karaoke.pitch
+    st.show_grid = False
+    st.curve_color = "#00FF00"
+    layout = pitch_panel(1080, st)
+    for opacity in (0, 5, 25, 50, 55, 62, 80, 100):
+        st.opacity = opacity
+        text = append_pitch_overlay(base, np.array([0, 500, 1000]), np.array([220, 880, 220]),
+                                    size=(1920, 1080), duration_ms=1000, style=st)
+        png = preview_png(text, 200, (1920, 1080), background=(bg, "image", None))
+        frame = np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
+        assert frame[layout.top + 10, 1700].mean() == pytest.approx(255 * (1 - opacity / 100), abs=4)
+        # A vertical slice through the peak intersects one thin stroke. A
+        # closed contour would also cross the chord, a fill would span both.
+        strip = frame[layout.graph_top:layout.graph_top + layout.graph_height, 960]
+        green = np.flatnonzero((strip[:, 0] < 100) & (strip[:, 1] > 150))
+        assert green.size >= 2 and np.ptp(green) < 12, green
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("position", ["top", "bottom"])
+def test_pitch_and_two_lyric_rows_have_separate_space_in_preview_and_burn(tmp_path, monkeypatch, position):
+    import subprocess
+
+    from kara_align.audio.io import ffmpeg_path
+    from kara_align.karaoke.pitch import pitch_panel
+
+    h = _project(tmp_path)
+    bg = tmp_path / "white.png"
+    Image.new("RGB", (1920, 1080), "white").save(bg)
+    S.set_background(h, bg)
+    st = h.project.karaoke
+    st.pitch.enabled = True
+    st.pitch.position = st.layout.position = position
+    st.text.color_sung = st.text.color_unsung = "#FF0000"
+    panel = pitch_panel(1080, st.pitch)
+    analysis = S._PitchAnalysis(np.array([0, 3500, 7000]), np.array([220, 880, 220]), "原曲")
+    monkeypatch.setattr(S, "_karaoke_pitch", lambda *args, **kwargs: analysis)
+    preview = S.karaoke_preview(h, 1550)
+    clip = tmp_path / "preview.mp4"
+    clip.write_bytes(S.karaoke_preview_clip(h, 1550))
+    # Explicit burn override is independent of the saved default.
+    st.pitch.enabled = False
+    out = S.karaoke_burn(h, audio="none", pitch_overlay=True)
+
+    def video_frame(path, t):
+        return subprocess.run([ffmpeg_path(), "-v", "error", "-ss", str(t), "-i", str(path),
+                               "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                              check=True, capture_output=True).stdout
+
+    for png in (preview, video_frame(clip, 1.5), video_frame(h.dir / "exports" / out["filename"], 1.55)):
+        frame = np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
+        scale = frame.shape[0] / 1080
+        assert frame[round((panel.top + 10) * scale), round(1700 * scale)].mean() == pytest.approx(255 * 0.38, abs=6)
+        red = (frame[..., 0] > 170) & (frame[..., 1] < 80) & (frame[..., 2] < 80)
+        assert not red[round(panel.top * scale):round(panel.bottom * scale)].any()
+        # Alternating lines are on opposite sides, separated vertically too.
+        mid = red.shape[1] // 2
+        first = np.where(red[:, :mid])[0]
+        second = np.where(red[:, mid:])[0]
+        assert len(first) > 100 and len(second) > 100
+        assert first.max() < second.min()
 
 
 def _dialogue_times(text, style_name="KMain"):
