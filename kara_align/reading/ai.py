@@ -42,9 +42,10 @@ def line_reading_hash(line: Line) -> str:
 
 def audio_line_fingerprint(line: Line) -> str:
     """Identity of the text spans and readings shown in an audio preview."""
-    return stable_hash([line.text, [(s.id, s.surface, s.lang, s.reading, s.reading_source,
-                                     s.confirmed, s.hidden, [(u.id, u.reading) for u in s.units])
-                                    for s in line.segments]])
+    return stable_hash([line.text, line.voice, line.is_sung,
+                        [(s.id, s.surface, s.lang, s.reading, s.reading_source,
+                          s.confirmed, s.hidden, s.align_mode, [(u.id, u.reading, u.flags) for u in s.units])
+                         for s in line.segments]])
 
 
 def snapshot_id_for(doc: LyricsDoc, line_ids: Sequence[str]) -> str:

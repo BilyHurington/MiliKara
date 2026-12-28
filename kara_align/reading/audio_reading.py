@@ -26,7 +26,7 @@ from ..align.emission_cache import EmissionCache, emission_cache_key
 from ..align.planning import Task
 from ..audio.io import load_audio
 from ..interfaces import CancelToken, Cancelled, Emission
-from ..models import FMT_READING_PATCH, AlignmentResult, AudioAsset, Line, LyricsDoc, Segment, new_id
+from ..models import FMT_READING_PATCH, AlignmentResult, AudioAsset, Line, LyricsDoc, Project, Segment, new_id, stable_hash
 from ..project import store
 from . import ai as reading_ai
 from . import asr
@@ -133,6 +133,52 @@ def _windows_from_lrc(doc: LyricsDoc, calibration, duration_ms: int) -> dict[str
         e = max(s + 800, end_hint + PAD_RIGHT_MS) if end_hint is not None else s + 8000
         windows[lid] = (s, min(duration_ms, e, s + MAX_WINDOW_MS))
     return windows
+
+
+def preview_tracks(project: Project, role: str) -> tuple:
+    def identity(asset):
+        if not asset:
+            return None
+        return (asset.id, asset.sha256, asset.duration_ms, asset.sample_rate,
+                asset.origin_offset_samples, asset.source.parent_sha256)
+
+    return identity(project.asset("original")), identity(project.asset(role))
+
+
+def _trial_inputs(project: Project) -> dict[str, str]:
+    """A throwaway alignment cannot be rerun under the apply lock. Check its
+    inputs per independent voice, including the neighbours that set the window."""
+    doc = project.lyrics
+    starts = effective_line_starts(doc, project.calibration)
+    ends = effective_line_ends(doc, project.calibration)
+    voices = {}
+    for ln in doc.sung_lines():
+        voices.setdefault(ln.voice, []).append((
+            ln.id, reading_ai.audio_line_fingerprint(ln), starts.get(ln.id), ends.get(ln.id),
+            ln.anchor.tolerance_ms if ln.anchor else None,
+        ))
+    return {voice: stable_hash(entries) for voice, entries in voices.items()}
+
+
+def current_preview_windows(project: Project, context: dict) -> dict[str, tuple[int, int]]:
+    """Resolve windows again when possible, otherwise require identical trial inputs."""
+    from .. import service as S
+
+    original = project.asset("original")
+    if not original or context["mode"] != project.mode:
+        return {}
+    result = project.result()
+    if result is not None and not S.staleness(project, result):
+        aligned = _windows_from_result(result, project.lyrics, original.duration_ms)
+        if aligned:
+            return aligned if context["source"] == "result" else {}
+    if context["source"] == "lrc":
+        return _windows_from_lrc(project.lyrics, project.calibration, original.duration_ms)
+    if context["source"] == "trial":
+        inputs = _trial_inputs(project)
+        return {ln.id: context["windows"][ln.id] for ln in project.lyrics.sung_lines()
+                if ln.id in context["windows"] and inputs[ln.voice] == context["trial_inputs"].get(ln.voice)}
+    return {}
 
 
 def _select_target_lines(
@@ -466,6 +512,7 @@ def analyze_audio_readings(
     ctc_backend = backend
     ctc_profile = None
 
+    window_source = "result" if windows else "trial"
     need_coarse = not windows
     need_ctc = True  # Stage 1 (mms-ja dict scoring) + Stage 2 verification always use CTC emissions when available
     if need_ctc:
@@ -573,6 +620,7 @@ def analyze_audio_readings(
             pass
 
     if not windows and snap.mode == "lrc":
+        window_source = "lrc"
         windows = _windows_from_lrc(snap.lyrics, snap.calibration, original.duration_ms)
 
     if not windows:
@@ -836,10 +884,12 @@ def analyze_audio_readings(
     with h.lock:
         h.previews[report_id] = (report, {
             "audio_role": role,
-            "audio_asset_id": asset.id,
-            "original_asset_id": original.id,
-            "line_fingerprints": {ln.id: reading_ai.audio_line_fingerprint(ln) for ln in snap.lyrics.lines
-                                  if ln.id in {item["id"] for item in patch_lines}},
+            "tracks": preview_tracks(snap, role),
+            "mode": snap.mode,
+            "source": window_source,
+            "windows": {ln.id: windows[ln.id] for ln in target_lines},
+            "trial_inputs": _trial_inputs(snap) if window_source == "trial" else {},
+            "line_fingerprints": {ln.id: reading_ai.audio_line_fingerprint(ln) for ln in target_lines},
         })
 
     prog(1.0, "完成")

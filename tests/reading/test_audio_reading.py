@@ -1748,3 +1748,51 @@ def test_listening_windows_respect_each_voice(second_start, second_end):
             assert start < timing.start_ms < timing.end_ms < end
     assert lrc[doc.lines[0].id] == (200, 4200)
     assert lrc[doc.lines[1].id] == (second_start - 300, 5200)
+
+
+@pytest.mark.parametrize("change", ["anchor", "voice", "sing", "shift", "aligned", "offset", "lrc_neighbor"])
+def test_listening_rechecks_timing_before_apply(tmp_path, monkeypatch, change):
+    from kara_align.models import LineAnchor
+
+    h = S.create_dir(tmp_path / "proj", "song", mode="lrc")
+    S.add_media(h, _write_wav(tmp_path / "song.wav", 8.0), "original")
+    pv = S.parse_lyrics(h, "[00:00.50]この運命を\n[00:03.00]君と歩く", mode="lrc")
+    S.apply_lyrics(h, pv["preview_id"])
+    S.calibration_op(h, "confirm-zero")
+    script = [("konosadameo", 500, 1900), ("kimitoaruku", 3000, 4400)]
+    if change == "aligned":
+        S.update_settings(h, config={"backend": "scripted"})
+        monkeypatch.setattr(ScriptedBackend, "default_script", script)
+        S.run_align(h)
+    elif change == "lrc_neighbor":
+        def no_alignment(*args, **kwargs):
+            raise ValueError("force LRC fallback")
+
+        monkeypatch.setattr("kara_align.align.runner.run_alignment", no_alignment)
+    line, neighbor = h.project.lyrics.sung_lines()
+    out = analyze_audio_readings(h, preset="mms-dict", line_ids=[line.id], backend=ScriptedBackend(script))
+    assert out["audio_meta"]["lines"][line.id]["confidence"] == "high"
+    if change == "anchor":
+        line.anchor = LineAnchor(abs_ms=5500)
+    elif change == "voice":
+        line.voice = "secondary"
+    elif change == "sing":
+        line.sing = False
+    elif change == "shift":
+        h.project.calibration.user_shift_ms = 1500
+    elif change == "lrc_neighbor":
+        neighbor.anchor = LineAnchor(abs_ms=5500)
+    elif change == "aligned":
+        h.project.result().lines[0].start_ms += 400
+    else:
+        h.project.asset("original").origin_offset_samples += 2000
+        with pytest.raises(S.ServiceError, match="偏移"):
+            S.apply_audio_readings(h, out["report_id"])
+        return
+    with pytest.raises(S.ServiceError, match="听音"):
+        S.ai_apply(h, out["report_id"])
+    summary = S.apply_audio_readings(h, out["report_id"])
+    assert summary["conflicts"] == [line.id]
+    assert not summary["applied"]
+    reopened = S.open_dir(h.dir).project.lyrics.line(line.id)
+    assert next(seg.reading for seg in reopened.segments if seg.surface == "運命") == "うんめい"

@@ -1148,6 +1148,8 @@ def ai_apply(h: ProjectHandle, report_id: str, line_ids: Optional[list[str]] = N
     if item is None:
         raise ServiceError("校验报告已失效，请重新粘贴 AI 结果")
     report, rt_id = item
+    if isinstance(rt_id, dict):
+        raise ServiceError("请通过听音注音预览应用听音识别结果")
     with h.lock:
         new_doc, summary = apply_patch(h.project.lyrics, report, include_line_ids=line_ids)
         h.project.lyrics = new_doc
@@ -1202,6 +1204,7 @@ def apply_audio_readings(
 ) -> dict:
     """Apply an audio-reading report (``reading_source="asr"``), with optional inline user overrides."""
     from .reading.ai import apply_patch, audio_line_fingerprint
+    from .reading.audio_reading import current_preview_windows, preview_tracks
     from .reading.japanese import is_kana_text, keeps_katakana, split_morae, to_hiragana
     from .reading.prepare import set_segment_reading as _set_seg
 
@@ -1213,15 +1216,14 @@ def apply_audio_readings(
         report, context = item
         if not isinstance(context, dict) or "line_fingerprints" not in context:
             raise ServiceError("听音注音报告缺少歌词快照，请重新运行听音识别")
-        current_asset = h.project.asset(context["audio_role"])
-        original_asset = h.project.asset("original")
-        if (current_asset is None or current_asset.id != context["audio_asset_id"]
-                or original_asset is None or original_asset.id != context["original_asset_id"]):
-            raise ServiceError("听音注音使用的音轨已切换，请重新运行听音识别")
+        if preview_tracks(h.project, context["audio_role"]) != context["tracks"]:
+            raise ServiceError("听音注音使用的音轨已切换或时间偏移已修改，请重新运行听音识别")
+        windows = current_preview_windows(h.project, context)
         lines = {ln.id: ln for ln in h.project.lyrics.lines}
         wanted = set(line_ids) if line_ids is not None else set(context["line_fingerprints"])
         applicable = {lr.line_id for lr in report.lines if lr.status == "ok"}
         conflicts = sorted(lid for lid in wanted if lid not in applicable or lid not in lines
+                           or windows.get(lid) != context["windows"].get(lid)
                            or audio_line_fingerprint(lines[lid]) != context["line_fingerprints"].get(lid))
         valid_ids = wanted - set(conflicts)
         new_doc, summary = apply_patch(
