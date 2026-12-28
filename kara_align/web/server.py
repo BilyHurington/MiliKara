@@ -80,6 +80,7 @@ class LinePatch(BaseModel):
     translation: Optional[str] = None
     voice: Optional[str] = None
     countdown: Optional[Literal["auto", "on", "off"]] = None  # countdown dots before this line (karaoke)
+    keep_vocal: Optional[bool] = None  # 不参与分离: keep the original vocal over this line in the instrumental
 
 
 class SpanBody(BaseModel):
@@ -106,6 +107,11 @@ class MarkersBody(BaseModel):
 
 class LineIdsBody(BaseModel):
     line_ids: Optional[list[str]] = None
+
+
+class KeepVocalBody(BaseModel):
+    line_ids: Optional[list[str]] = None
+    keep: bool = True
 
 
 class SplitBody(BaseModel):
@@ -162,6 +168,16 @@ class SeparationRangesBody(BaseModel):
 
 class SeparationRangesApplyBody(BaseModel):
     preview_id: str
+
+
+class LineReseparateBody(BaseModel):
+    source: Literal["original", "vocals", "instrumental"] = "instrumental"
+    preset: str = "karaoke-roformer"
+    device: Literal["auto", "cpu"] = "auto"
+
+
+class LinesReseparateBody(LineReseparateBody):
+    line_ids: list[str]
 
 
 class MarkBody(BaseModel):
@@ -456,6 +472,17 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             jj = job_or_404(job)
             j = {**jj.to_dict(), "detail": jj.detail}
         return {"text": report(task=t, job=j)}
+
+    @app.get("/api/logs")
+    def run_log(since: Optional[int] = None, limit: int = 400):
+        """The tail of what the service printed to its terminal (``milikara serve``'s console).
+
+        Without ``since``: the newest ``limit`` lines. With it: only the lines after that
+        ``n``, so the web UI can poll a long run without re-reading it.
+        """
+        from ..diagnostics import console
+
+        return console.tail(since, max(1, min(limit, 2000)))
 
     @app.post("/api/tasks")
     async def add_task(file: UploadFile = File(...), lyrics: str = Form(""), mode: str = Form("lrc"),
@@ -803,6 +830,12 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         guard(S.merge_lines, h, body.line_ids or [])
         return view(h)
 
+    @app.post("/api/projects/{pid}/lines/keep-vocal")
+    def lines_keep_vocal(pid: str, body: KeepVocalBody):
+        h = handle(pid)
+        guard(S.set_lines_keep_vocal, h, body.line_ids or [], body.keep)
+        return view(h)
+
     @app.post("/api/projects/{pid}/lines/{line_id}/split")
     def split(pid: str, line_id: str, body: SplitBody):
         h = handle(pid)
@@ -826,6 +859,12 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         h = handle(pid)
         messages = guard(S.set_lyrics_language, h, body.language)
         return view(h, messages=messages)
+
+    @app.post("/api/projects/{pid}/readings/confirm-all")
+    def readings_confirm_all(pid: str):
+        h = handle(pid)
+        n = S.confirm_all_readings(h)
+        return view(h, confirmed=n)
 
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}")
     def segment_reading(pid: str, line_id: str, segment_id: str, body: SegmentBody):
@@ -899,7 +938,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     @app.put("/api/projects/{pid}/background")
     async def upload_background(pid: str, file: UploadFile = File(...)):
-        """A picture or a video (looped) shown behind the subtitles instead of the video / black."""
+        """A picture or a video (played from its offset, not looped) shown behind the subtitles instead of the video / black."""
         from ..karaoke.background import MAX_BACKGROUND_BYTES
 
         h = handle(pid)
@@ -943,8 +982,11 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     def playback(pid: str, asset_id: str):
         h = handle(pid)
         asset = S.get_asset(h, asset_id)
-        path = S.playback_wav(h, asset)
-        return FileResponse(path, media_type="audio/wav", filename=f"{asset.role}.wav")
+        # the instrumental is rendered with the 不参与分离 lines kept (same file the Export page
+        # downloads); every other role is the plain decoded stem
+        path = S.export_audio_wav(h, asset)
+        return FileResponse(path, media_type="audio/wav", filename=f"{asset.role}.wav",
+                            headers={"Cache-Control": "no-store"})
 
     @app.get("/api/projects/{pid}/audio/{asset_id}/peaks")
     def peaks(pid: str, asset_id: str, per_second: int = 200):
@@ -1003,6 +1045,31 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                 h, body.preview_id, cancel=job.cancel_token, progress=progress_setter(job))
 
         return jm.submit("separation-range-apply", run, project_id=pid).to_dict()
+
+    @app.post("/api/projects/{pid}/lines/reseparate")
+    def lines_reseparate(pid: str, body: LinesReseparateBody):
+        """The 二次分离 tab's multi-select run: the selected lines' own spans, one job, one apply."""
+        h = handle(pid)
+        not_busy(pid)
+        guard(S.validate_lines_reseparate, h, body.line_ids, body.source, body.preset, body.device)
+
+        def run(job: Job):
+            return S.reseparate_lines(h, body.line_ids, body.source, body.preset, device=body.device,
+                                      cancel=job.cancel_token, progress=progress_setter(job))
+
+        return jm.submit("line-reseparate", run, project_id=pid).to_dict()
+
+    @app.post("/api/projects/{pid}/lines/{line_id}/reseparate")
+    def line_reseparate(pid: str, line_id: str, body: LineReseparateBody):
+        h = handle(pid)
+        not_busy(pid)
+        guard(S.validate_line_reseparate, h, line_id, body.source, body.preset, body.device)
+
+        def run(job: Job):
+            return S.reseparate_line(h, line_id, body.source, body.preset, device=body.device,
+                                     cancel=job.cancel_token, progress=progress_setter(job))
+
+        return jm.submit("line-reseparate", run, project_id=pid).to_dict()
 
     @app.post("/api/projects/{pid}/mix/preview-gain")
     def mix_gain(pid: str, body: dict):
@@ -1221,12 +1288,20 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         try:
             png = S.karaoke_preview(handle(pid), (body or {}).get("t_ms", 0), (body or {}).get("style"),
                                     background=(body or {}).get("background", "auto"),
-                                    trim_background_start=(body or {}).get("trim_background_start", False))
+                                    trim_background_start=(body or {}).get("trim_background_start", False),
+                                    background_offset_s=(body or {}).get("background_offset_s"))
         except RenderError as e:
             raise HTTPException(400, str(e)) from e
         except S.ServiceError as e:
             raise HTTPException(400, str(e)) from e
         return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/projects/{pid}/karaoke/background-offset/suggest")
+    def karaoke_background_offset_suggest(pid: str):
+        try:
+            return S.karaoke_suggest_background_offset(handle(pid))
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
 
     @app.post("/api/projects/{pid}/karaoke/burn")
     def karaoke_burn(pid: str, body: dict):
@@ -1247,12 +1322,14 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         splice = body.get("splice", False)
         if not isinstance(splice, bool):
             raise HTTPException(400, "splice 必须是布尔值")
-        pitch_overlay = body.get("pitch_overlay", False)
-        if not isinstance(pitch_overlay, bool):
+        pitch_overlay = body.get("pitch_overlay")
+        if pitch_overlay is not None and not isinstance(pitch_overlay, bool):
             raise HTTPException(400, "pitch_overlay 必须是布尔值")
-        trim_background_start = body.get("trim_background_start", False)
-        if not isinstance(trim_background_start, bool):
-            raise HTTPException(400, "trim_background_start 必须是布尔值")
+        try:
+            background_offset_s = S.resolve_background_offset(
+                body.get("background_offset_s"), body.get("trim_background_start", False))
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
         splice_ranges = body.get("splice_ranges")
         if splice_ranges is not None:
             if not isinstance(splice_ranges, list) or not all(
@@ -1263,7 +1340,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             out = S.karaoke_burn_versions(h, versions, background=body.get("background", "auto"),
                                           quality=body.get("quality", "standard"), vocal_keep_pct=pct,
                                           splice=splice, splice_ranges=splice_ranges, pitch_overlay=pitch_overlay,
-                                          trim_background_start=trim_background_start,
+                                          background_offset_s=background_offset_s,
                                           cancel=job.cancel_token, progress=progress_setter(job))
             videos = [{**v, "url": download_url(pid, v["filename"])} for v in out["videos"]]
             # (the first one also as before: filename / url)
@@ -1543,6 +1620,13 @@ def _upload_name(filename: Optional[str], default: str) -> str:
     """The plain file name of an upload ("/", ".." and empty names become ``default``)."""
     name = Path((filename or "").replace("\\", "/")).name
     return default if name in ("", ".", "..") else name
+
+
+def _safe_filename(name: str, limit: int = 80) -> str:
+    """A file name that is valid on every OS (used for the name of a download)."""
+    clean = "".join(" " if ch in '<>:"/\\|?*' or ord(ch) < 32 else ch for ch in name)
+    clean = " ".join(clean.split()).strip(" .")
+    return clean[:limit] or "audio"
 
 
 def _clean(message: str, tmp_dir: str, name: str) -> str:

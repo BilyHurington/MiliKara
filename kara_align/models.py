@@ -202,6 +202,9 @@ class Line(_Base):
     # countdown dots before this line in the karaoke subtitles: None = as the style's rules say
     # (KaraokeCountdown), True / False = always / never for this line
     countdown: Optional[bool] = None
+    # 不参与分离: keep the original sound over this line in the instrumental, so the vocal the
+    # separation model removed there stays in the accompaniment (output only; never affects alignment)
+    keep_vocal: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -927,6 +930,20 @@ class KaraokeBackground(_KaraokeBase):
     dim: int = Field(default=50, ge=0, le=100)  # % — black overlay that makes the words readable
     side: Literal["left", "right"] = "left"  # which side the cover panel is on ("split" mode)
 
+class KaraokePitch(_KaraokeBase):
+    """Pitch curve / note-name overlay (karaoke.pitch), drawn in the preview and burned videos."""
+
+    enabled: bool = False
+    position: Literal["top", "bottom"] = "top"  # panel along the top or bottom edge
+    height_pct: int = Field(default=100, ge=50, le=200)  # % of the default graph height
+    curve_color: str = _color("#70FFD8")
+    curve_width: float = Field(default=3.0, ge=1.0, le=12.0)  # px at 1920 wide
+    note_color: str = _color("#80D8FF")
+    note_size_pct: int = Field(default=100, ge=50, le=200)  # % of the default note-label size
+    show_grid: bool = True  # octave lines with their C labels
+    show_hz: bool = True  # "~440 Hz" beside the note name
+    opacity: int = Field(default=62, ge=0, le=100)  # panel background opacity %
+
 
 SongInfoField = Literal["title", "artist", "album", "lyricist", "composer", "arranger"]
 
@@ -1157,6 +1174,7 @@ class KaraokeStyle(_KaraokeBase):
     singers: KaraokeSingers = Field(default_factory=KaraokeSingers)
     countdown: KaraokeCountdown = Field(default_factory=KaraokeCountdown)
     decor: KaraokeDecor = Field(default_factory=KaraokeDecor)
+    pitch: KaraokePitch = Field(default_factory=KaraokePitch)
 
     @model_validator(mode="before")
     @classmethod

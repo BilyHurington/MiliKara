@@ -11,6 +11,7 @@ afterEach(() => {
 // jsdom lacks these browser APIs used by Radix / the waveform
 class RO { observe() {} unobserve() {} disconnect() {} }
 (globalThis as any).ResizeObserver ??= RO;
+(globalThis as any).PointerEvent ??= MouseEvent;  // the log window's drag / resize uses pointer events
 (globalThis as any).matchMedia ??= () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
 Element.prototype.scrollIntoView ??= function () {};
 (Element.prototype as any).hasPointerCapture ??= () => false;

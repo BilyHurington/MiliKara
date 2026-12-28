@@ -48,6 +48,8 @@ export interface Line {
   singer_spans?: SingerSpan[];
   /** countdown dots before this line: null = as the style's rules say, true / false = always / never */
   countdown?: boolean | null;
+  /** 不参与分离: the original sound over this line is kept in the instrumental (its vocal is not removed) */
+  keep_vocal?: boolean;
 }
 
 export interface SingerSpan { start: number; end: number; singers: number[] }
@@ -328,7 +330,27 @@ export interface KaraokeStyle {
   /** text or symbols (colour emoji in their own colours) and a picture at the start / end of every line;
    *  '' colour = the lyrics' unsung colour */
   decor?: { start: string; end: string; color: string; size_pct: number; start_picture?: string; end_picture?: string };
+  /** pitch curve / note-name overlay (preview + burned videos) */
+  pitch?: KaraokePitch;
 }
+
+export interface KaraokePitch {
+  enabled: boolean;
+  position: 'top' | 'bottom';
+  height_pct: number;
+  curve_color: string;
+  curve_width: number;
+  note_color: string;
+  note_size_pct: number;
+  show_grid: boolean;
+  show_hz: boolean;
+  opacity: number;
+}
+
+export const PITCH_DEFAULTS: KaraokePitch = {
+  enabled: false, position: 'top', height_pct: 100, curve_color: '#70FFD8', curve_width: 3,
+  note_color: '#80D8FF', note_size_pct: 100, show_grid: true, show_hz: true, opacity: 62,
+};
 
 export interface KaraokeCountdown { intro: boolean; interlude: boolean; min_gap_ms: number; dots: number }
 
@@ -395,7 +417,7 @@ export interface ProjectView {
     results: ResultSummary[];
     capability_warnings: string[];
     /** ``outdated``: a stem separated from a replaced original (not usable) */
-    audio: Partial<Record<Role, { asset_id: string; available: boolean; outdated?: boolean; duration_ms: number; sample_rate: number }>>;
+    audio: Partial<Record<Role, { asset_id: string; available: boolean; outdated?: boolean; duration_ms: number; sample_rate: number; keep_vocal_hash?: string }>>;
     picture?: PictureInfo;
     /** the lyrics came from a music link: its cover can become the picture (POST …/background/cover) */
     cover?: boolean;
@@ -599,7 +621,7 @@ export interface CalibrationRequest {
 
 export interface PipelineTask {
   id: string; created: string; finished: string | null; name: string; mode: Mode; media_filename: string;
-  /** a picture / looped video shown behind the subtitles ('' = none) */
+  /** a picture / video shown behind the subtitles ('' = none) */
   background_filename?: string;
   /** 只分离人声模式：可选的独立分离音源（'' = 用视频内嵌音轨） */
   audio_filename?: string;

@@ -6,7 +6,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '@/lib/api';
 import { fmtMs, fmtRelative, parseTime } from '@/lib/format';
 import { isEnter, isEscape } from '@/lib/keys';
-import type { AudioVersion, BurnedVideo, FontFamily, Job, KaraokeStyle, PictureInfo, ProjectView, SongInfo } from '@/lib/types';
+import type { AudioVersion, BurnedVideo, FontFamily, Job, KaraokePitch, KaraokeStyle, PictureInfo, ProjectView, SongInfo } from '@/lib/types';
+import { PITCH_DEFAULTS } from '@/lib/types';
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import {
@@ -18,6 +19,7 @@ import {
   Badge, Button, Callout, Card, CardBody, CardHeader, ConfirmButton, EmptyState, Input, MultiToggle, PageHeader, Progress, Segmented, Select, SliderField, Tip,
 } from '@/components/ui';
 import { StylePanel } from '@/components/karaoke/StylePanel';
+import { PitchPanel } from '@/components/karaoke/PitchPanel';
 import { BACKGROUND_ACCEPT } from '@/pages/input/AudioCard';
 import { setSimpleDefault } from '@/store/simple';
 import { countdownPlan } from '@/lib/countdown';
@@ -39,6 +41,12 @@ export function KaraokePage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [trimBackgroundStart, setTrimBackgroundStart] = useState(false);
+  const [backgroundOffset, setBackgroundOffset] = useState('0.5');
+  const [backgroundOffsetUnit, setBackgroundOffsetUnit] = useState<'s' | 'ms'>('s');
+  const parsedBackgroundOffset = backgroundOffset.trim() ? Number(backgroundOffset) : NaN;
+  const backgroundOffsetS = trimBackgroundStart
+    ? Number.isFinite(parsedBackgroundOffset) ? parsedBackgroundOffset / (backgroundOffsetUnit === 'ms' ? 1000 : 1) : null
+    : 0;
   const dirty = useRef(false);
   const pid = project.id;
   const styleCol = useFitHeight();
@@ -184,38 +192,68 @@ export function KaraokePage() {
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(300px,340px)] xl:grid-cols-[minmax(0,1fr)_380px]">
         <div className="min-w-0 space-y-6">
           <PreviewCard style={style} lines={lines} refreshKey={`${songInfo?.text ?? ''}|${lines.map((l) => l.countdown ?? '').join()}`}
-            trimBackgroundStart={trimBackgroundStart} />
+            backgroundOffsetS={backgroundOffsetS} />
           <BurnCard style={style} patch={patch} beforeBurn={flush} trimBackgroundStart={trimBackgroundStart}
-            onTrimBackgroundStart={setTrimBackgroundStart} />
+            onTrimBackgroundStart={setTrimBackgroundStart} backgroundOffsetS={backgroundOffsetS}
+            backgroundOffset={backgroundOffset} onBackgroundOffsetChange={setBackgroundOffset}
+            backgroundOffsetUnit={backgroundOffsetUnit} onBackgroundOffsetUnitChange={setBackgroundOffsetUnit} />
           <RecentExports jobKinds={['burn']} match={(n) => /-karaoke.*\.(mp4|mkv|mov)$/i.test(n)} first={3}
             title="导出过的视频" description="这个项目生成过的带字幕视频，最新的在前。" />
         </div>
         {/* next to the preview from 1024 px on (not below the burn card), sticky while scrolling */}
-        <div ref={styleCol} className="min-w-0 space-y-6 lg:sticky lg:top-4 lg:flex lg:max-h-[var(--fit-h)] lg:flex-col">
-          <Card className="lg:flex lg:min-h-0 lg:flex-col">
-            <CardHeader title="字幕样式" help={<HelpButton k="karaoke.style" />} actions={
-              <Tip content="极简模式之后的任务完整使用这套样式（配色、布局、注音、翻译、时间与特效）：第 4 步会切到“设置里的样式”，注音、翻译、歌曲信息跟随这套样式">
-                <Button size="xs" variant="ghost" icon={<Sparkles className="size-3.5" />}
-                  onClick={() => run(async () => { await setSimpleDefault(style); toast('ok', '已设为极简模式默认样式', '第 4 步已改为使用“设置里的样式”'); }, '保存失败')}>
-                  设为极简默认
-                </Button>
-              </Tip>
-            } />
-            <CardBody className="pt-3 lg:flex lg:min-h-0 lg:flex-1 lg:flex-col">
-              <StylePanel style={style} onChange={change} fonts={fonts.families} defaultFont={fonts.default}
-                storageKey="detail" fill
-                translation={{ lines: translated, onFetch: canFetch ? fetchTranslation : undefined }}
-                countdownLines={{ overrides: lines.filter((l) => l.countdown !== null).length, onReset: resetCountdowns }}
-                songInfo={{ data: songInfo, onText: (t) => void saveInfoText(t) }} />
-            </CardBody>
-          </Card>
-        </div>
+        <SideColumn style={style} change={change} fonts={fonts} songInfo={songInfo} saveInfoText={saveInfoText}
+          translated={translated} canFetch={canFetch} fetchTranslation={fetchTranslation}
+          countdownLines={{ overrides: lines.filter((l) => l.countdown !== null).length, onReset: resetCountdowns }}
+          styleCol={styleCol} />
       </div>
     </>
   );
 }
 
 /** Songs with several singers: who sings is set on the 演唱者 page (a line here when it is in use). */
+/** Right column: the subtitle style panel, switchable with the pitch-overlay panel. */
+function SideColumn({ style, change, fonts, songInfo, saveInfoText, translated, canFetch, fetchTranslation, countdownLines, styleCol }: {
+  style: KaraokeStyle; change: (next: KaraokeStyle) => void;
+  fonts: { default: string; families: FontFamily[] };
+  songInfo: SongInfo | null; saveInfoText: (text: string | null) => void;
+  translated: number; canFetch: boolean; fetchTranslation: () => void;
+  countdownLines: { overrides: number; onReset: () => void };
+  styleCol: React.Ref<HTMLDivElement>;
+}) {
+  const [panel, setPanel] = useState<'style' | 'pitch'>('style');
+  return (
+    <div ref={styleCol} className="min-w-0 space-y-6 lg:sticky lg:top-4 lg:flex lg:max-h-[var(--fit-h)] lg:flex-col">
+      <Card className="lg:flex lg:min-h-0 lg:flex-col">
+        <CardHeader title={panel === 'style' ? '字幕样式' : '音高显示'}
+          help={panel === 'style' ? <HelpButton k="karaoke.style" /> : undefined} />
+        <CardBody className="pt-3 lg:flex lg:min-h-0 lg:flex-1 lg:flex-col">
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <Segmented size="sm" label="右侧面板" value={panel} onChange={setPanel}
+              options={[{ value: 'style', label: '字幕样式' }, { value: 'pitch', label: '音高显示' }]} />
+            {panel === 'style' && (
+              <Tip content="极简模式之后的任务完整使用这套样式（配色、布局、注音、翻译、歌曲信息、时间与特效）：第 4 步会切到“设置里的样式”，注音、翻译、歌曲信息跟随这套样式">
+                <Button size="xs" variant="ghost" icon={<Sparkles className="size-3.5" />} className="ml-auto"
+                  onClick={() => run(async () => { await setSimpleDefault(style); toast('ok', '已设为极简模式默认样式', '第 4 步已改为使用“设置里的样式”'); }, '保存失败')}>
+                  设为极简默认
+                </Button>
+              </Tip>
+            )}
+          </div>
+          {panel === 'style' ? (
+            <StylePanel style={style} onChange={change} fonts={fonts.families} defaultFont={fonts.default}
+              storageKey="detail" fill
+              translation={{ lines: translated, onFetch: canFetch ? fetchTranslation : undefined }}
+              countdownLines={countdownLines}
+              songInfo={{ data: songInfo, onText: (t) => void saveInfoText(t) }} />
+          ) : (
+            <PitchPanel style={style} onChange={change} />
+          )}
+        </CardBody>
+      </Card>
+    </div>
+  );
+}
+
 function SingersNote({ style }: { style: KaraokeStyle }) {
   const project = useProject()!;
   const n = style.singers?.members.length ?? 0;
@@ -245,8 +283,8 @@ function Header() {
 
 // ------------------------------------------------------------------ preview
 
-function PreviewCard({ style, lines, refreshKey, trimBackgroundStart }: {
-  style: KaraokeStyle; lines: LineSpan[]; refreshKey: string; trimBackgroundStart: boolean;
+function PreviewCard({ style, lines, refreshKey, backgroundOffsetS }: {
+  style: KaraokeStyle; lines: LineSpan[]; refreshKey: string; backgroundOffsetS: number | null;
 }) {
   const [lineIdx, setLineIdx] = useState(0);
   const [pct, setPct] = useState(40);
@@ -268,18 +306,25 @@ function PreviewCard({ style, lines, refreshKey, trimBackgroundStart }: {
   const picKey = JSON.stringify(pic);
 
   useEffect(() => {
+    if (backgroundOffsetS === null) {
+      setError('背景视频偏移量请输入有效数字');
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
         const res = await fetch(ppath('/karaoke/preview'), {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ style, t_ms: t, background: bg, trim_background_start: trimBackgroundStart }),
+          body: JSON.stringify({ style, t_ms: t, background: bg, background_offset_s: backgroundOffsetS }),
         });
         if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `HTTP ${res.status}`);
         const blob = await res.blob();
         if (cancelled) return;
-        setUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(blob); });
+        // build the URL outside the state updater: a throw here must not crash React's render
+        const objectUrl = URL.createObjectURL(blob);
+        setUrl((old) => { if (old) URL.revokeObjectURL(old); return objectUrl; });
         setError(null);
       } catch (e: any) {
         if (!cancelled) setError(e.message);
@@ -288,7 +333,7 @@ function PreviewCard({ style, lines, refreshKey, trimBackgroundStart }: {
       }
     }, 350);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [lookKey, t, bg, refreshKey, picKey, trimBackgroundStart]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [lookKey, t, bg, refreshKey, picKey, backgroundOffsetS]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const go = (i: number) => { setCustom(null); setLineIdx(Math.max(0, Math.min(lines.length - 1, i))); };
   const followPlayhead = () => {
@@ -396,11 +441,11 @@ function usePicture(): PictureInfo {
 }
 
 function pictureLabel(pic: PictureInfo): string {
-  if (pic.source === 'background') return pic.kind === 'video' ? '背景视频（循环播放）' : '背景图片';
+  if (pic.source === 'background') return pic.kind === 'video' ? '背景视频' : '背景图片';
   return pic.source === 'video' ? '原视频画面' : '纯黑背景';
 }
 
-/** Choose / replace / remove the picture or looped video shown behind the subtitles. */
+/** Choose / replace / remove the picture or video shown behind the subtitles. */
 function BackgroundControl({ pic }: { pic: PictureInfo }) {
   const project = useProject()!;
   const input = useRef<HTMLInputElement>(null);
@@ -459,9 +504,12 @@ function BackgroundControl({ pic }: { pic: PictureInfo }) {
 
 // ------------------------------------------------------------------ export / burn
 
-function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgroundStart }: {
+function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgroundStart, backgroundOffsetS,
+  backgroundOffset, onBackgroundOffsetChange, backgroundOffsetUnit, onBackgroundOffsetUnitChange }: {
   style: KaraokeStyle; patch: (fn: (s: KaraokeStyle) => void) => void; beforeBurn: () => Promise<void>;
   trimBackgroundStart: boolean; onTrimBackgroundStart: (value: boolean) => void;
+  backgroundOffsetS: number | null; backgroundOffset: string; onBackgroundOffsetChange: (value: string) => void;
+  backgroundOffsetUnit: 's' | 'ms'; onBackgroundOffsetUnitChange: (value: 's' | 'ms') => void;
 }) {
   const view = useApp((s) => s.pv?.view);
   const pic = usePicture();
@@ -469,7 +517,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
   const [background, setBackground] = useState<'auto' | 'black'>('auto');
   const [audios, setAudios] = useState<AudioVersion[]>(['original']);
   const [quality, setQuality] = useState<'standard' | 'high'>('standard');
-  const [pitchOverlay, setPitchOverlay] = useState(false);
+  const [autoAligningBackground, setAutoAligningBackground] = useState(false);
   const [splice, setSplice] = useState(false);
   const [spliceMode, setSpliceMode] = useState<'auto' | 'manual'>('auto');
   const [spliceRanges, setSpliceRanges] = useState<{ start: string; end: string }[]>([]);
@@ -484,6 +532,12 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
   const running = job && (job.status === 'queued' || job.status === 'running');
   const vocalPct = style.output?.vocal_keep_pct ?? 20;
   const setVocalPct = (v: number) => patch((s) => { s.output = { ...s.output, vocal_keep_pct: v }; });
+  // the pitch overlay's look is part of the style (autosaved like the rest)
+  const pitch: KaraokePitch = { ...PITCH_DEFAULTS, ...style.pitch };
+  const pitchPatch = (fn: (p: KaraokePitch) => void) => patch((s) => {
+    s.pitch = { ...PITCH_DEFAULTS, ...s.pitch };
+    fn(s.pitch!);
+  });
 
   const fillAutoGaps = () => run(async () => {
     const r = await api.get<{ gaps: { start: number; end: number; label: string }[]; rejected?: { label: string }[] }>(ppath('/karaoke/splice-gaps'));
@@ -495,11 +549,30 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
     if (r.rejected?.length) toast('warn', '这些段落人声分轨里仍有歌声，已跳过不替换', r.rejected.map((x) => x.label).join('、'));
   }, '无法获取自动检测结果');
 
+  const autoAlignBackground = () => run(async () => {
+    setAutoAligningBackground(true);
+    try {
+      const suggestion = await api.post<{ offset_s: number; background_onset_ms: number; audio_onset_ms: number }>(
+        ppath('/karaoke/background-offset/suggest'));
+      if (!Number.isFinite(suggestion.offset_s)) throw new Error('自动检测返回了无效偏移量');
+      const shownOffset = backgroundOffsetUnit === 'ms'
+        ? String(Math.round(suggestion.offset_s * 1000))
+        : String(suggestion.offset_s);
+      onBackgroundOffsetChange(shownOffset);
+      onTrimBackgroundStart(true);
+      toast('ok', '已自动对齐声音起点',
+        `背景视频首声 ${fmtMs(suggestion.background_onset_ms)}，原曲首声 ${fmtMs(suggestion.audio_onset_ms)}。偏移已填入数值框，可继续手动微调。`);
+    } finally {
+      setAutoAligningBackground(false);
+    }
+  }, '自动对齐失败');
+
   const start = () => run(async () => {
+    if (backgroundOffsetS === null) throw new Error('背景视频偏移量请输入有效数字');
     await beforeBurn();  // the burn uses the saved style: save the latest edit first
     const body: Record<string, unknown> = {
-      background, audios, quality, vocal_keep_pct: vocalPct, splice, pitch_overlay: pitchOverlay,
-      trim_background_start: trimBackgroundStart,
+      background, audios, quality, vocal_keep_pct: vocalPct, splice, pitch_overlay: pitch.enabled,
+      background_offset_s: backgroundOffsetS,
     };
     if (splice && spliceMode === 'manual') {
       body.splice_ranges = spliceRanges.filter((r) => r.start.trim() && r.end.trim()).map((r) => [r.start.trim(), r.end.trim()]);
@@ -520,23 +593,45 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
           <span className="text-xs text-muted">{pic.source === 'video' ? '时间已与原视频对齐（含音轨起点偏移）' : '时间从音频起点开始'}；使用当前结果和已保存的样式</span>
         </div>
 
-        <div className="grid gap-4 rounded-xl border border-line p-4 md:grid-cols-3">
-          <div className="space-y-1.5">
+        <div className="grid gap-4 rounded-xl border border-line p-4 md:grid-cols-[minmax(0,1fr)_auto]">
+          <div className="min-w-0 space-y-1.5 md:col-span-2">
             <div className="text-[13px] font-medium">背景</div>
             <Segmented size="sm" label="背景" value={pic.source !== 'black' ? background : 'black'} onChange={setBackground}
               options={[{ value: 'auto', label: pic.source === 'background' ? (pic.kind === 'video' ? '背景视频' : '背景图片') : '原视频',
                 disabled: pic.source === 'black' }, { value: 'black', label: '纯黑' }]} />
             <BackgroundControl pic={pic} />
             {pic.source === 'background' && pic.kind === 'video' && (
-              <label className="flex items-start gap-2 pt-1 text-xs text-muted">
-                <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-[var(--color-accent)]"
-                  checked={trimBackgroundStart} onChange={(e) => onTrimBackgroundStart(e.target.checked)}
-                  aria-label="跳过背景视频开头 0.5 秒" />
-                <span>跳过背景视频开头 0.5 秒<span className="mt-0.5 block text-subtle">仅调整播放起点，预览和生成视频同步应用，不修改原文件。</span></span>
-              </label>
+              <div className="space-y-1.5 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="flex items-center gap-1.5 text-xs text-muted">
+                    <input type="checkbox" className="size-4 shrink-0 accent-[var(--color-accent)]"
+                      checked={trimBackgroundStart} onChange={(e) => onTrimBackgroundStart(e.target.checked)}
+                      aria-label="应用背景视频偏移" />
+                    应用偏移
+                  </label>
+                  <label htmlFor="background-video-offset" className="text-xs text-muted">偏移量</label>
+                  <Input id="background-video-offset" type="number" step="any" value={backgroundOffset}
+                    onChange={(e) => onBackgroundOffsetChange(e.target.value)}
+                    aria-label="背景视频偏移量" className="w-24" />
+                  <Select aria-label="背景视频偏移单位" value={backgroundOffsetUnit}
+                    onChange={(e) => onBackgroundOffsetUnitChange(e.target.value as 's' | 'ms')}
+                    className="w-20">
+                    <option value="s">秒</option>
+                    <option value="ms">毫秒</option>
+                  </Select>
+                  <Button size="xs" variant="outline" loading={autoAligningBackground} onClick={autoAlignBackground}>
+                    自动对齐
+                  </Button>
+                  <Tip content={<span className="block max-w-64">自动对齐只读取背景视频音轨来比较它与原曲的首个可听声音，不会把背景视频声音混入成片；建议仍可手动微调。正数跳过视频开头；负数会在开头加黑屏（如 -0.5 秒）。</span>}>
+                    <button type="button" aria-label="背景视频偏移用法"
+                      className="grid size-5 place-items-center rounded-full border border-line-strong text-[11px] font-semibold text-muted hover:border-accent hover:text-accent">?</button>
+                  </Tip>
+                </div>
+                <div className="text-xs text-subtle">自动对齐只读取背景视频音轨来比较首个可听声音，不会把这条音轨混入成片；结果填入数值框并启用偏移，可继续手动微调。支持负数和秒 / 毫秒，预览与生成同步应用，不修改原文件。</div>
+              </div>
             )}
           </div>
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <div className="text-[13px] font-medium">音频</div>
             <MultiToggle<AudioVersion> size="sm" label="音频" value={audios} onChange={setAudios} options={[
               { value: 'original', label: '原唱' },
@@ -546,22 +641,22 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
             ]} />
             <div className="text-xs text-subtle">可以多选：每种声音各生成一个视频</div>
           </div>
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <div className="text-[13px] font-medium">画质</div>
             <Segmented size="sm" label="画质" value={quality} onChange={setQuality} options={[{ value: 'standard', label: '标准（较快）' }, { value: 'high', label: '高' }]} />
           </div>
-          <div className="space-y-1.5 md:col-span-3">
+          <div className="min-w-0 space-y-1.5 md:col-span-2">
             <label className="flex items-center gap-2 text-[13px] font-medium hover:bg-surface-2 rounded-lg px-1.5 py-1 cursor-pointer">
-              <input type="checkbox" className="size-4 shrink-0 accent-[var(--color-accent)]" checked={pitchOverlay}
-                onChange={(e) => setPitchOverlay(e.target.checked)} aria-label="导出时显示音高曲线和音名" />
-              导出时显示音高曲线和音名
+              <input type="checkbox" className="size-4 shrink-0 accent-[var(--color-accent)]" checked={pitch.enabled}
+                onChange={(e) => pitchPatch((p) => { p.enabled = e.target.checked; })} aria-label="显示音高曲线和音名" />
+              显示音高曲线和音名
             </label>
             <div className="text-xs text-subtle">
-              仅叠加到生成的视频，不影响预览和 ASS 下载。优先分析当前有效的人声分轨；没有时改用原曲并提示。曲线展示全曲音高，播放时标注估算音名（如 E6、G6）；和声或伴奏可能造成误判。
+              预览和生成的视频都会叠加（ASS 下载不含）。优先分析当前有效的人声分轨；没有时改用原曲并提示。外观（位置、颜色、字号、面板高度等）在右侧「音高显示」面板里调整。
             </div>
           </div>
           {audios.includes('mix') && canMix && (
-            <div className="space-y-1.5 md:col-span-3">
+            <div className="min-w-0 space-y-1.5 md:col-span-2">
               <div className="text-[13px] font-medium">人声保留</div>
               <SliderField name="人声保留" value={vocalPct} onChange={setVocalPct} min={0} max={100} step={1} unit="%"
                 trackClassName="min-w-40" />
@@ -569,7 +664,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
             </div>
           )}
           {(audios.includes('instrumental') || audios.includes('mix')) && canMix && (
-            <div className="space-y-1.5 md:col-span-3">
+            <div className="min-w-0 space-y-1.5 md:col-span-2">
               <label className="flex items-center gap-2 text-[13px] font-medium hover:bg-surface-2 rounded-lg px-1.5 py-1 cursor-pointer">
                 <input type="checkbox" className="size-4 shrink-0 accent-[var(--color-accent)]" checked={splice}
                   onChange={(e) => setSplice(e.target.checked)} aria-label="无人声段保留原曲" />

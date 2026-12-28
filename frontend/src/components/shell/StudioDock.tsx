@@ -25,7 +25,7 @@ export function StudioDock() {
   const p = usePlayer();
 
   // keep decoded buffers in sync with the project's audio assets
-  const assetKey = pv ? pv.project.audio.map((a) => `${a.role}:${a.id}:${pv.view.audio[a.role as 'original']?.available}:${pv.view.audio[a.role as 'original']?.outdated ?? false}`).join('|') : '';
+  const assetKey = pv ? pv.project.audio.map((a) => `${a.role}:${a.id}:${pv.view.audio[a.role as 'original']?.available}:${pv.view.audio[a.role as 'original']?.outdated ?? false}:${pv.view.audio[a.role as 'original']?.keep_vocal_hash ?? ''}`).join('|') : '';
   useEffect(() => {
     if (pid && pv) void player.syncAssets(pid, pv);
     else player.reset();

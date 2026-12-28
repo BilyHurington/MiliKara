@@ -1,6 +1,6 @@
 // Right column: timing summary of the selected line and its unit table.
 
-import { Lock, LockOpen, MoveHorizontal, Play, RefreshCw, RotateCcw } from 'lucide-react';
+import { Lock, LockOpen, MoveHorizontal, Play, RefreshCw, RotateCcw, Scissors } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
@@ -23,7 +23,7 @@ export function playUnit(u: UnitTiming) {
   player.playRange(u.start_ms, u.end_ms, { loop: true, padMs: 150 });
 }
 
-export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReassign, rerunBusy, contextTexts }: {
+export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReassign, rerunBusy, contextTexts, onOpenSeparation }: {
   stat: LineStats;
   result: AlignmentResult;
   info: Map<string, UnitInfo>;
@@ -32,6 +32,7 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReas
   onRerunReassign: (start: number, end: number) => void;
   rerunBusy: boolean;
   contextTexts: Map<string, string>;
+  onOpenSeparation: () => void;
 }) {
   const lt = result.lines.find((l) => l.line_id === stat.line.id);
   const selIds = useApp((s) => s.selUnitIds);  // (a stable array: derived below, not in the selector)
@@ -108,39 +109,48 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReas
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="text-xs text-muted">第 {stat.index + 1} 行</div>
-          <div className="mt-0.5 text-lg leading-7 font-semibold">{stat.line.text}</div>
-          {stat.line.translation && <div className="text-[13px] text-muted">{stat.line.translation}</div>}
+        <div className="min-w-0 flex-1 basis-64">
+          <div className="text-[11px] font-medium tracking-[0.08em] text-subtle">第 {stat.index + 1} 行</div>
+          <div className="mt-1 text-[17px] leading-6 font-semibold tracking-[-0.01em]">{stat.line.text}</div>
+          {stat.line.translation && <div className="mt-0.5 text-[12.5px] text-muted">{stat.line.translation}</div>}
         </div>
-        <div className="flex shrink-0 gap-2">
-          <Button size="sm" variant="soft" icon={<Play className="size-3.5 fill-current" />} onClick={playLine} disabled={!range}>循环试听整行</Button>
-          {result.stale ? (
-            <Button size="sm" icon={<RefreshCw className="size-3.5" />} disabled disabledReason="该结果已过期：请先在“对齐”中重新对齐">局部重跑</Button>
-          ) : (
-            <>
-              <Tip content="只重新对齐本行（及选中的行），生成一个局部结果供对比；不会覆盖当前结果与人工锁定">
-                <Button size="sm" icon={<RefreshCw className="size-3.5" />} onClick={onRerun} loading={rerunBusy}>局部重跑</Button>
-              </Tip>
-              <Tip content="把当前行首/行尾作为重跑范围，重新对齐本行所有字；采用结果时会替换本行人工锁定时间">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  icon={<RefreshCw className="size-3.5" />}
-                  onClick={() => lineStart !== null && lineEnd !== null && onRerunReassign(lineStart, lineEnd)}
-                  loading={rerunBusy}
-                  disabled={lineStart === null || lineEnd === null}
-                >
-                  按边界重排
-                </Button>
-              </Tip>
-            </>
-          )}
+        <div className="flex w-full flex-col gap-1.5 sm:w-auto sm:items-start">
+          <div className="flex flex-wrap gap-1.5">
+            <Button size="sm" variant="secondary" className="flex-1 sm:flex-none" icon={<Play className="size-3.5 fill-current" />} onClick={playLine} disabled={!range}>循环试听整行</Button>
+            <Button size="sm" variant="outline" className="flex-1 sm:flex-none" icon={<Scissors className="size-3.5" />}
+              onClick={onOpenSeparation} disabled={!range} disabledReason="该行没有时间，无法二次分离">
+              二次分离人声
+            </Button>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {result.stale ? (
+              <Button size="sm" variant="secondary" className="flex-1 sm:flex-none" icon={<RefreshCw className="size-3.5" />} disabled disabledReason="该结果已过期：请先在“对齐”中重新对齐">局部重跑</Button>
+            ) : (
+              <>
+                <Tip content="只重新对齐本行（及选中的行），生成一个局部结果供对比；不会覆盖当前结果与人工锁定">
+                  <Button size="sm" variant="secondary" className="flex-1 sm:flex-none" icon={<RefreshCw className="size-3.5" />} onClick={onRerun} loading={rerunBusy}>局部重跑</Button>
+                </Tip>
+                <Tip content="把当前行首/行尾作为重跑范围，重新对齐本行所有字；采用结果时会替换本行人工锁定时间">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="flex-1 sm:flex-none"
+                    icon={<RefreshCw className="size-3.5" />}
+                    onClick={() => lineStart !== null && lineEnd !== null && onRerunReassign(lineStart, lineEnd)}
+                    loading={rerunBusy}
+                    disabled={lineStart === null || lineEnd === null}
+                  >
+                    按边界重排
+                  </Button>
+                </Tip>
+              </>
+            )}
+          </div>
         </div>
       </div>
 
       {lt && (
-        <div className="grid grid-cols-2 gap-x-6 gap-y-2 rounded-xl border border-line bg-surface-2/50 px-4 py-3 text-[13px] sm:grid-cols-3">
+        <div className="grid grid-cols-2 gap-x-5 gap-y-2.5 rounded-lg border border-line bg-surface-2/40 px-3.5 py-3 text-[12.5px] sm:grid-cols-3">
           <Info label="区间" value={<span className="tabular font-mono">{fmtMs(lt.start_ms)} – {fmtMs(lt.end_ms)}</span>} />
           <Info
             label="锚点"
@@ -172,9 +182,9 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReas
       )}
 
       {editable && range && (
-        <div className="space-y-2 rounded-xl border border-line px-4 py-2.5 text-[13px]">
+        <div className="space-y-2 rounded-lg border border-line px-3.5 py-2.5 text-[13px]">
           <div className="flex items-center justify-between gap-3">
-            <span className="flex items-center gap-1.5 font-medium"><MoveHorizontal className="size-4 text-muted" />整行</span>
+            <span className="flex items-center gap-1.5 text-[12px] font-medium text-muted"><MoveHorizontal className="size-3.5" />整行</span>
             <div className="flex items-center gap-3">
               <Tip content="首个单元起点对齐行首，保留各字时长和原有停顿；重叠处改为相接。保存为人工时间，可一次撤销">
                 <Button
@@ -421,8 +431,8 @@ function BoundaryInput({ label, value, onCommit, onCapture, onNudge }: {
 function Info({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div className="min-w-0">
-      <div className="text-[11px] text-muted">{label}</div>
-      <div className="mt-0.5 truncate">{value}</div>
+      <div className="text-[11px] font-medium tracking-[0.06em] text-subtle">{label}</div>
+      <div className="mt-1 truncate text-[13px] text-fg">{value}</div>
     </div>
   );
 }

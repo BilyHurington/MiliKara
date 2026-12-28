@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -35,6 +37,16 @@ class ServiceError(ValueError):
     """User-facing error (bad input, missing prerequisite)."""
 
 
+def resolve_background_offset(offset_s: Any = None, trim_background_start: bool = False) -> float:
+    if not isinstance(trim_background_start, bool):
+        raise ServiceError("trim_background_start 必须是布尔值")
+    if offset_s is None:
+        return 0.5 if trim_background_start else 0.0
+    if isinstance(offset_s, bool) or not isinstance(offset_s, (int, float)) or not math.isfinite(offset_s):
+        raise ServiceError("background_offset_s 必须是有限数字")
+    return float(offset_s)
+
+
 class LrcTimesError(ServiceError):
     """The LRC line times cannot be used for alignment (missing, or anchors outside the audio);
     aligning in plain mode is the way out."""
@@ -46,6 +58,7 @@ class _PitchAnalysis:
     frequencies_hz: np.ndarray
     source_label: str
     warnings: tuple[str, ...] = ()
+    source_sha256: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +90,8 @@ class ProjectHandle:
     project: Project
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     previews: dict[str, Any] = field(default_factory=_Previews, repr=False)
+    # pitch tracks per source-audio hash: the analysis is reused by every preview frame and burn
+    pitch: dict[str, "_PitchAnalysis"] = field(default_factory=dict, repr=False)
     deleted: bool = False
 
     def save(self) -> None:
@@ -318,10 +333,14 @@ def project_view(h: ProjectHandle) -> dict:
             "audio_role": r.snapshot.audio_role, "backend": r.backend.name,
         } for r in p.results]
         stems_ok = stems_current(p)
+        # the 不参与分离 version: changes when the marks or their line times change, so the player
+        # knows to reload the instrumental (whose playback keeps those vocals)
+        keep_hash = stable_hash([KEEP_VOCAL_RENDER_VERSION, keep_vocal_ranges(h)]) if any(ln.keep_vocal for ln in p.lyrics.lines) else ""
         # a stem separated from a replaced original is listed but not usable
         audio = {a.role: {"asset_id": a.id, "duration_ms": a.duration_ms, "sample_rate": a.sample_rate,
                           "available": a.path is not None and (a.role == "original" or stems_ok),
-                          "outdated": a.role in ("vocals", "instrumental") and not stems_ok}
+                          "outdated": a.role in ("vocals", "instrumental") and not stems_ok,
+                          **({"keep_vocal_hash": keep_hash} if a.role == "instrumental" else {})}
                  for a in p.audio}
         try:
             cap = capability_warnings(p.lyrics, backend_languages(p))
@@ -769,7 +788,7 @@ def update_line(h: ProjectHandle, line_id: str, **fields: Any) -> None:
             fields["text"] = normalize_text(str(fields["text"])).replace("\n", " ").strip()
         text_changed = "text" in fields and fields["text"] is not None and fields["text"] != ln.text
         old_text = ln.text
-        for k in ("text", "sing", "kind", "translation", "voice"):
+        for k in ("text", "sing", "kind", "translation", "voice", "keep_vocal"):
             if k in fields and fields[k] is not None:
                 setattr(ln, k, fields[k])
         if text_changed:
@@ -803,6 +822,16 @@ def merge_lines(h: ProjectHandle, line_ids: list[str]) -> None:
     with h.lock:
         h.project.lyrics = _merge(h.project.lyrics, line_ids)
         prepare_doc(h.project.lyrics, overwrite_rule=False)
+        h.save()
+
+
+def set_lines_keep_vocal(h: ProjectHandle, line_ids: list[str], keep: bool) -> None:
+    """Mark lines 不参与分离 / back.  Only what the accompaniment output keeps: the original
+    sound over these lines stays in the instrumental, so the separation does not remove that
+    vocal.  Alignment and readings are untouched."""
+    with h.lock:
+        for line_id in line_ids:
+            _line(h, line_id).keep_vocal = bool(keep)
         h.save()
 
 
@@ -882,6 +911,21 @@ def set_segment_hidden(h: ProjectHandle, line_id: str, segment_id: str, hidden: 
             raise ServiceError("有读音的片段是要唱的，不能隐藏")
         seg.hidden = hidden
         h.save()
+
+
+def confirm_all_readings(h: ProjectHandle) -> int:
+    """Confirm every uncertain segment (读音与发音单元的一键确认): the readings stay as they
+    are and are locked like a manual confirmation, so rules / AI never overwrite them."""
+    with h.lock:
+        n = 0
+        for ln in h.project.lyrics.lines:
+            for seg in ln.segments:
+                if seg.uncertain and not seg.confirmed:
+                    seg.confirmed = True
+                    n += 1
+        if n:
+            h.save()
+        return n
 
 
 # ---------------------------------------------------------------------------
@@ -1154,20 +1198,21 @@ def offvocal_video(h: ProjectHandle, *, cancel: Optional[CancelToken] = None,
         progress(0.1, "读取伴奏")
     stem = _export_stem(h)
     video = h.project.video
-    if video is not None:
-        vpath = store.asset_abspath(h.dir, video.path)
-        if vpath is None or not vpath.exists():
-            raise ServiceError("视频文件缺失，请重新上传视频")
-        named = export_path(h, f"{stem}-offvocal", video.container or ".mp4")
-        base = named.with_name(named.name[: -len(video.container or ".mp4")])
-        out = mux_audio(vpath, asset_path(h, inst), base, offset_s=video.audio_offset_s,
-                        container=video.container, cancel=cancel)
-        return {"kind": "video", "filename": out.name}
     with tempfile.TemporaryDirectory() as td:
+        inst_path = _instrumental_with_keep(h, Path(td), inst, cancel=cancel)
+        if video is not None:
+            vpath = store.asset_abspath(h.dir, video.path)
+            if vpath is None or not vpath.exists():
+                raise ServiceError("视频文件缺失，请重新上传视频")
+            named = export_path(h, f"{stem}-offvocal", video.container or ".mp4")
+            base = named.with_name(named.name[: -len(video.container or ".mp4")])
+            out = mux_audio(vpath, inst_path, base, offset_s=video.audio_offset_s,
+                            container=video.container, cancel=cancel)
+            return {"kind": "video", "filename": out.name}
         part = Path(td) / "offvocal.m4a"
         out = export_path(h, f"{stem}-offvocal", ".m4a")
         proc = subprocess.run(
-            [ffmpeg_path(), "-y", "-v", "error", "-i", str(asset_path(h, inst)),
+            [ffmpeg_path(), "-y", "-v", "error", "-i", str(inst_path),
              "-vn", "-c:a", "aac", "-b:a", "192k", str(part)],
             capture_output=True, text=True)
         if cancel is not None:
@@ -1667,7 +1712,8 @@ def karaoke_ass(h: ProjectHandle, style: Optional[dict] = None, *, for_video: bo
 
 
 def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, background: str = "auto",
-                    trim_background_start: bool = False) -> bytes:
+                    trim_background_start: bool = False,
+                    background_offset_s: Optional[float] = None) -> bytes:
     try:
         t_ms = int(t_ms)
     except (TypeError, ValueError, OverflowError):
@@ -1677,8 +1723,7 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
         raise ServiceError("字幕样式必须是对象")
     if background not in ("auto", "black"):
         raise ServiceError("background 只能是 auto 或 black")
-    if not isinstance(trim_background_start, bool):
-        raise ServiceError("trim_background_start 必须是布尔值")
+    requested_bg_offset = resolve_background_offset(background_offset_s, trim_background_start)
     ensure_upright_video(h)
     from .karaoke.ass import build_ass, resolution
     from .karaoke.render import preview_png
@@ -1695,12 +1740,62 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
         # the size the video is shown at (non-square pixels applied), like the burn: same layout, no squash
         size = frame_size(video, resolution(h.project)) if video else resolution(h.project)
         text, _ = build_ass(h.project, r, k, size=size)  # audio timeline; the frame is taken at t (+offset)
+        if k.pitch.enabled:
+            from .karaoke.pitch import append_pitch_overlay
+
+            orig = h.project.asset("original")
+            if orig is None:
+                raise ServiceError("请先上传原曲")
+            analysis = _karaoke_pitch(h)
+            text = append_pitch_overlay(text, analysis.times_ms, analysis.frequencies_hz, size=size,
+                                        duration_ms=orig.duration_ms, source_label=analysis.source_label,
+                                        style=k.pitch)
         off = h.project.video.audio_offset_s if video else 0.0
         bg_arg = (auto, "image", None) if auto is not None else (
             (bg[1], bg[0].kind, bg[0].duration_ms) if bg else None)
-        bg_offset = 0.5 if trim_background_start and bg is not None and bg[0].kind == "video" else 0.0
+        bg_offset = requested_bg_offset if bg is not None and bg[0].kind == "video" else 0.0
         return preview_png(text, int(t_ms), size, video=video, audio_offset_s=off, background=bg_arg,
                            background_offset_s=bg_offset)
+
+
+def karaoke_suggest_background_offset(h: ProjectHandle) -> dict:
+    """Align the background video's first audible sound with the original audio's."""
+    from .audio.analysis import first_audible_ms
+    from .audio.io import AudioError, load_audio
+    from .audio.video import audio_offset_s, probe_media
+
+    bg = _background_file(h)
+    if bg is None or bg[0].kind != "video":
+        raise ServiceError("请先添加背景视频")
+    original = h.project.asset("original")
+    if original is None:
+        raise ServiceError("请先上传原曲")
+
+    try:
+        info = probe_media(bg[1])
+        if not info["has_audio"]:
+            raise ServiceError("背景视频没有音轨，无法自动检测；请手动输入偏移量")
+        background_audio, background_sr = load_audio(bg[1], mono=True)
+        song_audio, song_sr = load_audio(asset_path(h, original), mono=True)
+    except AudioError as e:
+        raise ServiceError(f"读取音频失败：{e}") from e
+
+    background_sound_ms = first_audible_ms(background_audio[0], background_sr)
+    if background_sound_ms is None:
+        raise ServiceError("背景视频音轨没有检测到明显声音；请手动输入偏移量")
+    song_sound_ms = first_audible_ms(song_audio[0], song_sr)
+    if song_sound_ms is None:
+        raise ServiceError("原曲没有检测到明显声音；请手动输入偏移量")
+
+    background_onset_ms = int(round(audio_offset_s(info) * 1000)) + background_sound_ms
+    song_origin_ms = int(round(original.origin_offset_samples * 1000 / original.sample_rate))
+    song_onset_ms = song_origin_ms + song_sound_ms
+    offset_s = (background_onset_ms - song_onset_ms) / 1000.0
+    return {
+        "offset_s": round(offset_s, 3),
+        "background_onset_ms": background_onset_ms,
+        "audio_onset_ms": song_onset_ms,
+    }
 
 
 def _trim_gaps_by_vocals(h: ProjectHandle, gaps: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
@@ -1717,6 +1812,100 @@ def _trim_gaps_by_vocals(h: ProjectHandle, gaps: list[tuple[float, float]]) -> t
     except Exception:
         return gaps, []  # a stem that cannot be read must not block the burn
     return trim_audible_gaps(gaps, samples, sr)
+
+
+# a 不参与分离 line with no end hint (no result / LRC end) keeps the original for this long
+KEEP_VOCAL_FALLBACK_MS = 4000
+# bump when the keep-vocal rendering (splicing / level matching) changes: the view's version and
+# the cached WAV both change, so the player reloads instead of serving an old mix
+KEEP_VOCAL_RENDER_VERSION = "lv3"
+
+
+def keep_vocal_ranges(h: ProjectHandle) -> list[tuple[float, float]]:
+    """``[start_s, end_s)`` of the lines marked 不参与分离 (``Line.keep_vocal``): the original sound
+    — including the vocal the separation model removed there — is kept in the instrumental over
+    these stretches.  Line times come from the active alignment result when current, else from the
+    LRC / effective line times; overlaps are merged.  Empty when no line is marked."""
+    from .align.calibration import effective_line_ends, effective_line_starts
+    from .audio.splice import normalize_ranges
+
+    p = h.project
+    sung = p.lyrics.sung_lines()
+    if not any(ln.keep_vocal for ln in sung):
+        return []
+    orig = p.asset("original")
+    total_s = (orig.duration_ms if orig is not None else 0) / 1000.0
+    if total_s <= 0:
+        return []
+    refresh_staleness(p)
+    r = p.result()
+    timings = {lt.line_id: lt for lt in r.lines} if r is not None and not r.stale else {}
+    starts = effective_line_starts(p.lyrics, p.calibration)
+    ends = effective_line_ends(p.lyrics, p.calibration)
+
+    def start_of(ln) -> Optional[int]:
+        lt = timings.get(ln.id)
+        if lt is not None and lt.start_ms is not None:
+            return int(lt.start_ms)
+        got = starts.get(ln.id)
+        return int(got[0]) if got is not None else None
+
+    def end_of(ln) -> Optional[int]:
+        lt = timings.get(ln.id)
+        if lt is not None and lt.end_ms is not None:
+            return int(lt.end_ms)
+        if ln.id in ends:
+            return int(ends[ln.id])
+        return None
+
+    spans: list[tuple[float, float]] = []
+    for i, ln in enumerate(sung):
+        if not ln.keep_vocal:
+            continue
+        start_ms = start_of(ln)
+        if start_ms is None:
+            continue
+        end_ms = end_of(ln)
+        if end_ms is None:
+            for later in sung[i + 1:]:
+                s = start_of(later)
+                if s is not None and s > start_ms:
+                    end_ms = s
+                    break
+        if end_ms is None or end_ms <= start_ms:
+            end_ms = start_ms + KEEP_VOCAL_FALLBACK_MS
+        spans.append((start_ms / 1000.0, end_ms / 1000.0))
+    merged = normalize_ranges(spans, total_s)
+    if len(merged) < 2:
+        return merged
+    # the splice crossfades ~0.75 s at each edge: stretches closer than two fades would make the
+    # ramps overlap and dip, so keep the original across such short gaps as well
+    from .audio.splice import FADE_S
+
+    out = [merged[0]]
+    for a, b in merged[1:]:
+        if a - out[-1][1] < 2 * FADE_S:
+            out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    return out
+
+
+def _instrumental_with_keep(h: ProjectHandle, tmpdir: Path, inst: AudioAsset,
+                            cancel: Optional[CancelToken] = None) -> Path:
+    """The instrumental to mix / mux: the separated stem, with the original sound kept over the
+    lines marked 不参与分离 (a vocal the separation removed there stays in the accompaniment).
+    The stored stem itself is never changed (no line marked: the stem's own path)."""
+    path = asset_path(h, inst)
+    ranges = keep_vocal_ranges(h)
+    orig = h.project.asset("original")
+    if not ranges or orig is None:
+        return path
+    from .audio.splice import splice_instrumental
+
+    out = Path(tmpdir) / "instrumental-keep-vocal.wav"
+    splice_instrumental(asset_path(h, orig), path, out, ranges, match_level=True, cancel=cancel)
+    return out
 
 
 def karaoke_splice_gaps(h: ProjectHandle) -> dict:
@@ -1767,13 +1956,32 @@ def _analyze_karaoke_pitch(h: ProjectHandle, *, cancel: Optional[CancelToken] = 
         warnings.append("未检测到稳定音高，导出视频中的曲线或音名可能为空")
     if progress is not None:
         progress(0.1, "音高分析完成，开始烧录")
-    return _PitchAnalysis(times_ms, track.frequencies_hz, source_label, tuple(warnings))
+    return _PitchAnalysis(times_ms, track.frequencies_hz, source_label, tuple(warnings),
+                          source_sha256=source.sha256)
+
+
+def _karaoke_pitch(h: ProjectHandle, *, cancel: Optional[CancelToken] = None,
+                   progress: Optional[Callable[[float, str], None]] = None) -> _PitchAnalysis:
+    """The pitch track of the current vocal source, kept on the handle: the preview redraws for
+    every frame it shows and a burn may make several videos — the analysis runs once per source."""
+    original = h.project.asset("original")
+    vocal = h.project.asset("vocals")
+    source = (vocal if vocal is not None and original is not None
+              and vocal.source.parent_sha256 in (None, original.sha256) else original)
+    if source is None:
+        raise ServiceError("请先上传原曲")
+    cached = h.pitch.get(source.sha256)
+    if cached is None:
+        cached = _analyze_karaoke_pitch(h, cancel=cancel, progress=progress)
+        h.pitch[source.sha256] = cached
+    return cached
 
 
 def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "original", quality: str = "standard",
                  vocal_keep_pct: Optional[float] = None, splice: bool = False,
                  splice_ranges: Optional[Sequence] = None,
-                 pitch_overlay: bool = False, trim_background_start: bool = False,
+                 pitch_overlay: Optional[bool] = None, trim_background_start: bool = False,
+                 background_offset_s: Optional[float] = None,
                  _pitch_analysis: Optional[_PitchAnalysis] = None,
                  cancel: Optional[CancelToken] = None, progress: Optional[Callable[[float, str], None]] = None) -> dict:
     """Burn the karaoke subtitles into a video (the background, the source video, or black).
@@ -1787,7 +1995,9 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     seconds or ``m:ss``) instead of detected from the lyrics; an empty list means
     the plain instrumental everywhere. ``pitch_overlay`` adds a pitch curve and
     estimated note names to the video only, preferring current vocals and warning
-    when it must fall back to the original mix.
+    when it must fall back to the original mix; None follows the style's own
+    ``pitch.enabled`` setting, and the overlay's look comes from the style's
+    ``pitch`` section.
     """
     ensure_upright_video(h)
     import tempfile
@@ -1795,29 +2005,29 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     from .karaoke.ass import build_ass, resolution
     from .karaoke.render import burn, even_size, frame_size
 
-    if not isinstance(trim_background_start, bool):
-        raise ServiceError("trim_background_start 必须是布尔值")
+    requested_bg_offset = resolve_background_offset(background_offset_s, trim_background_start)
     r, k = _karaoke_inputs(h, None)
     orig = h.project.asset("original")
     if orig is None:
         raise ServiceError("请先上传原曲")
-    # a background (picture / looped video) comes first, then the song's own video, then black
+    # a background (picture / video) comes first, then the song's own video, then black
     bg = _background_file(h) if background != "black" else None
     video = _video_file(h) if background != "black" and bg is None else None
-    bg_offset = 0.5 if trim_background_start and bg is not None and bg[0].kind == "video" else 0.0
+    bg_offset = requested_bg_offset if bg is not None and bg[0].kind == "video" else 0.0
     offset_s = h.project.video.audio_offset_s if video else 0.0
     # the frame the subtitles are drawn on: the video as shown (square pixels), both sides even (yuv420p);
     # the ASS is laid out for exactly that frame
     size = even_size(frame_size(video, resolution(h.project)) if video else resolution(h.project))
     text, warnings = build_ass(h.project, r, k, time_offset_ms=offset_s * 1000, size=size)
-    if pitch_overlay:
+    show_pitch = k.pitch.enabled if pitch_overlay is None else pitch_overlay
+    if show_pitch:
         from .karaoke.pitch import append_pitch_overlay
 
-        analysis = _pitch_analysis or _analyze_karaoke_pitch(h, cancel=cancel, progress=progress)
+        analysis = _pitch_analysis or _karaoke_pitch(h, cancel=cancel, progress=progress)
         warnings.extend(w for w in analysis.warnings if w not in warnings)
         text = append_pitch_overlay(text, analysis.times_ms, analysis.frequencies_hz, size=size,
                                     duration_ms=orig.duration_ms, offset_ms=offset_s * 1000,
-                                    source_label=analysis.source_label)
+                                    source_label=analysis.source_label, style=k.pitch)
     stem = Path(h.project.video.filename).stem if video and h.project.video.filename else _export_stem(h)
     pct = float(k.output.vocal_keep_pct if vocal_keep_pct is None else vocal_keep_pct)
     if not 0.0 <= pct <= 100.0:
@@ -1885,7 +2095,7 @@ def _burn_mix(h: ProjectHandle, r, mix: dict, splice: bool, td: Path, warnings: 
         except (ValueError, TypeError, IndexError) as e:
             raise ServiceError(f"拼接时间段无效：{e}") from e
         where = "（手动指定）"
-    inst = asset_path(h, i)
+    inst = _instrumental_with_keep(h, td, i, cancel=cancel)
     if gaps:
         spliced = td / "instrumental-splice.wav"
         splice_instrumental(asset_path(h, orig), inst, spliced, gaps, cancel=cancel)
@@ -1907,36 +2117,40 @@ def _burn_mix(h: ProjectHandle, r, mix: dict, splice: bool, td: Path, warnings: 
 def karaoke_burn_versions(h: ProjectHandle, versions: Sequence[str], *, background: str = "auto",
                           quality: str = "standard", vocal_keep_pct: Optional[float] = None,
                           splice: bool = False, splice_ranges: Optional[Sequence] = None,
-                          pitch_overlay: bool = False, trim_background_start: bool = False,
+                          pitch_overlay: Optional[bool] = None, trim_background_start: bool = False,
+                          background_offset_s: Optional[float] = None,
                           cancel: Optional[CancelToken] = None,
                           progress: Optional[Callable[[float, str], None]] = None) -> dict:
     """Several videos with the same subtitles and different sound (原唱, 伴唱, 人声 20 %, 无声; see
     :mod:`audio_versions`), one after another: ``{"videos": [{filename, label, version}], "warnings"}``.
     Versions that need separated stems are left out, with a warning, when there are none.
-    If pitch visualization is enabled, analyze its source once and reuse the track for every video."""
+    If pitch visualization is enabled (``pitch_overlay``, default: the style's own setting), analyze
+    its source once and reuse the track for every video."""
     from . import audio_versions as AV
 
+    requested_bg_offset = resolve_background_offset(background_offset_s, trim_background_start)
     _, k = _karaoke_inputs(h, None)
+    show_pitch = k.pitch.enabled if pitch_overlay is None else pitch_overlay
     pct = float(k.output.vocal_keep_pct if vocal_keep_pct is None else vocal_keep_pct)
     try:
         chosen = AV.normalize(list(versions))
     except ValueError as e:
         raise ServiceError(str(e)) from e
     todo, warnings = AV.plan(chosen, pct, stems_current(h.project))
-    pitch_analysis = (_analyze_karaoke_pitch(h, cancel=cancel, progress=progress)
-                      if pitch_overlay else None)
+    pitch_analysis = (_karaoke_pitch(h, cancel=cancel, progress=progress)
+                      if show_pitch else None)
     videos: list[dict] = []
     for i, v in enumerate(todo):
         tag = f"（{v['label']}，{i + 1}/{len(todo)}）" if len(todo) > 1 else ""
 
         def sub(frac: float, msg: str = "", i: int = i, tag: str = tag) -> None:
             if progress is not None:
-                base = 0.1 if pitch_overlay else 0.0
+                base = 0.1 if show_pitch else 0.0
                 progress(base + (1.0 - base) * (i + frac) / len(todo), f"{msg}{tag}")
 
         out = karaoke_burn(h, background=background, audio=v["audio"], quality=quality,
                            vocal_keep_pct=v["vocal_keep_pct"], splice=splice, splice_ranges=splice_ranges,
-                           pitch_overlay=pitch_overlay, trim_background_start=trim_background_start,
+                           pitch_overlay=show_pitch, background_offset_s=requested_bg_offset,
                            _pitch_analysis=pitch_analysis,
                            cancel=cancel, progress=sub)
         videos.append({"filename": out["filename"], "label": v["label"], "version": v["version"]})
@@ -2011,6 +2225,29 @@ def playback_wav(h: ProjectHandle, asset: AudioAsset) -> Path:
         try:
             write_wav(tmp, data, sr)
             tmp.replace(out)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return out
+
+
+def export_audio_wav(h: ProjectHandle, asset: AudioAsset) -> Path:
+    """The WAV used for playback and the Export page download: the plain decoded stem, except the
+    instrumental, which also keeps the original sound over the lines marked 不参与分离 (cached by
+    the stem's hash and those ranges, so repeated playback does not re-splice)."""
+    if asset.role != "instrumental":
+        return playback_wav(h, asset)
+    ranges = keep_vocal_ranges(h)
+    orig = h.project.asset("original")
+    if not ranges or orig is None:
+        return playback_wav(h, asset)
+    from .audio.splice import splice_instrumental
+
+    out = _cache_file("keep-vocal", asset, f"-{KEEP_VOCAL_RENDER_VERSION}-{stable_hash(ranges)}.wav")
+    if not out.exists():
+        tmp = out.with_name(f".{out.stem}.{new_id()}.tmp.wav")
+        try:
+            splice_instrumental(asset_path(h, orig), asset_path(h, asset), tmp, ranges, match_level=True)
+            os.replace(tmp, out)
         finally:
             tmp.unlink(missing_ok=True)
     return out
@@ -2453,6 +2690,131 @@ def apply_separation_ranges(
     return {"assets": [a.id for a in updated], "ranges_applied": len(entries), "preview_id": preview_id}
 
 
+def line_span_ms(h: ProjectHandle, line_id: str) -> tuple[int, int]:
+    """The sung ``[start_ms, end_ms)`` of one line: the active result's timing when current, else
+    the LRC / effective line time (with the next line's start or a short default as its end)."""
+    p = h.project
+    try:
+        ln = p.lyrics.line(line_id)
+    except KeyError:
+        raise ServiceError(f"没有歌词行 {line_id}") from None
+    from .align.calibration import effective_line_ends, effective_line_starts
+
+    refresh_staleness(p)
+    r = p.result()
+    if r is not None and not r.stale:
+        lt = next((x for x in r.lines if x.line_id == line_id), None)
+        if lt is not None and lt.start_ms is not None and lt.end_ms is not None and lt.end_ms > lt.start_ms:
+            return int(lt.start_ms), int(lt.end_ms)
+    starts = effective_line_starts(p.lyrics, p.calibration)
+    ends = effective_line_ends(p.lyrics, p.calibration)
+    start = starts.get(line_id, (None,))[0]
+    if start is None:
+        raise ServiceError("这一行没有对齐时间或 LRC 时间，无法二次分离")
+    end = ends.get(line_id)
+    if end is None or end <= start:
+        sung = p.lyrics.sung_lines()
+        idx = next((k for k, x in enumerate(sung) if x.id == line_id), None)
+        if idx is not None:
+            for later in sung[idx + 1:]:
+                s = starts.get(later.id, (None,))[0]
+                if s is not None and s > start:
+                    end = s
+                    break
+    if end is None or end <= start:
+        end = start + KEEP_VOCAL_FALLBACK_MS
+    orig = p.asset("original")
+    if orig is not None and orig.duration_ms > 0:
+        end = min(int(end), orig.duration_ms)
+        start = max(0, min(int(start), end - 1))
+    return int(start), int(end)
+
+
+_RANGE_ROW = re.compile(r"区间 (\d+)/(\d+)")  # the preview's progress says "区间 i/N"; a line run says "第 i/N 行"
+
+
+def validate_line_reseparate(h: ProjectHandle, line_id: str, source: str, preset: str,
+                             device: str = "auto") -> None:
+    _check_reseparate_args(h, source, preset, device)
+    start, end = line_span_ms(h, line_id)
+    if end - start < 20:
+        raise ServiceError("该行区间太短，无法二次分离")
+
+
+def _check_reseparate_args(h: ProjectHandle, source: str, preset: str, device: str) -> None:
+    from .audio.separation import is_known_preset
+
+    require_stems(h, "二次分离")
+    if source not in ("original", "vocals", "instrumental"):
+        raise ServiceError("输入音轨只能是 original / vocals / instrumental")
+    if not is_known_preset(preset):
+        raise ServiceError(f"未知的分离预设：{preset}")
+    if device not in ("auto", "cpu"):
+        raise ServiceError("分离设备只能是 auto 或 cpu")
+
+
+def validate_lines_reseparate(h: ProjectHandle, line_ids: Sequence[str], source: str, preset: str,
+                              device: str = "auto") -> list[tuple[str, int, int]]:
+    """Check every selected line, then return its distinct ``(line_id, start_ms, end_ms)``."""
+    _check_reseparate_args(h, source, preset, device)
+    ids = list(dict.fromkeys(str(x) for x in line_ids if str(x or "").strip()))
+    if not ids:
+        raise ServiceError("请先选择要二次分离的歌词行")
+    spans: list[tuple[str, int, int]] = []
+    for n, line_id in enumerate(ids):
+        try:
+            start, end = line_span_ms(h, line_id)
+        except ServiceError as e:
+            raise ServiceError(f"所选的第 {n + 1} 行：{e}") from None
+        if end - start < 20:
+            raise ServiceError(f"所选的第 {n + 1} 行区间太短，无法二次分离")
+        spans.append((line_id, start, end))
+    return spans
+
+
+def reseparate_lines(h: ProjectHandle, line_ids: Sequence[str], source: str, preset: str,
+                     device: str = "auto", cancel: Optional[CancelToken] = None,
+                     progress: Optional[Callable[[float, str], None]] = None) -> dict:
+    """Re-separate several lyric lines in one run: one preview for all their spans (so the stems
+    are written once, not once per line) and one apply.  Each line keeps its own aligned span."""
+    spans = validate_lines_reseparate(h, line_ids, source, preset, device)
+    items = [{"start_ms": start, "end_ms": end, "source": source, "preset": preset}
+             for _, start, end in spans]
+
+    def preview_progress(frac: float, message: str = "") -> None:
+        if progress:
+            # the preview counts "区间 1/2"; here the ranges are lyric lines
+            progress(0.8 * min(1.0, max(0.0, float(frac))), _RANGE_ROW.sub(r"第 \1/\2 行", message))
+
+    preview = preview_separation_ranges(h, items, cancel=cancel, progress=preview_progress, device=device)
+    if cancel is not None:
+        cancel.check()
+    if progress:
+        progress(0.85, f"应用二次分离（{len(spans)} 行）")
+    applied = apply_separation_ranges(
+        h, preview["preview_id"], cancel=cancel,
+        progress=(lambda f, m="": progress(0.85 + 0.15 * min(1.0, max(0.0, float(f))), m))
+        if progress else None)
+    return {"line_ids": [line_id for line_id, _, _ in spans],
+            "spans": [{"line_id": line_id, "start_ms": start, "end_ms": end}
+                      for line_id, start, end in spans],
+            "source": source, "preset": preset,
+            "assets": applied.get("assets", []),
+            "ranges_applied": applied.get("ranges_applied", len(spans))}
+
+
+def reseparate_line(h: ProjectHandle, line_id: str, source: str, preset: str,
+                    device: str = "auto", cancel: Optional[CancelToken] = None,
+                    progress: Optional[Callable[[float, str], None]] = None) -> dict:
+    """Re-separate just one lyric line's audio and apply it to the stems at once.  The line's
+    aligned (or LRC) span is the range; ``source`` picks which stem to feed the model
+    (``instrumental`` to clean leftover vocals out of the accompaniment)."""
+    out = reseparate_lines(h, [line_id], source, preset, device=device, cancel=cancel, progress=progress)
+    span = out["spans"][0]
+    return {"start_ms": span["start_ms"], "end_ms": span["end_ms"], "source": source, "preset": preset,
+            "assets": out["assets"], "ranges_applied": out["ranges_applied"]}
+
+
 def stems_current(p: Project) -> bool:
     """Vocals and instrumental exist and belong to the current original (separated from it, or
     imported without a known source).  Stems of a replaced original must not be used."""
@@ -2513,6 +2875,8 @@ def export_path(h: ProjectHandle, base: str, ext: str) -> Path:
 
 def export_mix(h: ProjectHandle, settings: dict, out_path: Optional[Path] = None, *, save: bool = True,
                cancel: Optional[CancelToken] = None) -> dict:
+    import tempfile
+
     from .audio.mix import export_mix_wav
 
     v, i = require_stems(h, "导出混音")
@@ -2525,9 +2889,11 @@ def export_mix(h: ProjectHandle, settings: dict, out_path: Optional[Path] = None
     if orig is not None and orig.sample_rate == v.sample_rate:
         original_n = orig.num_samples
     # written to a part file and moved into place (a download never gets half a file)
-    rep = export_mix_wav(asset_path(h, v), asset_path(h, i), out, s.vocal_keep_pct, s.instrumental_pct,
-                         s.master, limiter="normalize_peak" if s.limiter == "normalize_peak" else "none",
-                         original_num_samples=original_n, cancel=cancel)
+    with tempfile.TemporaryDirectory() as td:
+        inst = _instrumental_with_keep(h, Path(td), i, cancel=cancel)
+        rep = export_mix_wav(asset_path(h, v), inst, out, s.vocal_keep_pct, s.instrumental_pct,
+                             s.master, limiter="normalize_peak" if s.limiter == "normalize_peak" else "none",
+                             original_num_samples=original_n, cancel=cancel)
     if save:  # the Export page remembers its mix; other callers (burn-in) do not touch it
         with h.lock:
             h.project.mix = s

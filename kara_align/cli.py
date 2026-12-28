@@ -407,7 +407,10 @@ def cmd_serve(a) -> None:
 
     import uvicorn
 
+    from .diagnostics import install_console_capture, setup_logging
     from .web.server import create_app
+
+    install_console_capture()  # the WebUI's “Log → 终端日志” shows the same text as this terminal
 
     extra = set(a.allow_host or [])
     if a.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
@@ -419,8 +422,6 @@ def cmd_serve(a) -> None:
     print(f"MiliKara WebUI: {url}", file=sys.stderr)
     if a.open:
         _open_when_ready(url)
-    from .diagnostics import setup_logging
-
     setup_logging()  # failures and server errors also go to <home>/logs/milikara.log
     server = uvicorn.Server(uvicorn.Config(app, host=a.host, port=port, log_level="warning"))
 

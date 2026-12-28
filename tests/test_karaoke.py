@@ -768,6 +768,28 @@ def test_pitch_overlay_ass_events_follow_video_audio_offset():
     assert "\\move(" in text
 
 
+def test_pitch_overlay_style_options():
+    from kara_align.karaoke.pitch import append_pitch_overlay
+    from kara_align.models import KaraokePitch
+
+    base = "[Script Info]\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    times = np.arange(0, 400, 20, dtype=np.float32)
+    frequencies = np.full(times.shape, 440.0, dtype=np.float32)
+    style = KaraokePitch(position="bottom", curve_color="#FF0000", curve_width=6.0, note_size_pct=150,
+                         show_grid=False, show_hz=False, opacity=90)
+    text = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=1000, style=style)
+    assert "A4" in text and "~440 Hz" not in text  # Hz left out
+    assert "\\1c&H000000FF&" in text  # red curve (BGR)
+    assert "\\bord6\\" in text  # the thicker curve
+    assert "C4" not in text  # grid labels hidden
+    assert "\\1c&H1A000000&" in text  # 90 % opaque panel
+    # bottom: the note label sits in the lower half of the frame
+    import re
+
+    y = re.search(r"\\pos\(\d+,(\d+)\)[^\n]*A4", text)
+    assert y is not None and int(y.group(1)) > 540
+
+
 @needs_ffmpeg
 def test_pitch_overlay_renders_above_the_lyrics(tmp_path):
     from PIL import Image

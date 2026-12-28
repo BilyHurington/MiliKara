@@ -191,8 +191,8 @@ def _shown_at(ass_text: str, t: float) -> str:
 def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional[Path] = None,
                 audio_offset_s: float = 0.0, background: Optional[tuple[Path, str, Optional[int]]] = None,
                 background_offset_s: float = 0.0) -> bytes:
-    """One frame at audio time ``t_ms``: the video frame there, the background's (path, kind,
-    duration_ms) frame there, or black."""
+    """One frame at audio time ``t_ms``: the video frame there, the background's frame there,
+    or black when a shifted background video does not cover that time."""
     w, h = size
     t = max(0.0, t_ms / 1000.0)
     with tempfile.TemporaryDirectory() as td:
@@ -204,9 +204,15 @@ def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional
         if background is not None:
             from .background import cover_filter, input_args
 
-            inp = input_args(background[0], background[1], at_s=t, duration_ms=background[2],
-                             offset_s=background_offset_s)  # type: ignore[arg-type]
-            vf = f"{cover_filter(w, h)},{vf}"
+            background_t = t + background_offset_s
+            background_duration = (background[2] or 0) / 1000.0
+            if background[1] == "video" and (
+                    background_t < 0 or (background_duration and background_t >= background_duration)):
+                inp = ["-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=30:d=1"]
+            else:
+                inp = input_args(background[0], background[1], at_s=t, duration_ms=background[2],
+                                 offset_s=background_offset_s)  # type: ignore[arg-type]
+                vf = f"{cover_filter(w, h)},{vf}"
         elif video is not None:
             inp = ["-ss", f"{t + audio_offset_s:.3f}", "-i", str(video)]
             vf = f"scale={w}:{h},{vf}"
@@ -223,7 +229,8 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
          video: Optional[Path] = None, audio: Optional[Path] = None, audio_offset_s: float = 0.0,
          use_video_audio: bool = False, quality: str = "standard", cancel=None,
          progress: Optional[Callable[[float, str], None]] = None,
-         background: Optional[tuple[Path, str]] = None, background_offset_s: float = 0.0) -> Path:
+         background: Optional[tuple[Path, str, Optional[int]]] = None,
+         background_offset_s: float = 0.0) -> Path:
     """Render subtitles into a video (the source video, a background, or black) of ``size``.
 
     ``size`` is the frame the subtitles were laid out for (their PlayRes, see frame_size());
@@ -231,8 +238,8 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
     yuv420p encoders require (odd sizes would fail).
     ``audio``: a file to use as the soundtrack (placed at ``audio_offset_s``);
     ``use_video_audio``: keep the source video's first audio stream instead.
-    ``background``: (path, "image" | "video") shown instead: a picture, or a video looped for the
-    whole song (its own sound is never used), scaled to cover the frame.
+    ``background``: (path, kind, duration_ms) shown instead: a picture, or a video that ends
+    with black padding when it does not cover the song (its own sound is never used).
     """
     from ..interfaces import Cancelled
 
@@ -250,8 +257,28 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
         if background is not None:
             from .background import cover_filter, input_args
 
-            cmd += input_args(background[0], background[1], offset_s=background_offset_s)  # type: ignore[arg-type]
-            vf = f"{cover_filter(w, h)},{_subtitles_filter('k.ass')}"
+            bg_kind = background[1]
+            bg_duration = (background[2] or 0) / 1000.0
+            black_only = bg_kind == "video" and (
+                (background_offset_s >= bg_duration > 0) or -background_offset_s >= dur
+            )
+            if black_only:
+                cmd += ["-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=30:d={dur:.3f}"]
+                vf = _subtitles_filter("k.ass")
+            else:
+                cmd += input_args(background[0], bg_kind, offset_s=background_offset_s)  # type: ignore[arg-type]
+                filters = [cover_filter(w, h)]
+                if bg_kind == "video":
+                    filters.insert(0, "setpts=PTS-STARTPTS")
+                    pads = []
+                    if background_offset_s < 0:
+                        pads.append(
+                            f"start_mode=add:start_duration={-background_offset_s:.6f}"
+                        )
+                    pads.append(f"stop_mode=add:stop_duration={dur:.6f}")
+                    filters.insert(1, f"tpad={':'.join(pads)}:color=black")
+                filters.append(_subtitles_filter("k.ass"))
+                vf = ",".join(filters)
             limit = ["-t", f"{dur + audio_offset_s:.3f}"]  # an endless input: the song's length
         elif video is not None:
             cmd += ["-i", str(video)]

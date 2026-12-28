@@ -1,5 +1,5 @@
 // Left column: all lines of the result with issue / manual / candidate badges,
-// a filter and checkboxes for local rerun.
+// a filter and checkboxes for local rerun / line re-separation.
 
 import { Check } from 'lucide-react';
 import { useEffect, useRef } from 'react';
@@ -71,8 +71,8 @@ export function LineList({ stats, selected, onSelect, checked, onToggleCheck, fi
                 type="button"
                 role="checkbox"
                 aria-checked={isChecked}
-                aria-label={`第 ${s.index + 1} 行用于局部重跑`}
-                title="选择用于局部重跑"
+                aria-label={`第 ${s.index + 1} 行用于局部重跑或二次分离`}
+                title="选择用于局部重跑 / 二次分离"
                 onClick={() => onToggleCheck(s.line.id)}
                 className={cn(
                   'focus-ring mt-0.5 grid size-4 shrink-0 place-items-center rounded border transition',

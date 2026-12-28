@@ -34,6 +34,24 @@ def rms_envelope_db(x: np.ndarray, sr: int, hop_ms: float = 10.0, win_ms: float 
     return np.maximum(db, floor_db).astype(np.float32)
 
 
+def first_audible_ms(x: np.ndarray, sr: int) -> Optional[int]:
+    """First sustained audible point in an audio signal, or None for silence."""
+    hop_ms = 10.0
+    env = rms_envelope_db(x, sr, hop_ms=hop_ms, win_ms=30.0, floor_db=-120.0)
+    audible = env[env > -85.0]
+    if audible.size == 0:
+        return None
+    reference_db = float(np.percentile(audible, 95))
+    threshold_db = max(-80.0, reference_db - 45.0)
+    active = env >= threshold_db
+    run = max(1, int(np.ceil(40.0 / hop_ms)))
+    if active.size < run:
+        return None
+    counts = np.convolve(active.astype(np.int32), np.ones(run, dtype=np.int32), mode="valid")
+    hits = np.flatnonzero(counts >= int(np.ceil(run * 0.8)))
+    return int(round(float(hits[0]) * hop_ms)) if hits.size else None
+
+
 def waveform_peaks(x: np.ndarray, sr: int, samples_per_peak: int) -> tuple[np.ndarray, np.ndarray]:
     """Min/max per bucket of ``samples_per_peak`` samples (bucket k starts at k*spp)."""
     y = to_mono(x)

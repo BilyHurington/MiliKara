@@ -110,7 +110,7 @@ export function SimpleHome() {
   const [mode, setMode] = useState<Mode>(settings?.simple.default_mode ?? 'lrc');
   // the form survives leaving the page (to the settings, the detailed mode …) until the task is added
   const [file, setFile] = usePageDraft<File | null>('simple.file', null);
-  // "video": the video's own picture; "audio": the song's audio + a picture / looped video behind the subtitles
+  // "video": the video's own picture; "audio": the song's audio + a picture / video behind the subtitles
   const [source, setSource] = usePageDraft<'video' | 'audio'>('simple.source', readSource);
   const [background, setBackground] = usePageDraft<File | null>('simple.background', null);
   // 只分离人声：可选的独立音源（音质更好时用它做分离，视频只出画面）
@@ -276,7 +276,7 @@ export function SimpleHome() {
                   )}
                   {background ? (
                     <FileRow file={background} icon={<ImageIcon className="size-5 shrink-0 text-accent" />} onClear={() => setBackground(null)}
-                      note={isImage(background) ? '背景图片' : '背景视频 · 循环播放'} />
+                      note={isImage(background) ? '背景图片' : '背景视频 · 不循环，按需补黑'} />
                   ) : (
                     <DropZone compact accept={BACKGROUND_ACCEPT} onFile={setBackground} title="拖入背景图片或视频（可选）"
                       hint="视频会循环播放、不用它的声音；不选则为纯黑背景。输出画面按背景的比例，长边 1920" />

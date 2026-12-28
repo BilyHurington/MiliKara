@@ -1,4 +1,4 @@
-"""Audio + background picture / looped background video → karaoke video."""
+"""Audio + background picture / background video → karaoke video."""
 
 import os
 import shutil
@@ -46,6 +46,13 @@ def _clip(path, seconds=1.2, size="320x180"):
     return path
 
 
+def _tone(path, onset_s, seconds=5.0, sr=22050):
+    t = np.arange(int(seconds * sr), dtype=np.float32) / sr
+    tone = np.where(t >= onset_s, 0.2 * np.sin(2 * np.pi * 440 * t), 0).astype(np.float32)
+    sf.write(path, tone, sr)
+    return path
+
+
 def _aligned(tmp_path):
     h = S.create_dir(tmp_path / "proj", "song", "plain")
     S.update_settings(h, config={"backend": "scripted"})
@@ -85,32 +92,50 @@ def test_picture_background_is_burned_under_the_subtitles(tmp_path):
     assert S.picture(h)["source"] == "black" and S.picture(h)["width"] == 1920 and S.picture(h)["height"] == 1080
 
 
-def test_background_video_loops_for_the_whole_song_and_comes_before_the_songs_video(tmp_path):
+def test_background_video_is_padded_with_black_around_its_content(tmp_path):
     h = _aligned(tmp_path)
     clip = _clip(tmp_path / "loop.mp4")
     bg = S.set_background(h, clip)
     assert bg.kind == "video" and bg.duration_ms and bg.duration_ms < 2000
-    S.karaoke_preview(h, 4200)  # past the clip's end: taken from the loop
-    out = S.karaoke_burn(h, audio="original")
-    info = probe_media(h.dir / "exports" / out["filename"])
+    preview = S.karaoke_preview(h, 4200)
+    assert Image.open(__import__("io").BytesIO(preview)).convert("RGB").getpixel((10, 10)) == (0, 0, 0)
+    lead_in = S.karaoke_preview(h, 250, background_offset_s=-0.5)
+    assert np.asarray(Image.open(__import__("io").BytesIO(lead_in)).convert("RGB")).mean() < 1
+    content = S.karaoke_preview(h, 800, background_offset_s=-0.5)
+    assert np.asarray(Image.open(__import__("io").BytesIO(content)).convert("RGB")).mean() > 10
+    out = S.karaoke_burn(h, audio="original", background_offset_s=-0.5)
+    output = h.dir / "exports" / out["filename"]
+    info = probe_media(output)
     assert (info["width"], info["height"]) == (1920, 1080) and info["has_audio"]
     assert abs(info["duration_ms"] - 5000) < 300
+    for timestamp, black in ((0.2, True), (0.8, False), (4.2, True)):
+        frame = subprocess.run([ffmpeg_path(), "-v", "error", "-ss", str(timestamp), "-i", str(output),
+                                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                               capture_output=True, check=True).stdout
+        brightness = np.asarray(Image.open(__import__("io").BytesIO(frame)).convert("RGB")).mean()
+        assert bool(brightness < 1) is black
 
 
 def test_background_video_offset_reaches_preview_and_burn(tmp_path, monkeypatch):
     from kara_align.karaoke import render
     from kara_align.karaoke.background import input_args
 
+    assert S.resolve_background_offset(-0.5) == -0.5
+    assert S.resolve_background_offset(trim_background_start=True) == 0.5
+    with pytest.raises(S.ServiceError):
+        S.resolve_background_offset(float("nan"))
+
     h = _aligned(tmp_path)
     clip = _clip(tmp_path / "offset.mp4")
     S.set_background(h, clip)
 
     assert input_args(clip, "video", offset_s=0.5) == [
-        "-ss", "0.500", "-stream_loop", "-1", "-i", str(clip),
+        "-ss", "0.500", "-i", str(clip),
     ]
-    assert input_args(clip, "video", at_s=0.9, duration_ms=1200, offset_s=0.5) == [
-        "-ss", "0.200", "-i", str(clip),
+    assert input_args(clip, "video", at_s=0.4, duration_ms=1200, offset_s=0.5) == [
+        "-ss", "0.900", "-i", str(clip),
     ]
+    assert input_args(clip, "video", offset_s=-0.5) == ["-i", str(clip)]
 
     preview_calls = []
     monkeypatch.setattr(render, "preview_png", lambda *args, **kwargs: preview_calls.append(kwargs) or b"png")
@@ -118,6 +143,8 @@ def test_background_video_offset_reaches_preview_and_burn(tmp_path, monkeypatch)
     assert preview_calls[-1]["background_offset_s"] == 0.5
     assert S.karaoke_preview(h, 0) == b"png"
     assert preview_calls[-1]["background_offset_s"] == 0
+    assert S.karaoke_preview(h, 0, background_offset_s=-0.25) == b"png"
+    assert preview_calls[-1]["background_offset_s"] == -0.25
 
     burn_calls = []
     monkeypatch.setattr(render, "burn", lambda *args, **kwargs: burn_calls.append(kwargs) or args[1])
@@ -125,6 +152,49 @@ def test_background_video_offset_reaches_preview_and_burn(tmp_path, monkeypatch)
     assert burn_calls[-1]["background_offset_s"] == 0.5
     S.karaoke_burn(h, audio="none")
     assert burn_calls[-1]["background_offset_s"] == 0
+    S.karaoke_burn(h, audio="none", background_offset_s=-0.25)
+    assert burn_calls[-1]["background_offset_s"] == -0.25
+
+
+def test_auto_background_offset_aligns_first_audible_onsets(tmp_path, monkeypatch):
+    from kara_align.audio.analysis import first_audible_ms
+    from fastapi.testclient import TestClient
+
+    silent = np.zeros(22050, dtype=np.float32)
+    assert first_audible_ms(silent, 22050) is None
+    onset_path = _tone(tmp_path / "onset.wav", 0.4)
+    onset_audio, _ = sf.read(onset_path, dtype="float32")
+    assert 390 <= first_audible_ms(onset_audio, 22050) <= 410
+
+    monkeypatch.setattr(P.TaskQueue, "_worker", lambda self: None)
+    from kara_align.web.server import create_app
+
+    app = create_app(tmp_path / "workspace")
+    h = app.state.workspace.create("song", "plain")
+    song = _tone(tmp_path / "song.wav", 0.4)
+    S.add_media(h, song, "original")
+
+    bg_audio = _tone(tmp_path / "background.wav", 0.7)
+    background = tmp_path / "background.mp4"
+    subprocess.run([
+        ffmpeg_path(), "-v", "error", "-y", "-f", "lavfi", "-i",
+        "testsrc=size=320x180:rate=25:duration=5", "-itsoffset", "0.2", "-i", str(bg_audio),
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-t", "5", str(background),
+    ], check=True)
+    S.set_background(h, background)
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/projects/{h.project.id}/karaoke/background-offset/suggest")
+        S.set_background(h, _clip(tmp_path / "silent-background.mp4"))
+        no_audio_response = client.post(f"/api/projects/{h.project.id}/karaoke/background-offset/suggest")
+    assert response.status_code == 200, response.text
+    suggestion = response.json()
+    assert abs(suggestion["offset_s"] - 0.5) <= 0.03, suggestion
+    assert abs(suggestion["background_onset_ms"] - 900) <= 30, suggestion
+    assert abs(suggestion["audio_onset_ms"] - 400) <= 10, suggestion
+    assert no_audio_response.status_code == 400
+    assert "没有音轨" in no_audio_response.json()["detail"]
 
 
 def test_task_with_audio_and_background(tmp_path, monkeypatch):

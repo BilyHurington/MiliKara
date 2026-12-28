@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from kara_align.audio.io import load_audio, write_wav
-from kara_align.audio.splice import fmt_gap, normalize_ranges, parse_timepoint, splice_instrumental, vocal_free_gaps
+from kara_align.audio.splice import LEVEL_MATCH_TRIM_DB, fmt_gap, normalize_ranges, parse_timepoint, splice_instrumental, vocal_free_gaps
 
 
 class _Line:
@@ -93,6 +93,33 @@ def test_splice_crossfade_fades_the_right_way(tmp_path):
     for edge in (0.4, 0.8):
         seg = got[0, int((edge - 0.11) * sr):int((edge + 0.11) * sr)]
         assert np.max(np.abs(np.diff(seg))) < 0.25
+
+
+def test_splice_level_match_matches_surrounding_instrumental(tmp_path):
+    sr = 8000
+    t = np.arange(sr) / sr
+    inst = (0.05 * np.sin(2 * np.pi * 110 * t)).astype(np.float32)[None, :]
+    orig = inst + (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)[None, :]
+    op, ip = tmp_path / "o.wav", tmp_path / "i.wav"
+    write_wav(op, orig, sr)
+    write_wav(ip, inst, sr)
+
+    def rms(x):
+        x = x.astype(np.float64)
+        return float(np.sqrt((x * x).mean()))
+
+    mid = slice(int(0.5 * sr), int(0.7 * sr))
+    out_matched, out_plain = tmp_path / "m.wav", tmp_path / "p.wav"
+    splice_instrumental(op, ip, out_matched, [(0.4, 0.8)], fade=0.05, match_level=True)
+    splice_instrumental(op, ip, out_plain, [(0.4, 0.8)], fade=0.05)
+    matched, _ = load_audio(out_matched)
+    plain, _ = load_audio(out_plain)
+    # content is the original (440 Hz vocal), but its level is the instrumental's (slightly below),
+    # not the original's
+    assert np.corrcoef(matched[0, mid], orig[0, mid])[0, 1] > 0.99
+    expected = rms(inst[:, mid]) * 10 ** (LEVEL_MATCH_TRIM_DB / 20)
+    assert abs(rms(matched[:, mid]) - expected) < 0.12 * expected
+    assert abs(rms(plain[:, mid]) - rms(orig[:, mid])) < 0.05 * rms(orig[:, mid])
 
 
 def test_fmt_gap():

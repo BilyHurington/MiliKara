@@ -2,7 +2,7 @@
 // dragging on the waveform, locked, reverted to the model time, compared with
 // retry candidates and local reruns. Nothing is ever overwritten silently.
 
-import { AlertTriangle, ArrowRight, ListChecks, RefreshCw, Sparkles, Wand2 } from 'lucide-react';
+import { AlertTriangle, ArrowRight, GitCompareArrows, ListChecks, RefreshCw, Scissors, Sparkles, Wand2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { player } from '@/audio/player';
 import { STATUS_COLORS } from '@/audio/waveform';
@@ -11,16 +11,17 @@ import { api } from '@/lib/api';
 import { fmtRelative, ROLE_LABEL } from '@/lib/format';
 import type { Issue, Job } from '@/lib/types';
 import {
-  REVIEW_LIST_WIDTH, isOpenProject, ppath, refreshProject, run, selectResult, setLayoutSize, setStep, toast, trackJob, useApp, useJobRunning,
+  REVIEW_LIST_WIDTH, cancelJob, isOpenProject, ppath, refreshProject, run, selectResult, setLayoutSize, setStep, toast, trackJob, useApp, useJob, useJobRunning,
   useProject, useResult, useView,
 } from '@/store/app';
 import { ignoreShortcut, MOD_KEY, SHIFT_KEY } from '@/lib/keys';
-import { Badge, Button, Callout, Card, CardBody, CardHeader, EmptyState, Kbd, PageHeader, ResizeHandle, Select, Stat, Tabs } from '@/components/ui';
+import { Badge, Button, Callout, Card, CardBody, CardHeader, ConfirmButton, EmptyState, Kbd, PageHeader, Progress, ResizeHandle, Select, Stat, Tabs } from '@/components/ui';
 import { CandidatesPanel, RerunsPanel } from './review/Alternatives';
 import { lineStats, unitInfoMap } from './review/helpers';
 import { IssuesPanel } from './review/IssuesPanel';
 import { LineDetail, playUnit } from './review/LineDetail';
 import { LineList, type LineFilter } from './review/LineList';
+import { LineReseparate } from './review/LineReseparate';
 import { INTRO } from '@/lib/guide';
 import { FirstTip, HelpButton } from '@/components/guide/Help';
 
@@ -36,6 +37,8 @@ export function ReviewPage() {
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [tab, setTab] = useState('units');
   const rerunBusy = useJobRunning('align');
+  const alignJob = useJob('align');
+  const alignLive = !!alignJob && (alignJob.status === 'queued' || alignJob.status === 'running');
 
   const info = useMemo(() => unitInfoMap(project), [project]);
   const stats = useMemo(() => (result ? lineStats(project, result) : []), [project, result]);
@@ -96,6 +99,9 @@ export function ReviewPage() {
   const manual = result.units.filter((u) => u.manual).length;
   const nIssues = result.issues.filter((i) => i.severity !== 'info').length;
   const rerunIds = checked.size ? [...checked] : selLineId ? [selLineId] : [];
+  // the 二次分离 tab works on the same checked lines (else the current one), like 局部重跑
+  const separateIds = new Set(rerunIds);
+  const separateTargets = stats.filter((s) => separateIds.has(s.line.id));
   // local reruns are compared inside their parent; one opened directly (e.g. “查看” on the align page) is listed too
   const parentSummaries = view.results.filter((r) => !(r.parent_result_id && !r.coverage.full) || r.id === result.id);
 
@@ -127,12 +133,12 @@ export function ReviewPage() {
           if (j.status === 'succeeded' && j.output?.result_id && isOpenProject(j.project_id)
             && useApp.getState().pv?.project.results.some((r) => r.id === j.output.result_id)) {
             useApp.setState({ compareWithId: j.output.result_id, candidateId: null });
-            setTab('reruns');
+            setTab('compare');
           }
         },
       });
       toast('info', `已开始${lineBounds ? '按边界重排' : '局部重跑'} ${lineIds.length} 行`,
-        lineBounds ? '结果完成后可试听、对比；采用时会替换本行所有人工锁定时间' : '完成后可在“局部重跑”中对比并按行采用');
+        lineBounds ? '结果完成后可试听、对比；采用时会替换本行所有人工锁定时间' : '完成后可在“对比”里按行试听并采用');
     }, '无法开始局部重跑');
   };
   const rerun = () => startRerun(rerunIds);
@@ -245,9 +251,27 @@ export function ReviewPage() {
 
           <Card className="min-w-0 lg:flex-1">
             <CardBody>
+              {alignLive && alignJob && (
+                <div className="mb-3 rounded-lg border border-line bg-surface-2/40 px-3.5 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2 text-[13px]">
+                    <RefreshCw className="size-3.5 animate-spin text-accent" />
+                    <span className="font-medium">{alignJob.label ?? '对齐'}</span>
+                    <span className="tabular text-[11px] text-muted">{Math.round(alignJob.progress * 100)}%</span>
+                    <span className="min-w-0 truncate text-xs text-muted">{alignJob.message || '正在处理…'}</span>
+                    <span className="ml-auto">
+                      <ConfirmButton size="xs" variant="ghost" icon={<X className="size-3.5" />}
+                        question="取消这次对齐？已完成的部分会丢弃" confirmLabel="取消对齐" keepLabel="继续"
+                        onConfirm={() => void run(() => cancelJob(alignJob.id))}>取消</ConfirmButton>
+                    </span>
+                  </div>
+                  <Progress value={alignJob.progress} className="mt-2" label="对齐进度" />
+                  <p className="mt-1 text-[11px] text-subtle">在 CPU 上可能要几分钟；可以关闭页面，回来后顶栏的 Log 里仍有进度。</p>
+                </div>
+              )}
               <Tabs
                 value={tab}
                 onChange={setTab}
+                variant="solid"
                 extra={<HelpButton k="review.detail" />}
                 tabs={[
                   {
@@ -263,6 +287,7 @@ export function ReviewPage() {
                         onRerunReassign={rerunReassign}
                         rerunBusy={rerunBusy}
                         contextTexts={lineTexts}
+                        onOpenSeparation={() => setTab('separate')}
                       />
                     ) : <EmptyState title="选择左侧的一行" />,
                   },
@@ -272,14 +297,31 @@ export function ReviewPage() {
                     content: <IssuesPanel issues={result.issues} lineIndex={lineIndex} onJump={jumpToIssue} />,
                   },
                   {
-                    value: 'candidates',
-                    label: <><Sparkles className="size-3.5" />候选 {nCandLine > 0 && <Badge tone="accent">{nCandLine}</Badge>}</>,
-                    content: selStat ? <CandidatesPanel result={result} lineId={selStat.line.id} /> : <EmptyState title="选择左侧的一行" />,
+                    value: 'compare',
+                    label: <><GitCompareArrows className="size-3.5" />对比 {(nCandLine + nReruns) > 0 && <Badge>{nCandLine + nReruns}</Badge>}</>,
+                    content: selStat ? (
+                      <div className="space-y-5">
+                        <section className="space-y-2">
+                          <h4 className="flex items-center gap-1.5 text-[13px] font-semibold">
+                            <Sparkles className="size-3.5 text-fuchsia-500" />本行候选
+                            {nCandLine > 0 && <Badge tone="accent">{nCandLine}</Badge>}
+                          </h4>
+                          <CandidatesPanel result={result} lineId={selStat.line.id} />
+                        </section>
+                        <section className="space-y-2 border-t border-line pt-4">
+                          <h4 className="flex items-center gap-1.5 text-[13px] font-semibold">
+                            <Wand2 className="size-3.5 text-cyan-500" />局部重跑
+                            {nReruns > 0 && <Badge>{nReruns}</Badge>}
+                          </h4>
+                          <RerunsPanel result={result} lineId={selLineId} />
+                        </section>
+                      </div>
+                    ) : <EmptyState title="选择左侧的一行" />,
                   },
                   {
-                    value: 'reruns',
-                    label: <><Wand2 className="size-3.5" />局部重跑 {nReruns > 0 && <Badge>{nReruns}</Badge>}</>,
-                    content: <RerunsPanel result={result} lineId={selLineId} />,
+                    value: 'separate',
+                    label: <><Scissors className="size-3.5" />二次分离 {checked.size > 0 && <Badge tone="accent">{checked.size}</Badge>}</>,
+                    content: selStat ? <LineReseparate stat={selStat} targets={separateTargets} /> : <EmptyState title="选择左侧的一行" />,
                   },
                 ]}
               />

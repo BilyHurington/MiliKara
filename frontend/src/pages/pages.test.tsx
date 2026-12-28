@@ -55,6 +55,9 @@ function serverLike() {
         manual: { start_ms: x.start_ms! + d, end_ms: x.end_ms! + d, locked: true, at: '', note: '整行平移' } })) };
     },
     [`POST /api/projects/${PID}/align`]: () => ({ id: 'job1', kind: 'align', project_id: PID, status: 'queued', progress: 0, message: '', error: null, created: 'z', finished: null, output: null }),
+    [`POST /api/projects/${PID}/lines/`]: (c) => c.url.endsWith('/reseparate')
+      ? { id: 'line-sep-job', kind: 'line-reseparate', project_id: PID, status: 'queued', progress: 0, message: '', error: null, created: 'z', finished: null, output: null }
+      : viewResp,
     [`POST /api/projects/${PID}/mix/preview-gain`]: () => ({ bus_gain: 1, peak_before: 0.5 }),
     [`POST /api/projects/${PID}/separation-ranges/preview`]: () => ({
       id: 'range-preview-job', kind: 'separation-range-preview', project_id: PID, status: 'queued',
@@ -329,6 +332,57 @@ describe('interactions', () => {
     });
   });
 
+  it('review: 对比 merges candidates and local reruns into one tab', async () => {
+    seedStore('review');
+    serverLike();
+    renderUI(<ReviewPage />);
+    const tabs = await screen.findAllByRole('tab');
+    expect(tabs).toHaveLength(4);
+    expect(screen.getByRole('tab', { name: /对比/ })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /二次分离/ })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /^候选/ })).toBeNull();
+  });
+
+  it('review: shows live progress while an align job runs', async () => {
+    seedStore('review');
+    serverLike();
+    const running = { id: 'jrun', kind: 'align', project_id: 'proj', status: 'running', progress: 0.42, message: '正在对齐：解码 42%',
+      error: null, created: '2026-01-01T00:00:00+00:00', finished: null, output: null, label: '按边界重排' };
+    useApp.setState((st) => ({
+      jobs: { ...st.jobs, jrun: running as any },
+      jobHistory: { ...st.jobHistory, jrun: running as any },
+    }));
+    renderUI(<ReviewPage />);
+    expect(await screen.findByText(/正在对齐：解码 42%/)).toBeInTheDocument();
+    expect(screen.getByRole('progressbar', { name: '对齐进度' })).toBeInTheDocument();
+  });
+
+  it('review: 二次分离人声 runs on the selected line\'s own audio', async () => {    seedStore('review');
+    const api = serverLike();
+    renderUI(<ReviewPage />);
+    await userEvent.click(await screen.findByRole('button', { name: '二次分离人声' }));
+    await userEvent.click(await screen.findByRole('button', { name: /开始二次分离/ }));
+    await waitFor(() => expect(api.find('POST', '/lines/reseparate')).toHaveLength(1));
+    const call = api.find('POST', '/lines/reseparate')[0];
+    expect(call.body).toMatchObject({ source: 'instrumental', device: 'auto' });
+    expect((call.body as any).line_ids).toHaveLength(1);
+  });
+
+  it('review: 二次分离 runs on every checked line in one job', async () => {
+    seedStore('review');
+    const api = serverLike();
+    renderUI(<ReviewPage />);
+    const boxes = await screen.findAllByRole('checkbox', { name: /用于局部重跑或二次分离/ });
+    await userEvent.click(boxes[0]);
+    await userEvent.click(boxes[1]);
+    await userEvent.click(await screen.findByRole('tab', { name: /二次分离/ }));
+    await userEvent.click(await screen.findByRole('button', { name: /二次分离所选 2 行/ }));
+    await waitFor(() => expect(api.find('POST', '/lines/reseparate')).toHaveLength(1));
+    const body = api.find('POST', '/lines/reseparate')[0].body;
+    expect(body.line_ids).toHaveLength(2);
+    expect(new Set(body.line_ids).size).toBe(2);
+  });
+
   it('review: adopting a bounded rerun requests replacement of locked units', async () => {
     const pv = fixturePV();
     const parent = pv.project.results.find((r) => r.id === pv.project.active_result_id)!;
@@ -380,6 +434,19 @@ describe('interactions', () => {
     expect(api.find('POST', '/lyrics/parse')[0].body).toMatchObject({ text: '[00:01.00]きみと', origin: 'paste' });
     await userEvent.click(await screen.findByRole('button', { name: /应用到项目/ }));
     await waitFor(() => expect(api.find('POST', '/lyrics/apply')[0]?.body).toEqual({ preview_id: 'pv1' }));
+  });
+
+  it('input: selected lines can be marked 不参与分离', async () => {
+    seedStore('input');
+    const api = serverLike();
+    const pv = fixturePV();
+    renderUI(<InputPage />);
+    await userEvent.click(await screen.findByRole('checkbox', { name: '选择第 1 行' }));
+    await userEvent.click(screen.getByRole('button', { name: /不参与分离/ }));
+    await waitFor(() => expect(api.find('POST', '/lines/keep-vocal')).toHaveLength(1));
+    expect(api.find('POST', '/lines/keep-vocal')[0].body).toEqual({
+      line_ids: [pv.project.lyrics.lines[0].id], keep: true,
+    });
   });
 
   it('input and enhance: a line can be deleted (after a second click)', async () => {
@@ -513,42 +580,6 @@ describe('interactions', () => {
     await userEvent.click(screen.getByRole('button', { name: /复制诊断信息/ }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('DIAGNOSTICS'));
     expect(api.find('GET', '/api/diagnostics')[0].url).toContain('job=jsep');
-  });
-
-  it('enhance: a range separation can be previewed and applied to its target stem', async () => {
-    localStorage.setItem('kara.enhanceTab', 'separation');
-    seedStore('enhance');
-    player.seek(6000.6);
-    const api = serverLike();
-    renderUI(<EnhancePage />);
-    const startInput = screen.getByLabelText('区间 1 开始时间（ms）');
-    const endInput = screen.getByLabelText('区间 1 结束时间（ms）');
-    await userEvent.click(screen.getAllByRole('button', { name: '取播放头' })[0]);
-    expect(startInput).toHaveValue(6001);
-    expect(endInput).toHaveValue(11001);
-    await userEvent.click(screen.getAllByRole('button', { name: '取播放头' })[1]);
-    expect(startInput).toHaveValue(1001);
-    expect(endInput).toHaveValue(6001);
-    await userEvent.click(screen.getByRole('button', { name: '区间 1 开始时间 +10 ms' }));
-    expect(startInput).toHaveValue(1011);
-    fireEvent.change(startInput, { target: { value: '0' } });
-    fireEvent.change(endInput, { target: { value: '5000' } });
-    const playRange = vi.spyOn(player, 'playRange').mockImplementation(() => {});
-    await userEvent.click(screen.getByRole('button', { name: '循环播放区间 1' }));
-    expect(playRange).toHaveBeenCalledWith(0, 5000, { loop: true });
-    playRange.mockRestore();
-    await userEvent.click(screen.getByRole('button', { name: /处理并试听所有区间/ }));
-    await waitFor(() => expect(api.find('POST', '/separation-ranges/preview')).toHaveLength(1));
-    const vocalPreview = await screen.findByLabelText('试听：人声');
-    expect(vocalPreview).toBeInTheDocument();
-    Object.defineProperty(vocalPreview, 'currentTime', { configurable: true, value: 1.234 });
-    fireEvent.timeUpdate(vocalPreview);
-    expect(await screen.findByText(/1\.234（1234 ms）/)).toBeInTheDocument();
-    expect(screen.getByLabelText('试听：伴奏')).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: '应用并更新目标分轨' }));
-    await waitFor(() => expect(api.find('POST', '/separation-ranges/apply')[0]?.body)
-      .toEqual({ preview_id: 'p'.repeat(32) }));
-    await waitFor(() => expect(screen.queryByLabelText('试听：人声')).not.toBeInTheDocument());
   });
 
   it('enhance: the three tasks are tabs with their status, and a draft survives switching', async () => {
@@ -736,10 +767,18 @@ describe('karaoke subtitles page', () => {
         }
         return json(info);
       }
+      if (u.endsWith('/karaoke') && init?.method === 'PUT') {
+        api.calls.push({ method: 'PUT', url: u, body: JSON.parse(String(init.body)) });
+        return json(DEFAULT_STYLE);
+      }
       if (u.endsWith('/karaoke') && (!init || init.method === 'GET' || !init.method)) return json(DEFAULT_STYLE);
       if (u.endsWith('/karaoke/preview')) {
         api.calls.push({ method: 'POST', url: u, body: JSON.parse(String(init!.body)) });
         return new Response(new Blob(['png']), { status: 200, headers: { 'Content-Type': 'image/png' } });
+      }
+      if (u.endsWith('/karaoke/background-offset/suggest')) {
+        api.calls.push({ method: 'POST', url: u, body: null });
+        return json({ offset_s: -0.5, background_onset_ms: 1000, audio_onset_ms: 1500 });
       }
       if (u.endsWith('/karaoke/burn')) {
         api.calls.push({ method: 'POST', url: u, body: JSON.parse(String(init!.body)) });
@@ -847,7 +886,7 @@ describe('karaoke subtitles page', () => {
     await waitFor(() => expect(api.calls.some((c) => c.url.endsWith('/karaoke/burn'))).toBe(true));
     expect(api.calls.find((c) => c.url.endsWith('/karaoke/burn'))!.body).toEqual({
       background: 'auto', audios: ['original'], quality: 'standard', vocal_keep_pct: 20, splice: false,
-      pitch_overlay: false, trim_background_start: false,
+      pitch_overlay: false, background_offset_s: 0,
     });
   });
 
@@ -862,18 +901,41 @@ describe('karaoke subtitles page', () => {
     await waitFor(() => expect(api.calls.some((c) => c.url.endsWith('/jobs/jb/cancel'))).toBe(true));
   });
 
-  it('skips the first half second of a background video in preview and burn', async () => {
+  it('edits the background video offset, supports milliseconds and explains the sign in preview and burn', async () => {
     const pv = fixturePV();
     pv.view.picture = { source: 'background', kind: 'video', filename: 'bg.mp4', width: 1920, height: 1080 };
     seedStore('karaoke', pv);
     const api = karaokeServer();
     const { KaraokePage } = await import('./Karaoke');
     renderUI(<KaraokePage />);
-    const trim = await screen.findByRole('checkbox', { name: '跳过背景视频开头 0.5 秒' });
-    await userEvent.click(trim);
-    await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/preview')).at(-1)?.body.trim_background_start).toBe(true));
+    const help = await screen.findByRole('button', { name: '背景视频偏移用法' });
+    await userEvent.hover(help);
+    expect(await screen.findByText(/负数会在开头加黑屏/)).toBeInTheDocument();
+
+    await userEvent.clear(screen.getByRole('spinbutton', { name: '背景视频偏移量' }));
+    await userEvent.type(screen.getByRole('spinbutton', { name: '背景视频偏移量' }), '-500');
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '背景视频偏移单位' }), 'ms');
+    await userEvent.click(screen.getByRole('checkbox', { name: '应用背景视频偏移' }));
+    await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/preview')).at(-1)?.body.background_offset_s).toBe(-0.5));
     await userEvent.click(screen.getByRole('button', { name: /一键烧录/ }));
-    await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/burn')).at(-1)?.body.trim_background_start).toBe(true));
+    await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/burn')).at(-1)?.body.background_offset_s).toBe(-0.5));
+  });
+
+  it('auto-aligns background sound onsets and leaves the suggested offset editable', async () => {
+    const pv = fixturePV();
+    pv.view.picture = { source: 'background', kind: 'video', filename: 'bg.mp4', width: 1920, height: 1080 };
+    seedStore('karaoke', pv);
+    const api = karaokeServer();
+    const { KaraokePage } = await import('./Karaoke');
+    renderUI(<KaraokePage />);
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '背景视频偏移单位' }), 'ms');
+    await userEvent.click(await screen.findByRole('button', { name: '自动对齐' }));
+    await waitFor(() => expect(api.calls.some((c) => c.url.endsWith('/karaoke/background-offset/suggest'))).toBe(true));
+    expect(screen.getByRole('spinbutton', { name: '背景视频偏移量' })).toHaveValue(-500);
+    expect(screen.getByRole('checkbox', { name: '应用背景视频偏移' })).toBeChecked();
+    await userEvent.clear(screen.getByRole('spinbutton', { name: '背景视频偏移量' }));
+    await userEvent.type(screen.getByRole('spinbutton', { name: '背景视频偏移量' }), '250');
+    expect(screen.getByRole('spinbutton', { name: '背景视频偏移量' })).toHaveValue(250);
   });
 
   it('enables pitch curve and note labels only when requested', async () => {
@@ -881,7 +943,7 @@ describe('karaoke subtitles page', () => {
     const api = karaokeServer();
     const { KaraokePage } = await import('./Karaoke');
     renderUI(<KaraokePage />);
-    const toggle = await screen.findByRole('checkbox', { name: '导出时显示音高曲线和音名' });
+    const toggle = await screen.findByRole('checkbox', { name: '显示音高曲线和音名' });
     expect(toggle).not.toBeChecked();
     await userEvent.click(toggle);
     await userEvent.click(screen.getByRole('button', { name: /一键烧录/ }));

@@ -6,6 +6,7 @@ succeeds; cancelled or failed jobs never produce a completed result.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import traceback
@@ -17,6 +18,8 @@ from ..interfaces import CancelToken, Cancelled
 from ..models import new_id, utcnow
 
 FINISHED_JOB_TTL_S = 3600.0  # finished jobs are forgotten after this
+
+_NUMBERS = re.compile(r"\d+")  # "已用 0:03" / "12%" tick: the same stage, only its numbers move
 
 JobStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 
@@ -73,6 +76,16 @@ _KIND = {"align": "对齐", "separate": "人声分离", "separation-range-previe
          "calibrate": "自动匹配偏移", "mix": "混音导出"}
 
 
+def _console(job: "Job", text: str) -> None:
+    """A job's start / stage / end also as a line in the run log (and the terminal that shows it)."""
+    try:
+        from ..diagnostics import console_line
+
+        console_line(f"[{_KIND.get(job.kind, job.kind)}] {text}")
+    except Exception:  # reporting must never fail the job
+        pass
+
+
 class JobManager:
     """Two pools: ``heavy`` (model inference / separation, serialized) and ``light``."""
 
@@ -94,10 +107,13 @@ class JobManager:
                 self._finish(job, "cancelled", message="已取消")
                 return
             job.status = "running"
+            _console(job, f"开始 {job.id}")
             try:
                 if heavy:
                     def wait(msg: str) -> None:
-                        job.message = msg
+                        if msg != job.message:
+                            job.message = msg
+                            _console(job, msg)
                     out = run_heavy(lambda: fn(job), wait, job.cancel_token, holder=f"详细模式的{_KIND.get(kind, kind)}")
                 else:
                     out = fn(job)
@@ -120,12 +136,16 @@ class JobManager:
         return job
 
     def _finish(self, job: Job, status: JobStatus, message: str) -> None:
+        was_running = job.status == "running"
         job.status = status
         job.message = message
         job.finished = utcnow()
         job.finished_at = time.monotonic()
         if status == "succeeded":
             job.progress = 1.0
+        if was_running:
+            _console(job, {"succeeded": "完成", "failed": f"失败：{job.error or message}",
+                           "cancelled": "已取消"}.get(status, message))
 
     def _prune(self) -> None:
         """Finished jobs are kept for a while (the page polls them, and may come back to one), then
@@ -162,9 +182,20 @@ class JobManager:
 
 
 def progress_setter(job: Job) -> Callable[[float, str], None]:
+    last_text = job.message
+    last_line = 0.0  # monotonic time of the last line written for this job
+
     def set_progress(frac: float, message: str = "") -> None:
+        nonlocal last_text, last_line
         job.progress = max(0.0, min(1.0, float(frac)))
         if message:
             job.message = message
+            now = time.monotonic()
+            # stage changes go in at once; a ticker that only counts seconds is one line / 3 s
+            same_stage = _NUMBERS.sub("#", message) == _NUMBERS.sub("#", last_text)
+            if message != last_text and (last_line == 0.0 or not same_stage or now - last_line >= 3.0):
+                last_text = message
+                last_line = now
+                _console(job, f"{int(job.progress * 100)}% {message}")
         job.cancel_token.check()
     return set_progress

@@ -91,6 +91,12 @@ export function ReadingsCard() {
     }
   }, '修改歌词语言失败');
 
+  const confirmAll = () => run(async () => {
+    const pv = await api.post<ProjectView & { confirmed: number }>(ppath('/readings/confirm-all'), {});
+    setPV(pv);
+    toast('ok', `已确认 ${pv.confirmed ?? 0} 处待确认读音`, '这些读音已锁定，规则与 AI 不再覆盖');
+  }, '一键确认失败');
+
   return (
     <Card>
       <CardHeader
@@ -131,6 +137,17 @@ export function ReadingsCard() {
             <Badge tone="warn">不确定</Badge>
             <span className="flex items-center gap-1"><Lock className="size-3" />已确认</span>
           </div>
+          {counts.uncertain > 0 && (
+            <Tip content="把所有「不确定」的读音标记为已确认：读音本身不变，只是锁定，规则与 AI 不再覆盖">
+              <span>
+                <ConfirmButton size="sm" variant="soft" icon={<Lock className="size-3.5" />}
+                  question={`确认全部 ${counts.uncertain} 处待确认读音？确认后规则与 AI 不再覆盖它们。`}
+                  confirmLabel="全部确认" keepLabel="先不确认" onConfirm={confirmAll}>
+                  一键确认（{counts.uncertain}）
+                </ConfirmButton>
+              </span>
+            </Tip>
+          )}
         </div>
 
         <p className="text-xs leading-5 text-subtle">
