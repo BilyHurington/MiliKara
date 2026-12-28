@@ -131,3 +131,23 @@ def test_apply_same_matches_the_previous_reading(tmp_path):
     assert n == 1
     assert first.reading == second.reading == "くん"
     assert third.reading == "あなた"
+
+
+@pytest.mark.parametrize("text", ["君と愛", "愛 45%", "愛 45.5%"])
+@pytest.mark.parametrize("target", ["zh", "yue"])
+def test_language_switch_uses_line_context_around_confirmed_word(tmp_path, text, target):
+    h = _project(tmp_path, f"[00:01]{text}\n[00:03]{text}")
+    S.set_lyrics_language(h, "ja")
+    first, other = h.project.lyrics.sung_lines()
+    seg = first.segments[0]
+    S.set_segment_reading(h, first.id, seg.id, seg.reading)
+    locked = seg.model_dump()
+    S.set_lyrics_language(h, target)
+    first, other = S.open_dir(h.dir).project.lyrics.sung_lines()
+    assert first.segments[0].model_dump() == locked
+
+    def readings(line):
+        return [(s.surface, s.lang, [u.reading for u in s.units]) for s in line.segments[1:]]
+
+    assert readings(first) == readings(other)
+    assert any(s.units for s in first.segments[1:])

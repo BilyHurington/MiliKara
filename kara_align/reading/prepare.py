@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Optional, Sequence
 
 from ..models import SUNG_KINDS, Line, LyricsDoc, Segment, SegmentAlignMode, SegmentRubyScript, Unit
@@ -93,18 +94,34 @@ def prepare_line(line: Line, lang_hint: Optional[str] = None, *, overwrite_rule:
 
 
 def _refresh_unprotected(line: Line, lang_hint: Optional[str]) -> None:
+    """Read the whole line for phrase, language and number context. A locked
+    boundary through a newly formed word only forces that run to be reread."""
     lang = detect_lang(line.text, lang_hint)
+    fresh = rule_segments_for(line.text, lang)
+    boundaries = {0: 0}
+    pos = 0
+    for i, seg in enumerate(fresh, 1):
+        pos += len(seg.surface)
+        boundaries[pos] = i
+
+    def keep(seg: Segment) -> bool:
+        return _is_protected(seg) or seg.reading_source not in ("rule", "none")
+
     out: list[Segment] = []
-    for seg in line.segments:
-        if _is_protected(seg) or seg.reading_source not in ("rule", "none"):
-            out.append(seg)
-            continue
-        if seg.surface in ("%", "％", ".", "．") and seg.units and seg.lang == lang:
-            out.append(seg)  # the preceding number supplied the reading context
-            continue
-        fresh = rule_segments_for(seg.surface, seg.lang if seg.lang in READING_LANGS else lang)
-        _reuse_ids([seg], fresh)
-        out.extend(fresh)
+    pos = 0
+    for protected, group in groupby(line.segments, key=keep):
+        old = list(group)
+        end = pos + sum(len(seg.surface) for seg in old)
+        if protected:
+            out.extend(old)
+        else:
+            if pos in boundaries and end in boundaries:
+                replacement = fresh[boundaries[pos]:boundaries[end]]
+            else:
+                replacement = rule_segments_for(line.text[pos:end], lang)
+            _reuse_ids(old, replacement)
+            out.extend(replacement)
+        pos = end
     line.segments = out
 
 
@@ -224,8 +241,7 @@ def _reuse_ids(old: Sequence[Segment], new: Sequence[Segment]) -> None:
 def set_doc_language(doc: LyricsDoc, lang: str) -> int:
     """Point the document at another language; the next :func:`prepare_doc` re-derives rule readings.
 
-    Rule segments carry the language they were read in, and ``_refresh_unprotected`` trusts it, so
-    it is rewritten here — otherwise switching zh→yue would keep the pinyin segments forever.
+    The refresh uses the language of the full line even when only part of it can be changed.
     Manual / AI / confirmed readings are the user's and are never touched.  Returns the number of
     segments relabelled.
     """
