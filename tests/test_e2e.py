@@ -518,3 +518,30 @@ def test_independent_voice_retime_http(tmp_path):
     saved = S.open_dir(root / pid).project.result(result.id)
     assert [u for u in saved.units if u.line_id == first.id] == before
     assert next(u for u in saved.units if u.line_id == second.id).start_ms == 1100
+
+
+@pytest.mark.parametrize("bounds", [(3001, 3900), (3000, 3899), (3000, 3900), (3020, 3880)])
+def test_bounded_rerun_uses_only_complete_frames(tmp_path, bounds):
+    h = _project(tmp_path, "plain")
+    lid = h.project.lyrics.sung_lines()[1].id
+    part = S.run_align(h, line_ids=[lid], line_bounds={lid: bounds}, force_line_ids=[lid])
+    assert all(u.status == "ok" and bounds[0] <= u.start_ms < u.end_ms <= bounds[1] for u in part.units)
+    tiny = S.run_align(h, line_ids=[lid], line_bounds={lid: (3001, 3021)}, force_line_ids=[lid])
+    assert all(u.status == "failed" and "帧数不足" in u.reason for u in tiny.units)
+
+
+def test_bounded_rerun_preserves_hard_anchor(tmp_path):
+    from kara_align.models import LineAnchor
+
+    h = _project(tmp_path, "lrc")
+    line = h.project.lyrics.sung_lines()[1]
+    line.anchor = LineAnchor(abs_ms=3000, tolerance_ms=81)
+    full = S.run_align(h)
+    with pytest.raises(S.ServiceError, match="硬锚点"):
+        S.run_align(h, line_ids=[line.id], line_bounds={line.id: (3400, 3900)}, force_line_ids=[line.id])
+    part = S.run_align(h, line_ids=[line.id], line_bounds={line.id: (3081, 3900)}, force_line_ids=[line.id])
+    assert all(u.status == "failed" and "硬锚点" in u.reason for u in part.units)
+    part = S.run_align(h, line_ids=[line.id], line_bounds={line.id: (3061, 3900)}, force_line_ids=[line.id])
+    S.adopt_lines(h, full.id, [line.id], from_result_id=part.id, override_locked=True)
+    saved = S.open_dir(h.dir).project.result().lines[1]
+    assert saved.anchor_kind == "hard" and saved.anchor_ms == 3000 and saved.start_ms == 3080

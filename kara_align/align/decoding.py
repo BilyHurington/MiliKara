@@ -7,6 +7,7 @@ repeated choruses and repeated syllables stay distinct.
 
 from __future__ import annotations
 
+import math
 import re
 
 from dataclasses import dataclass, field
@@ -364,7 +365,7 @@ def decode_task(
         out.reason = "该任务中没有可转为 token 的单元"
         return out
     if em.num_frames == 0:
-        out.reason = "解码窗口为空"
+        out.reason = "解码窗口为空，帧数不足，请扩大时间范围"
         return out
     frame_ms = fm.frame_ms
     anchors: list[AnchorSpec] = []
@@ -374,9 +375,11 @@ def decode_task(
         out.anchor_ms[a.line_id] = (a.ms, a.kind)
         ti = first_tok[a.line_id]
         if a.kind == "hard":
-            anchors.append(AnchorSpec(ti, "hard", fm.ms_to_frame(a.ms),
-                                      lo_frame=fm.ms_to_frame(a.ms - a.tolerance_ms),
-                                      hi_frame=fm.ms_to_frame(a.ms + a.tolerance_ms)))
+            lo = fm.ms_to_frame(a.ms - a.tolerance_ms)
+            hi = fm.ms_to_frame(a.ms + a.tolerance_ms)
+            if a.strict:
+                lo, hi = math.ceil(lo), math.floor(hi)
+            anchors.append(AnchorSpec(ti, "hard", fm.ms_to_frame(a.ms), lo_frame=lo, hi_frame=hi))
         else:
             anchors.append(AnchorSpec(ti, "soft", fm.ms_to_frame(a.ms),
                                       sigma_frames=cfg.soft_sigma_ms * sigma_scale * task.sigma_scale / frame_ms,
@@ -388,6 +391,8 @@ def decode_task(
                          tail_penalty=TAIL_FILLER_COST if task.free_tail else None)
     except NoFeasiblePath as e:
         out.reason = e.reason
+        if any(a.strict for a in task.anchors):
+            out.reason += "，请调整重排范围或修改、解除硬锚点"
         return out
     out.feasible = True
     out.mean_acoustic = path.mean_acoustic

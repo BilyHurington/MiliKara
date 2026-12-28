@@ -3368,6 +3368,11 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
         start_ms, end_ms = bounds[lid]
         if start_ms < 0 or end_ms <= start_ms or end_ms > original.duration_ms:
             raise ServiceError(f"行 {lid} 的行首/行尾范围无效")
+        anchor = snap.lyrics.line(lid).anchor
+        if anchor is not None and anchor.hard and (
+            start_ms > anchor.abs_ms + anchor.tolerance_ms or end_ms <= anchor.abs_ms - anchor.tolerance_ms
+        ):
+            raise ServiceError(f"行 {lid} 的重排范围与硬锚点冲突，请调整范围或修改、解除硬锚点")
     # stems of a replaced original are never used (not as input, not for singing / rest detection)
     roles = ["original"] + (["vocals"] if stems_current(snap) else [])
     if cfg.audio_role not in roles:

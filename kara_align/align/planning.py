@@ -40,6 +40,7 @@ class TaskAnchor:
     ms: int
     kind: str  # 'soft' | 'hard'
     tolerance_ms: int = 0
+    strict: bool = False  # explicit bounds must not expand the tolerance to adjacent frames
 
 
 @dataclass
@@ -137,12 +138,13 @@ def plan_bounded_lines(doc: LyricsDoc, line_ids: list[str], ranges: dict[str, tu
         if line is None:
             continue
         start_ms, end_ms = ranges[lid]
-        start, end = _frames(start_ms, end_ms, frame_map, num_frames)
-        if num_frames == 0:
-            continue
-        start = min(num_frames - 1, start)
-        end = min(num_frames, max(start + 1, end))
-        tasks.append(Task(f"bounded-{lid}", line.voice, [lid], [lid], start, end, [], "window"))
+        # Unlike a context window, a user range may only contain complete frames.
+        start = min(num_frames, max(0, math.ceil(frame_map.ms_to_frame(start_ms))))
+        end = max(start, min(num_frames, math.floor(frame_map.ms_to_frame(end_ms))))
+        anchors = []
+        if line.anchor is not None and line.anchor.hard:
+            anchors.append(TaskAnchor(lid, line.anchor.abs_ms, "hard", line.anchor.tolerance_ms, strict=True))
+        tasks.append(Task(f"bounded-{lid}", line.voice, [lid], [lid], start, end, anchors, "window"))
     return tasks
 
 
