@@ -1,16 +1,14 @@
-import * as Popover from '@radix-ui/react-popover';
-import { Activity, Download, Moon, Redo2, Sparkles, Sun, Undo2, X } from 'lucide-react';
+import { Download, Moon, Redo2, Sparkles, Sun, Undo2 } from 'lucide-react';
 import { cn } from '@/lib/format';
-import { errorHint } from '@/lib/errorHints';
-import { DiagnosticsButton } from '@/components/DiagnosticsButton';
 import { HelpButton } from '@/components/guide/Help';
 import { ShortcutsButton } from '@/components/guide/Shortcuts';
 import { MOD_KEY, SHIFT_KEY } from '@/lib/keys';
-import { cancelJob, isOpenProject, ppath, projectName, run, setTheme, STEPS, useApp } from '@/store/app';
+import { ppath, setTheme, STEPS, useApp } from '@/store/app';
 import { hasActiveTasks, setUi, useSimple } from '@/store/simple';
 import { redo, undo } from '@/store/edits';
 import { DownloadButton } from '@/components/DownloadButton';
-import { Badge, ConfirmButton, IconButton, Kbd, Progress, Tip } from '@/components/ui';
+import { Badge, IconButton, Tip } from '@/components/ui';
+import { LogIndicator } from './LogPanel';
 
 export function Topbar() {
   const pv = useApp((s) => s.pv);
@@ -38,22 +36,22 @@ export function Topbar() {
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-1.5">
         {pv && (
-          <>
+          <div className="hidden items-center gap-1 lg:flex">
             <IconButton label={`撤销人工修改的时间（${nUndo}） ${MOD_KEY}+Z`} disabledReason="还没有可撤销的时间修改（只记录人工检查中对单元时间的修改）"
               disabled={!nUndo} onClick={() => void undo()}><Undo2 className="size-4" /></IconButton>
             <IconButton label={`重做（${nRedo}） ${MOD_KEY}+${SHIFT_KEY}+Z`} disabledReason="没有可重做的修改"
               disabled={!nRedo} onClick={() => void redo()}><Redo2 className="size-4" /></IconButton>
             <span className="mx-1 h-5 w-px bg-line" />
-          </>
+          </div>
         )}
-        <JobsIndicator />
+        <LogIndicator />
         {pv && (
           <Tip content="下载便携项目包（含音频），可在另一台电脑导入">
             <DownloadButton href={ppath('/package?include_audio=1')} big check={false} size="sm" variant="ghost" aria-label="下载项目包"
-              icon={<Download className="size-4" />}><span className="hidden md:inline">项目包</span></DownloadButton>
+              icon={<Download className="size-4" />}><span className="hidden lg:inline">项目包</span></DownloadButton>
           </Tip>
         )}
-        {pv && <ShortcutsButton />}
+        {pv && <span className="hidden lg:inline-flex"><ShortcutsButton /></span>}
         <span className="mx-1 h-5 w-px bg-line" />
         {/* same place as the simple mode's “详细模式” switch */}
         <button onClick={() => setUi('simple')} title="切换到极简模式：放入视频和歌词，一键生成卡拉OK视频；任务队列也在那里"
@@ -68,69 +66,6 @@ export function Topbar() {
         </button>
       </div>
     </header>
-  );
-}
-
-function JobsIndicator() {
-  const jobs = Object.values(useApp((s) => s.jobs));
-  const inProject = useApp((s) => !!s.pv);
-  const active = jobs.filter((j) => j.status === 'queued' || j.status === 'running');
-  if (!jobs.length) {
-    return (
-      <Tip content={<span>没有进行中的操作（对齐、分离、生成视频等会显示在这里）。{inProject && <>快捷键见旁边的键盘按钮，或按 <Kbd>?</Kbd></>}</span>}>
-        <span tabIndex={0} className="focus-ring hidden items-center gap-1.5 rounded px-2 text-xs text-subtle lg:flex"><Activity className="size-3.5" />空闲</span>
-      </Tip>
-    );
-  }
-  return (
-    <Popover.Root>
-      <Popover.Trigger asChild>
-        <button className={cn('focus-ring flex h-8 items-center gap-2 rounded-lg px-2.5 text-xs font-medium transition',
-          active.length ? 'bg-accent-soft text-accent' : 'text-muted hover:bg-surface-2')}>
-          {active.length ? <span className="relative flex size-2"><span className="absolute inline-flex size-full animate-ping rounded-full bg-accent opacity-60" /><span className="relative inline-flex size-2 rounded-full bg-accent" /></span> : <Activity className="size-3.5" />}
-          <span className="hidden md:inline">{active.length ? `${active.length} 个操作进行中` : '操作'}</span>
-        </button>
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Content align="end" sideOffset={8} aria-label="进行中的操作" className="z-50 w-80 animate-in rounded-xl border border-line bg-surface p-2 shadow-[var(--shadow-pop)]">
-          <div className="px-2 pt-1 pb-2 text-xs font-semibold text-muted">详细模式的操作（极简模式的任务在“极简模式”里）</div>
-          <div className="space-y-1">
-            {jobs.map((j) => {
-              const live = j.status === 'queued' || j.status === 'running';
-              return (
-                <div key={j.id} className="rounded-lg px-2 py-2 hover:bg-surface-2">
-                  <div className="flex flex-wrap items-center gap-2 text-[13px]">
-                    <span className="font-medium">{j.label ?? j.kind}</span>
-                    {j.project_id && !isOpenProject(j.project_id) && (
-                      <span className="max-w-32 truncate text-xs text-muted" title={projectName(j.project_id) ?? undefined}>· {projectName(j.project_id) ?? '其他项目'}</span>
-                    )}
-                    <Badge tone={{ queued: 'neutral', running: 'accent', succeeded: 'ok', failed: 'danger', cancelled: 'neutral' }[j.status] as any}>
-                      {{ queued: '排队中', running: '运行中', succeeded: '完成', failed: '失败', cancelled: '已取消' }[j.status]}
-                    </Badge>
-                    {live && (
-                      <span className="ml-auto">
-                        <ConfirmButton size="xs" variant="ghost" aria-label={`取消${j.label ?? ''}`} icon={<X className="size-3.5" />}
-                          question="取消这个操作？" confirmLabel="取消操作" keepLabel="继续" onConfirm={() => void run(() => cancelJob(j.id))} />
-                      </span>
-                    )}
-                  </div>
-                  {live && <Progress value={j.progress} className="mt-2" label={`${j.label ?? j.kind}进度`} />}
-                  <div className={cn('mt-1 truncate text-xs', j.status === 'failed' ? 'text-danger' : 'text-muted')} title={j.error ?? j.message}>
-                    {j.error ?? j.message}
-                  </div>
-                  {j.status === 'failed' && (
-                    <div className="mt-1 space-y-1">
-                      {errorHint(j.error) && <div className="text-xs text-muted">{errorHint(j.error)}</div>}
-                      <DiagnosticsButton jobId={j.id} />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
   );
 }
 
