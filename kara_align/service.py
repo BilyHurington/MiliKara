@@ -934,6 +934,35 @@ def set_segment_reading(h: ProjectHandle, line_id: str, segment_id: str, reading
     return n
 
 
+def set_line_words(h: ProjectHandle, line_id: str, expected: list[dict], words: list[dict]) -> None:
+    from .reading.word_edit import apply_word_edit
+
+    with h.lock:
+        ln = _line(h, line_id)
+        try:
+            apply_word_edit(ln, expected, words)
+        except ValueError as e:
+            raise ServiceError(str(e)) from e
+        h.save()
+
+
+def restore_line_words(h: ProjectHandle, line_id: str, expected: list[dict], restore: list[dict]) -> None:
+    from .models import Segment
+
+    with h.lock:
+        ln = _line(h, line_id)
+        if [s.model_dump(mode="json") for s in ln.segments] != expected:
+            raise ServiceError("歌词读音已被其他操作修改，请重新打开编辑器")
+        try:
+            segments = [Segment.model_validate(raw) for raw in restore]
+        except ValueError as e:
+            raise ServiceError(str(e)) from e
+        if not segments or len({s.id for s in segments}) != len(segments) or "".join(s.surface for s in segments) != ln.text:
+            raise ServiceError("无法恢复：词组与本行歌词不一致")
+        ln.segments = segments
+        h.save()
+
+
 def set_segment_hidden(h: ProjectHandle, line_id: str, segment_id: str, hidden: bool) -> None:
     """Show (or hide) a segment without a reading: brackets the AI took for a reading (宿敵(ライバル))."""
     with h.lock:

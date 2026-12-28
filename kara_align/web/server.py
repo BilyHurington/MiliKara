@@ -181,6 +181,23 @@ class SegmentBody(BaseModel):
     apply_same: bool = False  # also apply to every other segment with the same surface
 
 
+class WordEditItem(BaseModel):
+    surface: str
+    reading: str = ""
+    units: Optional[list[str]] = None
+    lang: Optional[str] = None
+
+
+class WordEditBody(BaseModel):
+    expected: list[dict[str, Any]]
+    words: list[WordEditItem]
+
+
+class WordRestoreBody(BaseModel):
+    expected: list[dict[str, Any]]
+    restore: list[dict[str, Any]]
+
+
 class HiddenBody(BaseModel):
     hidden: bool
 
@@ -1240,6 +1257,28 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         count = guard(S.set_segment_reading, h, line_id, segment_id, body.reading, body.units, body.confirm,
                       body.ruby, body.apply_same, body.ruby_script, body.ruby_text, body.align_mode)
         return view(h, updated_same=count)
+
+    @app.put("/api/projects/{pid}/lines/{line_id}/words")
+    def line_words(pid: str, line_id: str, body: WordEditBody):
+        h = handle(pid)
+        try:
+            guard(S.set_line_words, h, line_id, body.expected, [w.model_dump() for w in body.words])
+        except S.ServiceError as e:
+            if "其他操作" in str(e):
+                raise HTTPException(409, str(e)) from e
+            raise
+        return view(h)
+
+    @app.put("/api/projects/{pid}/lines/{line_id}/words/restore")
+    def line_words_restore(pid: str, line_id: str, body: WordRestoreBody):
+        h = handle(pid)
+        try:
+            guard(S.restore_line_words, h, line_id, body.expected, body.restore)
+        except S.ServiceError as e:
+            if "其他操作" in str(e):
+                raise HTTPException(409, str(e)) from e
+            raise
+        return view(h)
 
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}/hidden")
     def segment_hidden(pid: str, line_id: str, segment_id: str, body: HiddenBody):

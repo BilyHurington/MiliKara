@@ -14,6 +14,7 @@ import {
   Badge, Button, Callout, Card, CardBody, CardHeader, ConfirmButton, Dialog, EmptyState, Field, Input, Segmented, Select, Switch, Tip,
 } from '@/components/ui';
 import { HelpButton } from '@/components/guide/Help';
+import { WordGroupsDialog } from './WordGroups';
 
 type Filter = 'all' | 'uncertain' | 'manual';
 
@@ -61,6 +62,7 @@ export function ReadingsCard() {
   const [busy, setBusy] = useState(false);
   const [lastReport, setLastReport] = useState<{ prepared: string[]; kept: string[]; rederived: string[]; regrouped?: string[]; messages: string[] } | null>(null);
   const [editing, setEditing] = useState<{ line: Line; seg: Segment } | null>(null);
+  const [wordLine, setWordLine] = useState<Line | null>(null);
   const [audioOpen, setAudioOpen] = useState(false);
   const hasAudio = !!view.audio.original?.available;
 
@@ -195,12 +197,13 @@ export function ReadingsCard() {
         ) : (
           <ol className="divide-y divide-line overflow-hidden rounded-xl border border-line">
             {shown.map((line) => (
-              <LineRow key={line.id} line={line} index={project.lyrics.lines.indexOf(line) + 1} onEdit={(seg) => setEditing({ line, seg })} />
+              <LineRow key={line.id} line={line} index={project.lyrics.lines.indexOf(line) + 1} onEdit={(seg) => setEditing({ line, seg })} onWords={() => setWordLine(line)} />
             ))}
           </ol>
         )}
       </CardBody>
       {editing && <EditReadingDialog line={editing.line} seg={editing.seg} onClose={() => setEditing(null)} />}
+      {wordLine && <WordGroupsDialog line={wordLine} onClose={() => setWordLine(null)} />}
       {audioOpen && (
         <AudioReadingsDialog
           projectId={project.id}
@@ -213,7 +216,7 @@ export function ReadingsCard() {
   );
 }
 
-function LineRow({ line, index, onEdit }: { line: Line; index: number; onEdit: (s: Segment) => void }) {
+function LineRow({ line, index, onEdit, onWords }: { line: Line; index: number; onEdit: (s: Segment) => void; onWords: () => void }) {
   const noUnits = line.segments.every((s) => !readable(s) && !s.hidden);
   return (
     <li className="group flex gap-4 px-4 py-3 hover:bg-surface-2/40">
@@ -233,6 +236,7 @@ function LineRow({ line, index, onEdit }: { line: Line; index: number; onEdit: (
         {line.translation && <div className="mt-1.5 text-xs text-subtle">{line.translation}</div>}
       </div>
       <div className="shrink-0 self-start pt-1 opacity-40 transition group-hover:opacity-100 focus-within:opacity-100">
+        <Button size="xs" variant="ghost" onClick={onWords}>拆分 / 合并</Button>
         <DeleteLineButton line={line} index={index} />
       </div>
     </li>
