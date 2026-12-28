@@ -1723,3 +1723,28 @@ def test_opus_review_server_security_concurrency_and_picker(tmp_path, monkeypatc
             if client.get(f"/api/jobs/{r_imp1.json()['id']}").json()["status"] == "succeeded":
                 break
             time.sleep(0.02)
+
+
+@pytest.mark.parametrize("second_start,second_end", [(500, 3900), (500, 2300), (1300, 4900)])
+def test_listening_windows_respect_each_voice(second_start, second_end):
+    from kara_align.models import Calibration, LineTiming
+    from kara_align.reading.audio_reading import _windows_from_lrc, _windows_from_result
+
+    doc = LyricsDoc(lines=[
+        Line(text="傍が好き", imported_start_ms=500),
+        Line(text="傍が好き", voice="secondary", imported_start_ms=second_start),
+        Line(text="明日", imported_start_ms=4000),
+        Line(text="今日", voice="secondary", imported_start_ms=5000),
+    ])
+    result = types.SimpleNamespace(issues=[], lines=[
+        LineTiming(line_id=ln.id, start_ms=ln.imported_start_ms, end_ms=end)
+        for ln, end in zip(doc.lines, [3900, second_end, 6000, 6800])
+    ])
+    aligned = _windows_from_result(result, doc, 8000)
+    lrc = _windows_from_lrc(doc, Calibration(), 8000)
+    for ln, timing in zip(doc.lines, result.lines):
+        for windows in (aligned, lrc):
+            start, end = windows[ln.id]
+            assert start < timing.start_ms < timing.end_ms < end
+    assert lrc[doc.lines[0].id] == (200, 4200)
+    assert lrc[doc.lines[1].id] == (second_start - 300, 5200)

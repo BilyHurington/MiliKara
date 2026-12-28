@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-from ..align.calibration import effective_line_starts
+from ..align.calibration import effective_line_ends, effective_line_starts
 from ..align.decoding import decode_task, prepare
 from ..align.emission_cache import EmissionCache, emission_cache_key
 from ..align.planning import Task
@@ -82,26 +82,37 @@ def _timeline_mono_16k(h, asset: AudioAsset, target_duration_ms: int) -> np.ndar
     return out
 
 
+def _voice_neighbors(doc: LyricsDoc, timed: dict):
+    """Return adjacent timed entries within each independent singing part."""
+    voices = {}
+    for line in doc.sung_lines():
+        if line.id in timed:
+            voices.setdefault(line.voice, []).append(line.id)
+    for ids in voices.values():
+        for i, lid in enumerate(ids):
+            yield (lid, timed[ids[i - 1]] if i else None,
+                   timed[ids[i + 1]] if i + 1 < len(ids) else None)
+
+
 def _windows_from_result(result: AlignmentResult, doc: LyricsDoc, duration_ms: int) -> dict[str, tuple[int, int]]:
     windows: dict[str, tuple[int, int]] = {}
     timed = [lt for lt in result.lines if lt.start_ms is not None and lt.end_ms is not None and lt.end_ms > lt.start_ms]
-    order_ids = [ln.id for ln in doc.sung_lines()]
     by_id = {lt.line_id: lt for lt in timed}
-    ordered = [by_id[lid] for lid in order_ids if lid in by_id]
     flagged_lines = {
         i.line_id
         for i in result.issues
         if i.line_id and i.code in ("low_confidence", "token_gap", "short_unit", "long_unit", "line_incomplete")
     }
-    for i, lt in enumerate(ordered):
+    for lid, prev, nxt in _voice_neighbors(doc, by_id):
+        lt = by_id[lid]
         is_flagged = lt.line_id in flagged_lines or bool(lt.flags)
         s = lt.start_ms - PAD_LEFT_MS
         e = lt.end_ms + (1000 if is_flagged else 350)
-        if i > 0 and ordered[i - 1].end_ms is not None:
-            mid_prev = (ordered[i - 1].end_ms + lt.start_ms) // 2
-            s = max(s, mid_prev)
-        if i + 1 < len(ordered) and ordered[i + 1].start_ms is not None:
-            nxt_s = ordered[i + 1].start_ms
+        if prev is not None:
+            # Even overlapping lines in one voice must retain their first word.
+            s = max(s, min(lt.start_ms, (prev.end_ms + lt.start_ms) // 2))
+        if nxt is not None:
+            nxt_s = nxt.start_ms
             bound = max((lt.end_ms + nxt_s) // 2, nxt_s - 100) if is_flagged else (lt.end_ms + nxt_s) // 2
             e = min(e, max(lt.end_ms + 100, bound))
         s = max(0, s)
@@ -114,19 +125,13 @@ def _windows_from_result(result: AlignmentResult, doc: LyricsDoc, duration_ms: i
 
 def _windows_from_lrc(doc: LyricsDoc, calibration, duration_ms: int) -> dict[str, tuple[int, int]]:
     eff = effective_line_starts(doc, calibration)
-    sung = doc.sung_lines()
-    timed_idx = [(i, ln, eff[ln.id][0]) for i, ln in enumerate(sung) if ln.id in eff]
+    ends = effective_line_ends(doc, calibration)
     windows: dict[str, tuple[int, int]] = {}
-    for pos, (i, ln, start) in enumerate(timed_idx):
-        s = max(0, int(start) - 300)
-        if pos + 1 < len(timed_idx):
-            nxt_start = timed_idx[pos + 1][2]
-            e = min(duration_ms, max(s + 800, int(nxt_start) + 200))
-        else:
-            e = min(duration_ms, s + 8000)
-        if e - s > MAX_WINDOW_MS:
-            e = s + MAX_WINDOW_MS
-        windows[ln.id] = (s, e)
+    for lid, _, nxt in _voice_neighbors(doc, eff):
+        s = max(0, eff[lid][0] - 300)
+        end_hint = ends.get(lid, nxt[0] if nxt else None)
+        e = max(s + 800, end_hint + PAD_RIGHT_MS) if end_hint is not None else s + 8000
+        windows[lid] = (s, min(duration_ms, e, s + MAX_WINDOW_MS))
     return windows
 
 
