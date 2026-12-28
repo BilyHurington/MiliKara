@@ -526,6 +526,25 @@ describe('interactions', () => {
     expect(units).toHaveValue('');
   });
 
+  it('accepts mixed kana units but rejects a spelling mismatch', async () => {
+    localStorage.removeItem('kara.enhanceTab');
+    seedStore('enhance');
+    const api = serverLike();
+    renderUI(<EnhancePage />);
+    await userEvent.click((await screen.findAllByRole('button', { name: /^君/ }))[0]);
+    const editor = within(await screen.findByRole('dialog', { name: /修改读音：君/ }));
+    const save = editor.getByRole('button', { name: '保存' });
+    const units = editor.getByRole('textbox', { name: /发音单元/ });
+    fireEvent.change(editor.getByRole('textbox', { name: /^读音/ }), { target: { value: 'メッセージ' } });
+    fireEvent.change(units, { target: { value: 'め / せ / ー / じ' } });
+    expect(save).toBeDisabled();
+    fireEvent.change(units, { target: { value: 'め / っ / せ / ー / じ' } });
+    await userEvent.click(save);
+    await waitFor(() => expect(api.find('PUT', '/segments/').at(-1)?.body).toMatchObject({
+      reading: 'メッセージ', units: ['め', 'っ', 'せ', 'ー', 'じ'], apply_same: false,
+    }));
+  });
+
   it('enhance: a reading can be applied to every same word at once', async () => {
     localStorage.removeItem('kara.enhanceTab');
     const pv = fixturePV();
@@ -540,6 +559,7 @@ describe('interactions', () => {
     const dialog = await screen.findByRole('dialog', { name: /修改读音：君/ });
     const same = within(dialog).getByRole('switch', { name: /相同的词一起改（还有 1 处「君」）/ });
     expect(same).not.toBeChecked();
+    fireEvent.change(within(dialog).getByRole('textbox', { name: /^读音/ }), { target: { value: 'くん' } });
     await userEvent.click(same);
     expect(within(dialog).getByText(/将更新以下 1 处/)).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole('button', { name: '保存' }));

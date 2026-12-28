@@ -171,7 +171,7 @@ export function ReadingsCard() {
 
         <p className="text-xs leading-5 text-subtle">
           日语按拍整理：拗音合并（きゃ），促音「っ」、拨音「ん」、长音「ー」各自保留为单元。
-          中文 / 粤语每个汉字一个单元，读音为不带声调的拼音 / 粤拼；对齐时要么转写成日语拍节送进日语模型（mms-mixed 后端），要么直接用字母送进 MMS_FA（mms-fa 后端，更准）。
+          中文 / 粤语每个汉字一个单元，读音为不带声调的拼音 / 粤拼；对齐时要么转写成日语拍节送进日语模型（mms-mixed 后端），要么直接用字母送进 MMS_FA（mms-fa 后端，首次使用约 317 MB）。
           单纯改变分组而不改变读音不会改善声学路径；真正的提升来自正确读音。
         </p>
 
@@ -326,13 +326,13 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
     .filter(({ segment: s }) => s.id !== seg.id && !s.hidden && s.surface === seg.surface
       && (isLatinWord ? (s.lang === 'en' || s.lang === 'ja') : s.lang === seg.lang)
       && !s.confirmed && s.reading_source !== 'manual'
-      && (!s.reading || toHiragana(s.reading) === toHiragana(reading.trim()))),
-    [project.lyrics.lines, seg, isLatinWord, reading]);
+      && (!s.reading || toHiragana(s.reading) === toHiragana(seg.reading ?? ''))),
+    [project.lyrics.lines, seg, isLatinWord]);
   const sameCount = sameMatches.length;
   const [applySame, setApplySame] = useState(false);
   const unitList = splitUnits(units);
   const joined = unitList.join('');
-  const mismatch = unitList.length > 0 && reading.trim() !== '' && joined !== reading.trim();
+  const mismatch = unitList.length > 0 && reading.trim() !== '' && toHiragana(joined) !== toHiragana(reading.trim());
   const kanaReading = isKanaText(reading.trim());
 
   const pick = (cand: string) => {
@@ -349,7 +349,7 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
   const save = () => run(async () => {
     setBusy(true);
     try {
-      const pv = await api.put<ProjectView>(ppath(`/lines/${line.id}/segments/${seg.id}`), {
+      const pv = await api.put<ProjectView & { updated_same?: number }>(ppath(`/lines/${line.id}/segments/${seg.id}`), {
         reading: reading.trim(),
         units: unitList.length ? unitList : null,
         confirm,
@@ -360,7 +360,7 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
         apply_same: applySame && sameCount > 0,
       });
       setPV(pv);
-      toast('ok', `已更新「${seg.surface}」`, `${reading.trim()}${confirm ? ' · 已确认' : ''}${applySame && sameCount > 0 ? ` · 相同的 ${sameCount} 处一并更新` : ''}`);
+      toast('ok', `已更新「${seg.surface}」`, `${reading.trim()}${confirm ? ' · 已确认' : ''}${applySame && sameCount > 0 ? ` · 另更新 ${pv.updated_same ?? sameCount} 处` : ''}`);
       onClose();
     } finally {
       setBusy(false);
@@ -451,7 +451,7 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
             <Switch checked={applySame} onChange={setApplySame}
               label={`相同的词一起改（还有 ${sameCount} 处「${seg.surface}」）`} />
             {applySame && <div className="rounded-lg bg-surface-2 px-3 py-2 text-xs text-subtle">
-              将更新以下 {sameCount} 处：{sameMatches.map(({ line: l }, i) => <div key={i}>「{l.text}」</div>)}
+              将更新以下 {sameCount} 处同读音的未锁定词{sameMatches.map(({ line: l }, i) => <div key={i}>「{l.text}」</div>)}
             </div>}
           </>
         )}

@@ -378,11 +378,14 @@ def set_same_surface_readings(doc: LyricsDoc, *, surface: str, lang: str, readin
                               ruby: Optional[str] = None, skip_id: Optional[str] = None,
                               ruby_script: Optional[str] = None, ruby_text: Optional[str] = None,
                               align_mode: Optional[str] = None,
-                              match_langs: Optional[Sequence[str]] = None) -> int:
+                              match_langs: Optional[Sequence[str]] = None,
+                              previous_reading: Optional[str] = None) -> int:
     """Apply a manual reading to every other segment with the same surface and language —
     one fix for 君 fixes them all.  Hidden segments (brackets set aside) stay untouched.
     Returns how many were updated."""
     allowed_langs = set(match_langs) if match_langs is not None else {lang}
+    # Compare against the original reading, before applying the correction.
+    match = to_hiragana(reading if previous_reading is None else previous_reading)
     n = 0
     for ln in doc.lines:
         if ln.kind not in SUNG_KINDS:
@@ -390,7 +393,7 @@ def set_same_surface_readings(doc: LyricsDoc, *, surface: str, lang: str, readin
         for seg in ln.segments:
             if (seg.id == skip_id or seg.hidden or seg.surface != surface or seg.lang not in allowed_langs
                     or seg.confirmed or seg.reading_source == "manual"
-                    or (seg.reading and to_hiragana(seg.reading) != to_hiragana(reading))):
+                    or (seg.reading and to_hiragana(seg.reading) != match)):
                 continue
             set_segment_reading(
                 ln, seg.id, reading, units, source="manual", confirm=confirm, ruby=ruby,

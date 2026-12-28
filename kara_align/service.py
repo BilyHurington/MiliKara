@@ -913,14 +913,18 @@ def set_segment_reading(h: ProjectHandle, line_id: str, segment_id: str, reading
 
     with h.lock:
         ln = _line(h, line_id)
+        previous = next((s for s in ln.segments if s.id == segment_id), None)
+        if previous is None:
+            raise ServiceError(f"没有这个片段：{segment_id}")
+        previous_reading, previous_lang = previous.reading or "", previous.lang
         try:
             seg = _set(
                 ln, segment_id, reading, units, source="manual", confirm=confirm, ruby=ruby,
                 ruby_script=ruby_script, ruby_text=ruby_text, align_mode=align_mode,
             )
             match_langs = ("en", "ja") if has_latin(seg.surface) else None
-            n = set_same_surface_readings(h.project.lyrics, surface=seg.surface, lang=seg.lang,
-                                          reading=reading, units=units, confirm=confirm, ruby=ruby,
+            n = set_same_surface_readings(h.project.lyrics, surface=seg.surface, lang=previous_lang,
+                                          previous_reading=previous_reading, reading=reading, units=units, confirm=confirm, ruby=ruby,
                                           skip_id=segment_id, ruby_script=ruby_script,
                                           ruby_text=ruby_text, align_mode=align_mode,
                                           match_langs=match_langs) if apply_same else 0

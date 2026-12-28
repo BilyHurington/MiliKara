@@ -120,3 +120,14 @@ def test_explicit_backend_is_sticky_until_auto_is_requested(tmp_path):
     S.update_settings(h, config={"backend": "mms-mixed"})
     S.set_lyrics_language(h, "ja")
     assert h.project.config.backend == "mms-mixed"
+
+
+def test_apply_same_matches_the_previous_reading(tmp_path):
+    h = _project(tmp_path, "[00:01.00]君と\n[00:02.00]君と\n[00:03.00]君と")
+    lines = h.project.lyrics.lines
+    first, second, third = [line.segments[0] for line in lines]
+    third.reading = "あなた"
+    n = S.set_segment_reading(h, lines[0].id, first.id, "クン", ["く", "ん"], apply_same=True)
+    assert n == 1
+    assert first.reading == second.reading == "くん"
+    assert third.reading == "あなた"

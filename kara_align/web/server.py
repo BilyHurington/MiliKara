@@ -1237,9 +1237,9 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}")
     def segment_reading(pid: str, line_id: str, segment_id: str, body: SegmentBody):
         h = handle(pid)
-        guard(S.set_segment_reading, h, line_id, segment_id, body.reading, body.units, body.confirm, body.ruby,
-              body.apply_same, body.ruby_script, body.ruby_text, body.align_mode)
-        return view(h)
+        count = guard(S.set_segment_reading, h, line_id, segment_id, body.reading, body.units, body.confirm,
+                      body.ruby, body.apply_same, body.ruby_script, body.ruby_text, body.align_mode)
+        return view(h, updated_same=count)
 
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}/hidden")
     def segment_hidden(pid: str, line_id: str, segment_id: str, body: HiddenBody):
