@@ -1271,7 +1271,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     # the title card is taller than one lyric row: the column leaves it the room it needs, so the
     # lyrics below (still unsung) never run into it
     entry_shift = 0
-    if column and title_lines and card_slot is not None and pitch > 0:
+    if column and title_lines and info_place == "column" and card_slot is not None and pitch > 0:
         card_h = block_height(title_lines, style, W, k, family, card_slot[1])
         legs = legend_entries(project, style)
         below_card = card_h / 2 + (block_height([r[0] for r in legs], style, W, k, family, card_slot[1]) + 18 * k
@@ -1283,8 +1283,10 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
         # reaches past the line takes at least one row
         entry_shift = max(0, math.ceil(below_card / pitch - 0.2))
     anchors: list[tuple[float, float]] = []  # (song time, entry index)
-    if title_lines and card_slot is not None:
-        anchors.append((max(0.0, float(info.start_ms)), 0.0))
+    if title_lines and info_place == "column":
+        # A delayed title must not push the first lyric past its sung start.
+        title_start = min(info.start_ms, laid[0].start) if laid else info.start_ms
+        anchors.append((float(title_start), 0.0))
     else:
         anchors.append((0.0, 0.0))  # an empty lead: the first lyric scrolls up into place
     for i, ll in enumerate(laid):
@@ -1296,9 +1298,14 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
             if cd_from > anchors[-1][0]:
                 anchors.append((cd_from, entry))
         anchors.append((ll.start, entry))
-    if (card_slot is not None and credit_lines and info.outro and orig_duration
-            and orig_duration - info.outro_duration_ms > info.start_ms + info.duration_ms):
-        anchors.append((orig_duration - info.outro_duration_ms, float(len(laid) + 1) + entry_shift))
+    outro_start = orig_duration - info.outro_duration_ms
+    show_credits = bool(card_slot and credit_lines and info.outro and orig_duration
+                        and outro_start > info.start_ms + info.duration_ms)
+    if show_credits and info_place == "column":
+        outro_start = max(outro_start, max((ll.end for ll in laid), default=0))
+        show_credits = outro_start < orig_duration
+        if show_credits:
+            anchors.append((outro_start, float(len(laid) + 1) + entry_shift))
 
     def scroll(t: float) -> float:
         if t <= anchors[0][0]:
@@ -1350,7 +1357,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
         """The song-info card comes first on the reading line: it keeps it until the first lyric has to
         appear (a card and a lyric never share the line), so that lyric waits for the card to go."""
         nonlocal prompter_card_t1
-        if not (title_lines and card_slot is not None and laid):
+        if not (title_lines and info_place == "column" and laid):
             return
         card_t0 = max(0.0, info.start_ms + audio_offset_ms)
         card_t1 = min(card_t0 + info.duration_ms, laid[0].start + time_offset_ms - max(0, tm.fade_out_ms))
@@ -1358,25 +1365,35 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
             prompter_card_t1 = card_t1
             laid[0].show_from = max(laid[0].show_from, int(round(card_t1 - time_offset_ms)))
 
+    pinned_y = [read_y] * len(laid)
     if center:
         # A line is on screen the whole time it is in the column (from the bottom edge to the top),
         # not just while it is the active row — the stacked-window schedule does not apply.
         if lay.center_scroll == "prompter" and not stepped:
             # a teleprompter pins one line on the reading line at a time: a line appears lead_in_ms
             # before it is sung and stays up to hold_ms after it.  Overlapping singing
-            # intervals can briefly share the reading line so neither loses its start.
+            # intervals use adjacent rows so neither loses its start.
             lead = max(0, tm.lead_in_ms)
             hold = max(0, tm.hold_ms)
             least = min_hold_ms(style)
+            row_step = pitch * max(1.0, lay.current_scale / 100.0)
+            direction = 1 if read_y <= H / 2 else -1
+            row_ends: list[float] = []
             for i, ll in enumerate(laid):
                 previous_end = laid[i - 1].show_to if i else 0
-                # A long hold must never hide the next line's first sung syllable.  When
-                # singing overlaps, both lines may briefly share the reading line.
+                # A long hold must never hide the next line's first sung syllable.
                 ll.show_from = min(ll.start, max(0, ll.start - lead, previous_end))
                 next_start = laid[i + 1].start if i + 1 < len(laid) else None
                 ll.show_to = ll.end + max(hold, least)
                 if next_start is not None:
                     ll.show_to = min(ll.show_to, max(ll.end, next_start))
+                row = next((r for r, end in enumerate(row_ends) if end <= ll.show_from), len(row_ends))
+                if row == len(row_ends):
+                    row_ends.append(0)
+                row_ends[row] = ll.show_to
+                # Prefer the side with more space, alternating around the reading line.
+                offset = (row + 1) // 2 if row % 2 else -(row // 2)
+                pinned_y[i] += direction * offset * row_step
             _prompter_card()  # the card owns the reading line before the first lyric
         else:
             below = (H - read_y) / pitch + 1.0  # rows still below the reading line (off the bottom)
@@ -1807,7 +1824,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
                     cuts = [t_from, t_to]
                 # the collision box is only approximate for a moving line: use where it starts
                 box_y = y_of(entry, t_from) if column else (
-                    read_y if center else main_y)
+                    pinned_y[li] if center else main_y)
                 box_ruby_y = box_y - main_size * sc - gap * sc
                 box_line_top = (box_ruby_y - ruby_size * sc) if has_ruby else (box_y - main_size * sc)
                 box_bottom = box_y + ((trans_gap + trans_size) if (ll.translation and per_line_trans) else 0)
@@ -1835,7 +1852,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
                             main_y = y_of(entry, a)
                             dy = y_of(entry, b) - main_y
                         else:
-                            main_y = read_y
+                            main_y = pinned_y[li]
                         ruby_y = main_y - main_size * sc - gap * sc
                         line_top = (ruby_y - ruby_size * sc) if has_ruby else (main_y - main_size * sc)
                     # ease in on the first stretch, out on the last (never while the line is sung)
@@ -1958,10 +1975,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
         # song, the credits (when there are any) taking over for the outro
         panel_y = card_top if under_panel else None
         song_t1 = song_end if song_end is not None else max(0.0, info.start_ms + audio_offset_ms) + info.duration_ms
-        credits_t0 = song_t1 - info.outro_duration_ms
-        if (not credit_lines or not info.outro or not orig_duration
-                or orig_duration - info.outro_duration_ms <= info.start_ms + info.duration_ms):
-            credits_t0 = None
+        credits_t0 = outro_start + audio_offset_ms if show_credits else None
 
         if title_lines:
             t0 = max(0.0, info.start_ms + audio_offset_ms)

@@ -326,7 +326,26 @@ def test_prompter_never_starts_after_next_singing(tmp_path, hold_ms, first_end, 
     text, _ = S.karaoke_ass(h)
     events = _main_events_for(text, "君")
     assert events and min(l.split(",")[1] for l in events) <= "0:00:05.00"
+    same_row = _pos_y(_main_events_for(text, "窓")[0]) == _pos_y(events[0])
+    assert same_row == (first_end <= 5000)
     assert any("\\kf" in l and "\\kf0}" not in l for l in events)
+
+
+def test_column_credits_wait_until_singing_ends(tmp_path):
+    h = _project(tmp_path)
+    st = h.project.karaoke
+    st.layout.position = "center"
+    st.layout.center_scroll = "flow"
+    st.info.enabled = True
+    st.info.placement = "column"
+    st.info.duration_ms = 1000
+    st.info.outro_duration_ms = 3000
+    st.info.fields = ["title", "composer"]
+    h.project.lyrics.meta.title = "Title"
+    h.project.lyrics.lines.append(Line(text="作曲：Composer", kind="meta", sing=False))
+    text, _ = S.karaoke_ass(h)
+    credits = [l for l in text.splitlines() if l.startswith("Dialogue") and "Composer" in l]
+    assert credits and min(l.split(",")[1] for l in credits) >= "0:00:05.40"
 
 
 def test_enlarged_line_applies_advance_once(tmp_path):
