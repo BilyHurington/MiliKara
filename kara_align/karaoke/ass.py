@@ -322,6 +322,12 @@ def build_chunks(line: Line, times: dict[str, tuple[Optional[int], Optional[int]
         if not ruby_cfg.enabled or seg.show_ruby is False:
             return False  # (False: this word never, set in the reading editor)
         custom = (seg.ruby_text or "").strip()
+        # A Western word can have a Japanese reading. Match the printed text,
+        # preserving mixed kanji/kana labels and explicit per-word exceptions.
+        if (ruby_cfg.hide_latin and has_latin(seg.surface) and not has_kanji(seg.surface)
+                and not _has_kana(seg.surface)
+                and not (ruby_cfg.keep_latin_overrides and (seg.show_ruby is True or custom))):
+            return False
         if custom:
             return True
         if not (seg.units and (seg.lang == "ja" or _has_kana_units(seg))):

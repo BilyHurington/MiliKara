@@ -819,6 +819,8 @@ class KaraokeRuby(_KaraokeBase):
     script: RubyScript = "hiragana"
     target: Literal["kanji", "all"] = "kanji"
     targets: Optional[list[RubyTargetKind]] = None
+    hide_latin: bool = False  # suppress Western ruby without rewriting per-word choices
+    keep_latin_overrides: bool = True
     size_pct: int = Field(default=45, ge=20, le=80)  # of the lyric size
     gap: int = Field(default=2, ge=-20, le=60)  # px between ruby and lyric
     fit: Literal["widen", "overflow"] = "widen"
@@ -830,7 +832,7 @@ class KaraokeRuby(_KaraokeBase):
     color_unsung: str = _color("#FFFFFF")
     color_sung: str = _color("#2F80ED")
     outline_color: str = _color("#0B1F3A")
-    # the outline once sung ("" = the same); shown when the ruby sweeps with the lyric (sweep "base")
+    # the outline once sung ("" = the same), following the chosen ruby sweep
     outline_color_sung: str = _color("", follow=True)
     outline: float = Field(default=3.0, ge=0, le=12)
 

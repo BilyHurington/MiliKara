@@ -277,9 +277,7 @@ export function StylePanel({ style, onChange, fonts, defaultFont, defaultSection
                   onChange={(v) => patch((s) => { s.ruby.outline_color_sung = v === s.ruby.outline_color ? '' : v; })} />
               </>
             ) : <p className="text-xs text-subtle">与歌词相同的颜色和描边</p>}
-            {(R.follow_colors ? T.outline_color_sung : R.outline_color_sung) && R.sweep !== 'base' && (
-              <p className="text-xs text-subtle">注音的已唱描边只在“注音 → 唱过的部分”选“与歌词对齐”时显示。</p>
-            )}
+
           </ColorGroup>
           <ColorGroup title="翻译">
             <ColorField label="文字" value={Tr.color} onChange={(v) => patch((s) => { s.translation.color = v; })} />
@@ -378,6 +376,14 @@ export function StylePanel({ style, onChange, fonts, defaultFont, defaultSection
                 ]}
               />
             </Row>
+            <Switch checked={!!R.hide_latin} onChange={(v) => patch((s) => { s.ruby.hide_latin = v; })}
+              label="整首隐藏英文注音" />
+            {R.hide_latin && <div className="space-y-1 border-l-2 border-accent/40 pl-3">
+              <Switch checked={R.keep_latin_overrides !== false}
+                onChange={(v) => patch((s) => { s.ruby.keep_latin_overrides = v; })}
+                label="保留单词设为显示或自定义的注音" />
+              <p className="text-xs text-subtle">按西文原词匹配，关闭后恢复原设置。发音和时间不变。</p>
+            </div>}
             <Row label="注音过宽时">
               <Segmented value={R.fit} onChange={(v) => patch((s) => { s.ruby.fit = v; })}
                 options={[{ value: 'widen', label: '加宽歌词' }, { value: 'overflow', label: '允许超出' }]} />

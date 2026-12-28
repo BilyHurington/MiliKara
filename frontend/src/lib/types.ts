@@ -300,10 +300,11 @@ export interface KaraokeStyle {
     outline: number; shadow: number; shadow_color: string; shadow_opacity: number;
   };
   ruby: {
+    hide_latin?: boolean; keep_latin_overrides?: boolean;
     enabled: boolean; script: RubyScript; target: 'kanji' | 'all'; targets?: RubyTargetKind[] | null; size_pct: number; gap: number;
     fit: 'widen' | 'overflow'; sweep: 'own' | 'base'; follow_colors: boolean; font: string; color_unsung: string; color_sung: string;
     outline_color: string; outline: number;
-    /** the outline once sung ('' = the same); shown when the ruby sweeps with the lyric */
+    /** the outline once sung ('' = the same) */
     outline_color_sung?: string;
   };
   translation: {

@@ -1516,3 +1516,26 @@ def test_word_boundaries_keep_current_timings_and_restore_only_the_real_snapshot
         S.restore_line_words(h, line.id, snapshot(), snapshot())
     S.restore_line_words(h, line.id, snapshot(), before)
     assert snapshot() == before and S.staleness(h.project, h.project.result()) is None
+
+
+def test_batch_hide_western_ruby_keeps_explicit_exceptions_and_times():
+    line = _line()
+    first = _seg("Hey", "へい")
+    forced = _seg("Hello", "はろー")
+    forced.show_ruby = True
+    custom = _seg("Star", "すたー")
+    custom.ruby_text = "スター"
+    line.segments = [first, forced, custom, line.segments[0]]
+    line.text = "".join(s.surface for s in line.segments)
+    st = KaraokeStyle()
+    st.ruby.target = "all"
+    times = _times(line)
+    before = A.build_chunks(line, times, st, {})
+    st.ruby.hide_latin = True
+    after = A.build_chunks(line, times, st, {})
+    assert [c.ruby_text for c in after] == ["", "はろー", "スター", "まど"]
+    assert [c.base for c in after] == [c.base for c in before]
+    st.ruby.keep_latin_overrides = False
+    assert [c.ruby_text for c in A.build_chunks(line, times, st, {})] == ["", "", "", "まど"]
+    st.ruby.hide_latin = False
+    assert A.build_chunks(line, times, st, {}) == before
