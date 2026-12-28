@@ -255,8 +255,11 @@ function buildOverlays(s: ReturnType<typeof useApp.getState>): Overlays {
     const lines = pv.project.lyrics.lines;
     const idx = new Map(lines.map((l, i) => [l.id, i]));
     const selLine = s.step === 'calibrate' ? s.calibLineId : s.selLineId;
+    const activeVoice = s.step === 'review' && selLine ? lines[idx.get(selLine) ?? -1]?.voice : undefined;
+    const visible = (lid: string) => activeVoice === undefined || lines[idx.get(lid) ?? -1]?.voice === activeVoice;
     if (pv.project.mode === 'lrc') {
       for (const [lid, st] of Object.entries(pv.view.effective_starts)) {
+        if (!visible(lid)) continue;
         const ln = lines[idx.get(lid) ?? -1];
         out.lineStarts.push({ id: lid, ms: st.ms, kind: st.kind, label: `${(idx.get(lid) ?? 0) + 1} ${ln?.text ?? ''}`, selected: lid === selLine });
       }
@@ -268,24 +271,24 @@ function buildOverlays(s: ReturnType<typeof useApp.getState>): Overlays {
     if (r) {
       const surfaces = new Map<string, string>();
       for (const ln of lines) for (const seg of ln.segments) for (const u of seg.units) surfaces.set(u.id, u.reading);
-      out.units = r.units.map((u) => ({
+      out.units = r.units.filter((u) => visible(u.line_id)).map((u) => ({
         id: u.unit_id, start: u.start_ms, end: u.end_ms, label: surfaces.get(u.unit_id) ?? u.reading,
         color: u.manual ? 'manual' : u.status === 'ok' ? 'ok' : u.status,
         editable: s.step === 'review' && !r.stale, locked: !!u.manual?.locked,
       }));
       if (pv.project.mode !== 'lrc') {
         for (const lt of r.lines) {
-          if (lt.start_ms === null) continue;
+          if (lt.start_ms === null || !visible(lt.line_id)) continue;
           const ln = lines[idx.get(lt.line_id) ?? -1];
           out.lineStarts.push({ id: lt.line_id, ms: lt.start_ms, kind: 'soft', label: `${(idx.get(lt.line_id) ?? 0) + 1} ${ln?.text ?? ''}`, selected: lt.line_id === selLine });
         }
       }
       const cand = s.candidateId ? r.candidates.find((c) => c.id === s.candidateId) : null;
       if (cand) {
-        out.candUnits = cand.units.map((u) => ({ id: `c:${u.unit_id}`, start: u.start_ms, end: u.end_ms, label: u.reading, color: 'candidate' }));
+        out.candUnits = cand.units.filter((u) => visible(u.line_id)).map((u) => ({ id: `c:${u.unit_id}`, start: u.start_ms, end: u.end_ms, label: u.reading, color: 'candidate' }));
       } else if (s.compareWithId) {
         const cmp = resultFrom(pv, s.compareWithId);
-        if (cmp) out.candUnits = cmp.units.map((u) => ({ id: `r:${u.unit_id}`, start: u.start_ms, end: u.end_ms, label: u.reading, color: 'compare' }));
+        if (cmp) out.candUnits = cmp.units.filter((u) => visible(u.line_id)).map((u) => ({ id: `r:${u.unit_id}`, start: u.start_ms, end: u.end_ms, label: u.reading, color: 'compare' }));
       }
     }
     return out;

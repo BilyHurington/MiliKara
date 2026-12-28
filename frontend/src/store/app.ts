@@ -176,14 +176,16 @@ export function selectUnit(id: string, mode: 'single' | 'toggle' | 'range' = 'si
   const unit = r?.units.find((u) => u.unit_id === id);
   const lineId = unit?.line_id ?? s.selLineId;
   const current = selectedUnitIds(s);
-  if (mode === 'single' || !s.selUnitId || !r) {
+  const voices = new Map(s.pv?.project.lyrics.lines.map((l) => [l.id, l.voice]));
+  const sameVoice = (lid: string) => !lineId || voices.get(lid) === voices.get(lineId);
+  if (mode === 'single' || !s.selUnitId || !r || (s.selLineId && !sameVoice(s.selLineId))) {
     set({ selUnitId: id, selUnitIds: [id], selLineId: lineId });
   } else if (mode === 'toggle') {
     const next = current.includes(id) ? current.filter((x) => x !== id) : [...current, id];
     const primary = next.includes(id) ? id : next[next.length - 1] ?? null;
     set({ selUnitId: primary, selUnitIds: next, selLineId: primary ? r.units.find((u) => u.unit_id === primary)?.line_id ?? lineId : lineId });
   } else {
-    const order = r.units.filter((u) => u.start_ms !== null).sort((a, b) => a.start_ms! - b.start_ms!).map((u) => u.unit_id);
+    const order = r.units.filter((u) => u.start_ms !== null && sameVoice(u.line_id)).sort((a, b) => a.start_ms! - b.start_ms!).map((u) => u.unit_id);
     const a = order.indexOf(s.selUnitId);
     const b = order.indexOf(id);
     if (a < 0 || b < 0) return set({ selUnitId: id, selUnitIds: [id], selLineId: lineId });

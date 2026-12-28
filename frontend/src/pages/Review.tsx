@@ -21,6 +21,7 @@ import { lineStats, unitInfoMap } from './review/helpers';
 import { IssuesPanel } from './review/IssuesPanel';
 import { LineDetail, playUnit } from './review/LineDetail';
 import { LineList, type LineFilter } from './review/LineList';
+import { VoiceTimeline } from './review/VoiceTimeline';
 import { LineReseparate } from './review/LineReseparate';
 import { INTRO } from '@/lib/guide';
 import { FirstTip, HelpButton } from '@/components/guide/Help';
@@ -64,13 +65,14 @@ export function ReviewPage() {
       if (ignoreShortcut(e, { allowRepeat: e.key !== 'Enter' })) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (!result) return;
-      const all = stats.flatMap((s) => s.units);
+      const voice = stats.find((s) => s.line.id === selLineId)?.line.voice;
+      const all = stats.filter((s) => !voice || s.line.voice === voice).flatMap((s) => s.units);
       if (!all.length) return;
       const i = all.findIndex((u) => u.unit_id === selUnitId);
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const next = all[Math.max(0, Math.min(all.length - 1, i < 0 ? 0 : i + (e.key === 'ArrowDown' ? 1 : -1)))];
-        useApp.setState({ selUnitId: next.unit_id, selLineId: next.line_id });
+        useApp.setState({ selUnitId: next.unit_id, selUnitIds: [], selLineId: next.line_id });
         if (next.start_ms !== null && next.end_ms !== null) revealOnWaveform(next.start_ms, next.end_ms);
       } else if (e.key === 'Enter' && i >= 0) {
         e.preventDefault();
@@ -79,7 +81,7 @@ export function ReviewPage() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [stats, selUnitId, result]);
+  }, [stats, selUnitId, selLineId, result]);
 
   if (!result) {
     return (
@@ -106,7 +108,7 @@ export function ReviewPage() {
   const parentSummaries = view.results.filter((r) => !(r.parent_result_id && !r.coverage.full) || r.id === result.id);
 
   const selectLine = (lid: string) => {
-    useApp.setState({ selLineId: lid, selUnitId: null, candidateId: null });
+    useApp.setState({ selLineId: lid, selUnitId: null, selUnitIds: [], candidateId: null });
     const s = stats.find((x) => x.line.id === lid);
     if (s?.start !== null && s?.start !== undefined && s.end !== null) revealOnWaveform(s.start, s.end);
   };
@@ -217,6 +219,9 @@ export function ReviewPage() {
           {result.backend.license && <Badge tone="warn">许可 {result.backend.license}</Badge>}
           <Legend />
         </div>
+
+        <VoiceTimeline key={result.id} stats={stats} selected={selLineId} onSelect={selectLine}
+          duration={view.audio.original?.duration_ms ?? 0} stale={result.stale} resultId={result.id} />
 
         <div className="grid gap-6 lg:flex lg:items-start lg:gap-2">
           <Card

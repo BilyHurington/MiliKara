@@ -5,9 +5,10 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { player } from '@/audio/player';
-import { StudioDock } from '@/components/shell/StudioDock';
+import { makeOverlays, StudioDock } from '@/components/shell/StudioDock';
 import { Sidebar } from '@/components/shell/Sidebar';
-import { currentResult, useApp, WAVE_HEIGHT } from '@/store/app';
+import { currentResult, selectUnit, useApp, WAVE_HEIGHT } from '@/store/app';
+import { undo } from '@/store/edits';
 import { toKatakana } from '@/lib/format';
 import { fixturePV, mockApi, renderUI, seedStore } from '@/test/helpers';
 import { builtinSaved, plainStyle } from '@/test/style';
@@ -24,8 +25,7 @@ import { RerunsPanel } from './review/Alternatives';
 const PID = 'proj';
 
 /** Routes that behave like the server for the fixture project. */
-function serverLike() {
-  const pv = fixturePV();
+function serverLike(pv = fixturePV()) {
   const viewResp = () => fixturePV();
   return mockApi({
     [`GET /api/projects/${PID}/results/`]: (c) => pv.project.results.find((r) => c.url.includes(r.id)),
@@ -48,6 +48,10 @@ function serverLike() {
     },
     [`POST /api/projects/${PID}/results/`]: (c) => {  // .../lines/{lid}/retime: the whole line moved
       const r = currentResult()!;
+      if (c.url.endsWith('/restore')) {
+        const uid = decodeURIComponent(c.url.split('/units/')[1].split('/')[0]);
+        return pv.project.results.find((x) => x.id === r.id)!.units.find((u) => u.unit_id === uid);
+      }
       const lid = c.url.split('/lines/')[1].split('/')[0];
       const units = r.units.filter((x) => x.line_id === lid && x.start_ms !== null && x.end_ms !== null);
       const d = c.body.start_ms - Math.min(...units.map((x) => x.start_ms!));
@@ -269,6 +273,48 @@ describe('interactions', () => {
       start_ms: last.start_ms, end_ms: endMs,
     });
     expect(api.find('POST', '/retime')).toHaveLength(0);
+  });
+
+  it('review: overlapping voices share a clock but moving and selecting never touches the other voice', async () => {
+    const pv = fixturePV();
+    const [first, second, third] = pv.project.lyrics.lines;
+    second.voice = '和声';
+    for (const r of pv.project.results) {
+      for (const t of [...r.lines, ...r.units]) {
+        if (t.line_id !== second.id) continue;
+        if (t.start_ms !== null) t.start_ms -= 3200;
+        if (t.end_ms !== null) t.end_ms -= 3200;
+      }
+    }
+    seedStore('review', pv);
+    const api = serverLike(structuredClone(pv));
+    renderUI(<ReviewPage />);
+    const units = (lid: string) => currentResult()!.units.filter((u) => u.line_id === lid && u.start_ms !== null);
+    const before = structuredClone(units(first.id));
+    const get = makeOverlays();
+    await userEvent.click(await screen.findByRole('button', { name: /和声 · 第 2 行/ }));
+    expect(get().units.map((u) => u.id)).toEqual(currentResult()!.units.filter((u) => u.line_id === second.id).map((u) => u.unit_id));
+    await userEvent.click(screen.getByRole('button', { name: '后移 50 毫秒' }));
+    await waitFor(() => expect(useApp.getState().undo.at(-1)?.label).toBe('整行平移'));
+    expect(api.find('POST', '/lines/L0002/retime')[0].body).toEqual({ start_ms: 2330, end_ms: null });
+    expect(units(first.id)).toEqual(before);
+    expect(units(second.id)[0].start_ms).toBe(2330);
+    await act(async () => { await undo(); });
+    expect(units(second.id)[0].start_ms).toBe(2280);
+    expect(units(first.id)).toEqual(before);
+    const block = screen.getByRole('button', { name: /和声 · 第 2 行/ });
+    vi.spyOn(block.parentElement!, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 600, 40));
+    block.setPointerCapture = vi.fn();
+    fireEvent.pointerDown(block, { button: 0, pointerId: 1, clientX: 125 });
+    fireEvent.pointerMove(block, { pointerId: 1, clientX: 135 });
+    fireEvent.pointerUp(block, { pointerId: 1, clientX: 135 });
+    await waitFor(() => expect(units(second.id)[0].start_ms).toBe(2480));
+    expect(units(first.id)).toEqual(before);
+    act(() => {
+      selectUnit(before[0].unit_id);
+      selectUnit(units(third.id)[0].unit_id, 'range');
+    });
+    expect(useApp.getState().selUnitIds).not.toContain(units(second.id)[0].unit_id);
   });
 
   it('review: end before start is rejected locally', async () => {
