@@ -652,6 +652,71 @@ def test_separation_is_stopped_only_when_it_makes_no_progress(tmp_path, monkeypa
     assert time.monotonic() - t0 < 10
 
 
+def test_separator_download_file_growth_counts_as_progress(tmp_path, monkeypatch):
+    import time
+
+    from kara_align.audio import separation as S
+
+    src = tmp_path / "song.wav"
+    io.write_wav(src, np.zeros((2, 4410), np.float32), 44100)
+    monkeypatch.setattr(S, "ensure_available", lambda: "test")
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", (
+        "import json,sys,time,pathlib\n"
+        "a=json.loads(sys.argv[1]); p=pathlib.Path(a['model_dir'])/'download.part'\n"
+        "for i in range(10):\n"
+        "  with p.open('ab') as f: f.write(b'x'*1024)\n"
+        "  time.sleep(0.2)\n"
+        "sys.exit(3)\n"
+    ))
+    t0 = time.monotonic()
+    with pytest.raises(S.SeparationError, match="退出码 3"):
+        S.separate(src, tmp_path / "out", "mdx-fast", stall_s=0.8)
+    assert time.monotonic() - t0 >= 1.8
+
+
+def test_separator_repeated_log_chatter_does_not_hide_stall(tmp_path, monkeypatch):
+    import time
+
+    from kara_align.audio import separation as S
+
+    src = tmp_path / "song.wav"
+    io.write_wav(src, np.zeros((2, 4410), np.float32), 44100)
+    monkeypatch.setattr(S, "ensure_available", lambda: "test")
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", (
+        "import sys,time\n"
+        "for i in range(50):\n"
+        "  print('waiting', file=sys.stderr, flush=True)\n"
+        "  time.sleep(0.2)\n"
+    ))
+    t0 = time.monotonic()
+    with pytest.raises(S.SeparationError, match="没有任何进展"):
+        S.separate(src, tmp_path / "out", "mdx-fast", stall_s=0.8)
+    assert time.monotonic() - t0 < 3
+
+
+def test_separator_cancel_stops_waiting_child(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from kara_align.audio import separation as S
+    from kara_align.interfaces import CancelToken, Cancelled
+
+    src = tmp_path / "song.wav"
+    io.write_wav(src, np.zeros((2, 4410), np.float32), 44100)
+    monkeypatch.setattr(S, "ensure_available", lambda: "test")
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", "import time\ntime.sleep(30)\n")
+    token = CancelToken()
+    timer = threading.Timer(0.5, token.cancel)
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(Cancelled):
+            S.separate(src, tmp_path / "out", "mdx-fast", cancel=token, stall_s=10)
+    finally:
+        timer.join()
+    assert time.monotonic() - t0 < 3
+
+
 def test_write_stem_flac_and_float_fallback(tmp_path):
     from kara_align.audio.io import load_audio, write_stem
 

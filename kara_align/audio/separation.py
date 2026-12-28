@@ -329,13 +329,26 @@ def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], Non
     stage = "启动分离器"
     model = args["model_filename"]
     cached = (Path(args["model_dir"]) / model).is_file()
-    # when the child last wrote anything (its progress bar moves with every chunk it separates): a slow
-    # computer is waited for as long as it takes, only a child that has gone quiet for stall_s is stopped
+    # Track actual work, not arbitrary log chatter. Downloads and stem writes
+    # may be silent, so watch their files as well as the separator's progress.
     alive = {"t": time.monotonic()}
+
+    def _file_progress() -> tuple[int, int]:
+        count = size = 0
+        for folder in (Path(args["model_dir"]), Path(args["out_dir"])):
+            try:
+                for path in folder.rglob("*"):
+                    if path.is_file():
+                        count += 1
+                        size += path.stat().st_size
+            except OSError:
+                pass  # a temporary download file can disappear while scanning
+        return count, size
+
+    files_seen = _file_progress()
 
     def _drain_out() -> None:
         for chunk in proc.stdout:
-            alive["t"] = time.monotonic()
             out_chunks.append(chunk)
 
     def _drain_err() -> None:
@@ -347,17 +360,21 @@ def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], Non
         raw = proc.stderr.buffer
         buf = ""
         for data in iter(lambda: raw.read1(4096), b""):
-            alive["t"] = time.monotonic()
             buf = (buf + dec.decode(data))[-8192:]
             if "@@SEPARATING@@" in buf and stage != "分离音轨":
                 stage = "分离音轨"
                 pct["value"] = None
+                alive["t"] = time.monotonic()
                 buf = buf.split("@@SEPARATING@@", 1)[1]
             elif "@@LOADING@@" in buf and stage == "启动分离器":
                 stage = "加载模型" if cached else "首次下载或加载模型"
+                alive["t"] = time.monotonic()
             found = _PCT_RE.findall(buf[-1024:])
             if found:
-                pct["value"] = int(found[-1])
+                current = int(found[-1])
+                if current != pct["value"]:
+                    pct["value"] = current
+                    alive["t"] = time.monotonic()
         err_tail.append(buf)
 
     readers = [threading.Thread(target=_drain_out, daemon=True), threading.Thread(target=_drain_err, daemon=True)]
@@ -366,6 +383,10 @@ def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], Non
     started = time.monotonic()
     try:
         while proc.poll() is None:
+            current_files = _file_progress()
+            if current_files != files_seen:
+                files_seen = current_files
+                alive["t"] = time.monotonic()
             if cancel is not None and getattr(cancel, "cancelled", False):
                 _signal(proc, "TERM")
                 try:
