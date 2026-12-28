@@ -54,11 +54,13 @@ export function KaraokePage() {
   const [backgroundStretch, setBackgroundStretch] = useState('1');
   const parsedBackgroundOffset = backgroundOffset.trim() ? Number(backgroundOffset) : NaN;
   const parsedBackgroundStretch = backgroundStretch.trim() ? Number(backgroundStretch) : NaN;
-  const backgroundOffsetS = trimBackgroundStart
+  const picture = usePicture();
+  const applyTiming = trimBackgroundStart && picture.source === 'background' && picture.kind === 'video';
+  const backgroundOffsetS = applyTiming
     ? Number.isFinite(parsedBackgroundOffset) ? parsedBackgroundOffset / (backgroundOffsetUnit === 'ms' ? 1000 : 1) : null
     : 0;
   // 1 = the video's own tempo; >1 plays it slower so a live take follows the song
-  const backgroundStretchValue = trimBackgroundStart
+  const backgroundStretchValue = applyTiming
     ? Number.isFinite(parsedBackgroundStretch) && parsedBackgroundStretch >= 0.5 && parsedBackgroundStretch <= 2
       ? parsedBackgroundStretch
       : null
@@ -213,7 +215,7 @@ export function KaraokePage() {
             onTrimBackgroundStart={setTrimBackgroundStart} backgroundOffsetS={backgroundOffsetS}
             backgroundOffset={backgroundOffset} onBackgroundOffsetChange={setBackgroundOffset}
             backgroundOffsetUnit={backgroundOffsetUnit} onBackgroundOffsetUnitChange={setBackgroundOffsetUnit}
-            backgroundStretch={backgroundStretch} onBackgroundStretchChange={setBackgroundStretch} />
+            backgroundStretch={backgroundStretch} backgroundStretchValue={backgroundStretchValue} onBackgroundStretchChange={setBackgroundStretch} />
           <RecentExports jobKinds={['burn']} match={(n) => /-karaoke.*\.(mp4|mkv|mov)$/i.test(n)} first={3}
             title="导出过的视频" description="这个项目生成过的带字幕视频，最新的在前。" />
         </div>
@@ -583,12 +585,12 @@ function BackgroundControl({ pic }: { pic: PictureInfo }) {
 
 function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgroundStart, backgroundOffsetS,
   backgroundOffset, onBackgroundOffsetChange, backgroundOffsetUnit, onBackgroundOffsetUnitChange,
-  backgroundStretch, onBackgroundStretchChange }: {
+  backgroundStretch, backgroundStretchValue, onBackgroundStretchChange }: {
   style: KaraokeStyle; patch: (fn: (s: KaraokeStyle) => void) => void; beforeBurn: () => Promise<void>;
   trimBackgroundStart: boolean; onTrimBackgroundStart: (value: boolean) => void;
   backgroundOffsetS: number | null; backgroundOffset: string; onBackgroundOffsetChange: (value: string) => void;
   backgroundOffsetUnit: 's' | 'ms'; onBackgroundOffsetUnitChange: (value: 's' | 'ms') => void;
-  backgroundStretch: string; onBackgroundStretchChange: (value: string) => void;
+  backgroundStretch: string; backgroundStretchValue: number | null; onBackgroundStretchChange: (value: string) => void;
 }) {
   const view = useApp((s) => s.pv?.view);
   const pic = usePicture();
@@ -658,12 +660,11 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
 
   const start = () => run(async () => {
     if (backgroundOffsetS === null) throw new Error('背景视频偏移量请输入有效数字');
-    const stretch = backgroundStretch.trim() ? Number(backgroundStretch) : 1;
-    if (!Number.isFinite(stretch) || stretch < 0.5 || stretch > 2) throw new Error('背景视频拉伸请输入 0.5–2 之间的数字');
+    if (backgroundStretchValue === null) throw new Error('背景视频拉伸请输入 0.5–2 之间的数字');
     await beforeBurn();  // the burn uses the saved style: save the latest edit first
     const body: Record<string, unknown> = {
       background, audios, quality, vocal_keep_pct: vocalPct, splice, pitch_overlay: pitch.enabled,
-      background_offset_s: backgroundOffsetS, background_stretch: stretch,
+      background_offset_s: backgroundOffsetS, background_stretch: backgroundStretchValue,
     };
     if (splice && spliceMode === 'manual') {
       body.splice_ranges = spliceRanges.filter((r) => r.start.trim() && r.end.trim()).map((r) => [r.start.trim(), r.end.trim()]);

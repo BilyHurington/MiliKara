@@ -1071,6 +1071,24 @@ describe('karaoke subtitles page', () => {
     expect(screen.getByRole('spinbutton', { name: '背景视频拉伸' })).toHaveValue(1.02);
   });
 
+  it.each(['1.0419', '3'])('ignores disabled background timing in preview and burn (stretch %s)', async (stretch) => {
+    const pv = fixturePV();
+    pv.view.picture = { source: 'background', kind: 'video', filename: 'bg.mp4', width: 1920, height: 1080 };
+    seedStore('karaoke', pv);
+    const api = karaokeServer();
+    const { KaraokePage } = await import('./Karaoke');
+    renderUI(<KaraokePage />);
+    await userEvent.click(await screen.findByRole('button', { name: '自动对齐' }));
+    const preview = () => api.find('POST', '/karaoke/preview').at(-1)?.body;
+    await waitFor(() => expect(preview()).toMatchObject({ background_offset_s: -0.5, background_stretch: 1.0419 }));
+    fireEvent.change(screen.getByRole('spinbutton', { name: '背景视频拉伸' }), { target: { value: stretch } });
+    await userEvent.click(screen.getByRole('checkbox', { name: '应用背景视频偏移' }));
+    const reset = { background_offset_s: 0, background_stretch: 1 };
+    await waitFor(() => expect(preview()).toMatchObject(reset));
+    await userEvent.click(screen.getByRole('button', { name: /一键烧录/ }));
+    await waitFor(() => expect(api.find('POST', '/karaoke/burn').at(-1)?.body).toMatchObject(reset));
+  });
+
   it('enables pitch curve and note labels only when requested', async () => {
     seedStore('karaoke');
     const api = karaokeServer();
