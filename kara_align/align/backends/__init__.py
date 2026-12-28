@@ -10,6 +10,7 @@ import importlib.util
 from typing import Any, Callable
 
 from ...models import AlignConfig
+from . import mms_fa
 from .fake import ScriptedBackend
 from .mms_fa import DEFAULT_LICENSE as FA_LICENSE, DEFAULT_MODEL_ID as FA_MODEL_ID
 from .mms_fa import DEFAULT_REVISION as FA_REVISION, FA_HINT, MMSFABackend
@@ -110,7 +111,17 @@ def list_backends() -> list[dict[str, Any]]:
     for name, e in BACKENDS.items():
         req = e.get("requires", [])
         available = all(importlib.util.find_spec(m) is not None for m in req)
+        model_status = {}
+        if name == "mms-fa":
+            try:
+                cached = mms_fa.default_files() is not None
+            except OSError:
+                cached = False
+            model_status = {"weights_ready": cached, "offline": mms_fa.offline()}
+            if not cached and model_status["offline"]:
+                available = False
         out.append({
+            **model_status,
             "name": name,
             "description": e.get("description", ""),
             "languages": e.get("languages", []),

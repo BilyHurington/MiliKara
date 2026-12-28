@@ -558,7 +558,7 @@ export interface AudioReadingOutput {
 
 export interface Info {
   version: string;
-  backends: { name: string; description: string; languages: string[]; available: boolean; default_model: string | null; license: string; missing?: string[] }[];
+  backends: { name: string; description: string; languages: string[]; available: boolean; default_model: string | null; license: string; missing?: string[]; weights_ready?: boolean; offline?: boolean }[];
   separation_presets: { name: string; model_filename: string; architecture: string; notes: string; license_note: string }[];
   separation_available: boolean;
   asr_presets?: AsrPresetInfo[];

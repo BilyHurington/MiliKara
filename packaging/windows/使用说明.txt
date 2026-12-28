@@ -25,6 +25,8 @@ MiliKara（Windows · @VARIANT_LABEL@）离线版  @VERSION@
 - 整个文件夹可以放在任何位置；移动后照样双击运行。
 - 命令行：在这个文件夹里打开终端，运行 MiliKara.bat --help。
 
+- 离线包使用可选的 MMS_FA 后端时，请从 xycld/lyric-align-mms-fa 的版本 06e6cbfa5c257d23981c922f6406f5def958eb95 取得 mms_fa_uint8.onnx 和 tokenizer.json，放入应用目录的 models/alignment/mms-fa 文件夹后刷新页面。也可继续使用随语言自动选择的内置模型。
+
 三、更新
 - 双击 更新.bat：检查新版本，只下载有变化的部分（通常约 1 MB），不用重新下载整个离线包；
   模型、依赖和你的项目都保持不变。更新前请先关闭 MiliKara。

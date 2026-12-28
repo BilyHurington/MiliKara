@@ -71,6 +71,8 @@ uv venv --python 3.12 .venv
 uv pip install -e ".[ml,separation]"    # 对齐模型（torch + transformers）和人声分离
 ```
 
+离线包使用可选的 MMS_FA 后端时，请从 xycld/lyric-align-mms-fa 的版本 06e6cbfa5c257d23981c922f6406f5def958eb95 取得 mms_fa_uint8.onnx 和 tokenizer.json，放入应用目录的 models/alignment/mms-fa 文件夹后刷新页面。也可继续使用随语言自动选择的内置模型。
+
 做中文 / 粤语歌时再加 `yue`：`uv pip install -e ".[ml,separation,yue]"`（Jyutping 词典，装不上时粤语读音会退回拼音并在诊断里说明）。想把中文 / 粤语对齐得更好，再加 `fa`：`uv pip install -e ".[ml,separation,yue,fa]"`（Meta MMS_FA 的 ONNX 版本，不用 torch，首次使用时下载 317 MB 权重；见 [docs/technical.md](docs/technical.md#中文与粤语)）。
 
 **AMD 显卡**（ROCm）：在上面的 `uv pip install -e …` 之前，先从 AMD 的软件源装上与显卡对应的 torch：

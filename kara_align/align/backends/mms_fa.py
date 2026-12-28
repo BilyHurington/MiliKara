@@ -33,6 +33,7 @@ Graph facts (checked against the exported file, not assumed)
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -78,6 +79,40 @@ def _import_ort():
     return onnxruntime
 
 
+OFFLINE_HINT = ("离线模式缺少 MMS_FA 权重。将 mms_fa_uint8.onnx 和 tokenizer.json 放入 "
+                "models/alignment/mms-fa 后刷新，或切换为随歌词语言自动选择。")
+
+
+def offline() -> bool:
+    return any(os.getenv(key, "").upper() in {"1", "TRUE", "YES", "ON"}
+               for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"))
+
+
+def _pair(folder: Path) -> Optional[tuple[Path, Path]]:
+    tok = folder / TOKENIZER_FILE
+    if tok.is_file() and tok.stat().st_size:
+        for name in VARIANTS:
+            graph = folder / name
+            if graph.is_file() and graph.stat().st_size:
+                return graph, tok
+    return None
+
+
+def default_files() -> Optional[tuple[Path, Path]]:
+    """Inspect the pinned default without importing ONNX, copying a cache or contacting the Hub."""
+    from ...project.store import models_dir
+
+    root = models_dir("alignment")
+    snapshot = Path("models--" + DEFAULT_MODEL_ID.replace("/", "--")) / "snapshots" / DEFAULT_REVISION
+    home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+    hub = Path(os.environ.get("HF_HUB_CACHE", home / "hub"))
+    for folder in (root / "mms-fa", root / snapshot, hub / snapshot):
+        pair = _pair(folder)
+        if pair:
+            return pair
+    return None
+
+
 def files(model_id: str, revision: Optional[str]) -> tuple[Path, Path]:
     """Local paths of the ONNX graph and its tokenizer.
 
@@ -87,10 +122,17 @@ def files(model_id: str, revision: Optional[str]) -> tuple[Path, Path]:
     """
     p = Path(model_id).expanduser()
     if p.is_dir():
-        onnx = next((p / v for v in VARIANTS if (p / v).exists()), None)
-        if onnx is None:
-            raise ValueError(f"{p} 里没有 {' / '.join(VARIANTS)}")
-        return onnx, p / TOKENIZER_FILE
+        pair = _pair(p)
+        if not pair:
+            raise ValueError(f"{p} 里没有完整的 ONNX 权重和 {TOKENIZER_FILE}")
+        return pair
+    if model_id == DEFAULT_MODEL_ID and revision in (None, DEFAULT_REVISION):
+        local = default_files()
+        if local:
+            return local
+        if offline():
+            raise RuntimeError(OFFLINE_HINT)
+        revision = DEFAULT_REVISION
     try:
         from huggingface_hub import hf_hub_download
     except ImportError as exc:  # pragma: no cover - exercised via monkeypatch

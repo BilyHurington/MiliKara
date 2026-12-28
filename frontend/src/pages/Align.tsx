@@ -113,6 +113,9 @@ function RunCard() {
   const hasVocals = !!view.audio.vocals?.available;
   const running = job && (job.status === 'queued' || job.status === 'running');
   const backend = info?.backends.find((b) => b.name === cfg.backend);
+  const fa = info?.backends.find((b) => b.name === 'mms-fa');
+  const missingWeights = fa?.offline && fa.weights_ready === false;
+  const defaultFA = cfg.backend === 'mms-fa' && !cfg.model_id && !cfg.model_revision;
   // e.g. a simple-mode task aligned the vocals, while the project setting is still the original
   const active = view.results.find((r) => r.id === project.active_result_id);
   const activeRole = active?.audio_role as 'original' | 'vocals' | undefined;
@@ -166,15 +169,18 @@ function RunCard() {
               <option value="auto">随歌词语言自动选择{cfg.backend_auto && !cfg.model_id ? `（${cfg.backend}）` : ''}</option>
               {(info?.backends ?? [{ name: cfg.backend, available: true } as any]).map((b) => (
                 <option key={b.name} value={b.name} disabled={!b.available}>
-                  {b.name}{b.available ? '' : '（未安装）'}
+                  {b.name}{b.available ? '' : b.name === 'mms-fa' && missingWeights ? '（缺少离线权重）' : '（未安装）'}
                 </option>
               ))}
             </Select>
           </Field>
         </div>
 
-        {cfg.backend === 'mms-fa' && (
-          <Callout tone="info">首次对齐需下载约 317 MB 权重。未缓存且离线时，请选择随歌词语言自动切换。</Callout>
+        {missingWeights && (defaultFA || cfg.backend !== 'mms-fa') && (
+          <Callout tone={defaultFA ? 'warn' : 'info'}>MMS_FA 离线权重未就绪。可选“随歌词语言自动选择”，或将模型的 mms_fa_uint8.onnx 和 tokenizer.json 放入 models/alignment/mms-fa 后刷新。</Callout>
+        )}
+        {defaultFA && !fa?.offline && !fa?.weights_ready && (
+          <Callout tone="info">首次对齐需下载约 317 MB 权重。</Callout>
         )}
         {backend && (
           <div className="rounded-xl border border-line bg-surface-2/50 px-4 py-3 text-[13px]">
@@ -186,7 +192,7 @@ function RunCard() {
               {backend.default_model && <Badge>模型 {backend.default_model}</Badge>}
               <Badge tone="info">语言 {backend.languages.join(' / ')}</Badge>
               <Badge tone={/nc/i.test(backend.license) ? 'warn' : 'neutral'}>许可 {backend.license}</Badge>
-              {!backend.available && <Badge tone="danger">缺少依赖：{(backend.missing ?? []).join(', ') || 'milikara[ml]'}</Badge>}
+              {!backend.available && !!backend.missing?.length && <Badge tone="danger">缺少依赖：{(backend.missing ?? []).join(', ') || 'milikara[ml]'}</Badge>}
             </div>
           </div>
         )}
@@ -250,7 +256,7 @@ function RunCard() {
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-xs text-muted">运行中修改歌词或校准不会影响本次任务；完成后旧结果会被标记为过期。人工锁定的时间不会被新结果覆盖。</p>
-          <Button variant="primary" size="lg" onClick={start} loading={!!running} disabled={!!running} icon={<Play className="size-4 fill-current" />}>
+          <Button variant="primary" size="lg" onClick={start} loading={!!running} disabled={!!running || !!backend?.missing?.length || (defaultFA && !!missingWeights)} icon={<Play className="size-4 fill-current" />}>
             {running ? '对齐中…' : '开始对齐'}
           </Button>
         </div>

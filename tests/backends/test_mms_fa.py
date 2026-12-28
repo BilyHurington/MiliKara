@@ -167,3 +167,35 @@ def test_emissions_are_chunked_without_seams():
     e = backend.emissions(np.zeros(16000 * 3, np.float32))
     assert e.logp.shape == (conv_output_length(16000 * 3, F.KERNELS, F.STRIDES), 28)
     assert session.rows > e.logp.shape[0]  # context frames were computed and cut away
+
+
+def test_offline_registry_and_loader_use_same_weights(tmp_path, monkeypatch):
+    import importlib.util as iu
+    real = iu.find_spec
+    monkeypatch.setattr(iu, "find_spec", lambda name, *a, **kw:
+                        True if name in ("onnxruntime", "huggingface_hub") else real(name, *a, **kw))
+    monkeypatch.setenv("KARA_ALIGN_MODELS", str(tmp_path))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    def entry():
+        return next(b for b in B.list_backends() if b["name"] == "mms-fa")
+
+    assert not entry()["available"] and not entry()["missing"] and not entry()["weights_ready"]
+    with pytest.raises(RuntimeError, match="models/alignment/mms-fa"):
+        F.files(F.DEFAULT_MODEL_ID, F.DEFAULT_REVISION)
+    folder = tmp_path / "alignment" / "mms-fa"
+    folder.mkdir(parents=True)
+    graph, tok = folder / F.VARIANTS[0], folder / F.TOKENIZER_FILE
+    graph.write_bytes(b"fake")
+    assert not entry()["available"]
+    tok.write_text(json.dumps(TOKENIZER))
+    assert entry()["available"] and entry()["weights_ready"]
+    assert F.files(F.DEFAULT_MODEL_ID, F.DEFAULT_REVISION) == (graph, tok)
+    pinned = tmp_path / "alignment" / ("models--" + F.DEFAULT_MODEL_ID.replace("/", "--")) / "snapshots" / F.DEFAULT_REVISION
+    pinned.parent.mkdir(parents=True)
+    folder.rename(pinned)
+    assert entry()["available"] and F.files(F.DEFAULT_MODEL_ID, None)[0] == pinned / graph.name
+    (pinned / tok.name).unlink()
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
+    assert entry()["available"] and not entry()["weights_ready"]

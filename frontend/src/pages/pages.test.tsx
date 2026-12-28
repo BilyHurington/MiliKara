@@ -351,6 +351,23 @@ describe('interactions', () => {
     expect(api.find('POST', '/calibration/mark')[0].body).toMatchObject({ marked_ms: 2097 });
   });
 
+  it('align: offline MMS_FA needs weights even when its libraries are installed', async () => {
+    const pv = fixturePV();
+    Object.assign(pv.project.config, { backend: 'mms-fa', model_id: null, model_revision: null, backend_auto: false });
+    seedStore('align', pv);
+    const info = useApp.getState().info!;
+    const missing = { name: 'mms-fa', available: false, weights_ready: false, offline: true, missing: [],
+      description: 'MMS_FA', default_model: 'mms-fa', license: 'cc-by-nc-4.0', languages: ['zh'] };
+    useApp.setState({ info: { ...info, backends: [missing] } });
+    serverLike(pv);
+    renderUI(<AlignPage />);
+    expect(screen.getByRole('option', { name: /缺少离线权重/ })).toBeDisabled();
+    expect(screen.getByText(/mms_fa_uint8.onnx/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '开始对齐' })).toBeDisabled();
+    act(() => useApp.setState({ info: { ...info, backends: [{ ...missing, available: true, weights_ready: true }] } }));
+    expect(screen.getByRole('button', { name: '开始对齐' })).toBeEnabled();
+  });
+
   it('align: start sends a job request and tracks it', async () => {
     seedStore('align');
     const api = serverLike();
