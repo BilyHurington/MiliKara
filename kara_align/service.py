@@ -934,33 +934,57 @@ def set_segment_reading(h: ProjectHandle, line_id: str, segment_id: str, reading
     return n
 
 
+def _commit_word_groups(h: ProjectHandle, line, segments) -> None:
+    from .reading.word_edit import equivalent_units
+
+    p = h.project
+    # Preserve only current results with the identical acoustic input. Unrelated
+    # stale results cannot become current as a side effect of editing this line.
+    current = ([r for r in p.results if not staleness(p, r)]
+               if equivalent_units(line.segments, segments) else [])
+    line.segments = segments
+    if current:
+        revision = p.lyrics.reading_revision()
+        detail = p.lyrics.detail_revision(p.mode)
+        owners = {u.id: s.id for s in segments for u in s.units}
+        for r in current:
+            r.snapshot.lyrics_reading_revision = revision
+            r.stats["detail_revision"] = detail
+            for group in [r.units, *(c.units for c in r.candidates if c.line_id == line.id)]:
+                for timing in group:
+                    if timing.line_id == line.id and timing.unit_id in owners:
+                        timing.segment_id = owners[timing.unit_id]
+    refresh_staleness(p)
+    h.save()
+
+
 def set_line_words(h: ProjectHandle, line_id: str, expected: list[dict], words: list[dict]) -> None:
     from .reading.word_edit import apply_word_edit
 
     with h.lock:
-        ln = _line(h, line_id)
+        line = _line(h, line_id)
+        draft = line.model_copy(deep=True)
         try:
-            apply_word_edit(ln, expected, words)
+            apply_word_edit(draft, expected, words)
         except ValueError as e:
             raise ServiceError(str(e)) from e
-        h.save()
+        old = line.segments
+        _commit_word_groups(h, line, draft.segments)
+        h.previews["words:" + line_id] = (old, [s.model_dump(mode="json") for s in line.segments])
 
 
 def restore_line_words(h: ProjectHandle, line_id: str, expected: list[dict], restore: list[dict]) -> None:
-    from .models import Segment
-
     with h.lock:
-        ln = _line(h, line_id)
-        if [s.model_dump(mode="json") for s in ln.segments] != expected:
-            raise ServiceError("歌词读音已被其他操作修改，请重新打开编辑器")
-        try:
-            segments = [Segment.model_validate(raw) for raw in restore]
-        except ValueError as e:
-            raise ServiceError(str(e)) from e
-        if not segments or len({s.id for s in segments}) != len(segments) or "".join(s.surface for s in segments) != ln.text:
-            raise ServiceError("无法恢复：词组与本行歌词不一致")
-        ln.segments = segments
-        h.save()
+        line = _line(h, line_id)
+        key = "words:" + line_id
+        undo = h.previews.get(key)
+        if not undo or undo[1] != expected or [s.model_dump(mode="json") for s in line.segments] != expected:
+            raise ServiceError("歌词已被其他操作修改或撤销记录已过期，请重新打开编辑器")
+        old = undo[0]
+        if [s.model_dump(mode="json") for s in old] != restore or "".join(s.surface for s in old) != line.text:
+            raise ServiceError("只能恢复本行上一次保存的内容")
+        _commit_word_groups(h, line, old)
+        h.previews.pop(key, None)
 
 
 def set_segment_hidden(h: ProjectHandle, line_id: str, segment_id: str, hidden: bool) -> None:

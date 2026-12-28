@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { toHiragana, toKatakana } from '@/lib/format';
 import { api } from '@/lib/api';
 import type { Line, ProjectView, Segment } from '@/lib/types';
 import { ppath, run, setPV, toast } from '@/store/app';
@@ -6,9 +7,10 @@ import { Button, Dialog, Input } from '@/components/ui';
 
 type Word = { surface: string; reading: string; units: string[] | null; lang: string };
 const kanji = /[\p{Script=Han}]/u;
+const displayUnits = (s: Segment) => s.units.map((u) => u.ruby || (s.katakana ? toKatakana(u.reading) : u.reading));
 const fromSegments = (segments: Segment[]): Word[] => segments.map((s) => ({
-  surface: s.surface, reading: s.units.map((u) => u.ruby || u.reading).join('') || s.reading || '',
-  units: s.units.length ? s.units.map((u) => u.ruby || u.reading) : null, lang: s.lang,
+  surface: s.surface, reading: displayUnits(s).join('') || s.reading || '',
+  units: s.units.length ? displayUnits(s) : null, lang: s.lang,
 }));
 
 export function WordGroupsDialog({ line, onClose }: { line: Line; onClose: () => void }) {
@@ -50,7 +52,7 @@ export function WordGroupsDialog({ line, onClose }: { line: Line; onClose: () =>
     const end = wordOffset + Array.from(w.surface).length;
     const allowedBlank = unchangedBlank.has(`${wordOffset}:${end}`) || !/[\p{L}\p{N}]/u.test(w.surface);
     wordOffset = end;
-    return w.surface && (w.reading.trim() || allowedBlank) && (!w.units || w.units.join('') === w.reading);
+    return w.surface && (w.reading.trim() || allowedBlank) && (!w.units || toHiragana(w.units.join('')) === toHiragana(w.reading));
   })
     && words.map((w) => w.surface).join('') === line.text;
   const save = () => run(async () => {
@@ -79,7 +81,13 @@ export function WordGroupsDialog({ line, onClose }: { line: Line; onClose: () =>
     description={`所在行：${line.text}`}
     footer={<><Button variant="ghost" onClick={onClose}>关闭</Button>{undo && <Button variant="secondary" loading={busy} onClick={restore}>撤销上次保存</Button>}<Button variant="primary" loading={busy} disabled={!valid} onClick={save}>保存整行</Button></>}>
     <div className="space-y-3">
-      <p className="text-xs text-subtle">点击字间边界拆分；合并相邻词组。拆开后的读音需分别填写。未改动的词组与时间标记会保留。</p>
+      <p className="text-xs text-subtle">点字间的竖线拆分，或合并相邻词组。逐字填写假名，发音单元不变时沿用原时间。改动发音后需要重新对齐。</p>
+      <div className="flex flex-wrap gap-2 rounded-lg bg-surface-2 px-3 py-2" aria-label="词组效果">
+        {words.map((word, i) => <span key={i} className="flex flex-col items-center">
+          <span className="text-xs text-accent">{word.reading || '　'}</span>
+          <span className="whitespace-pre">{word.surface}</span>
+        </span>)}
+      </div>
       {words.map((word, index) => <div key={index} className="rounded-lg border border-line p-3">
         <div className="mb-2 flex flex-wrap items-center gap-1">
           {index > 0 && <Button size="xs" variant="secondary" onClick={() => merge(index)}>与前词合并</Button>}

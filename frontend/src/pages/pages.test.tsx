@@ -545,6 +545,26 @@ describe('interactions', () => {
     }));
   });
 
+  it('splits a kanji word, validates both readings and submits them together', async () => {
+    localStorage.removeItem('kara.enhanceTab');
+    const pv = fixturePV();
+    const line = pv.project.lyrics.lines.find(l => l.segments.some(s => s.surface === '君'))!;
+    line.text = '今日';
+    line.segments = [{ ...line.segments[0], surface: '今日', reading: 'きょう', units: [] }];
+    seedStore('enhance', pv);
+    const api = serverLike();
+    renderUI(<EnhancePage />);
+    await userEvent.click((await screen.findAllByRole('button', { name: '拆分 / 合并' }))[0]);
+    const editor = within(await screen.findByRole('dialog', { name: /逐字读音/ }));
+    await userEvent.click(editor.getByRole('button', { name: '汉字逐字拆分' }));
+    const save = editor.getByRole('button', { name: '保存整行' });
+    expect(save).toBeDisabled();
+    fireEvent.change(editor.getByLabelText('「今」的读音'), { target: { value: 'きょ' } });
+    fireEvent.change(editor.getByLabelText('「日」的读音'), { target: { value: 'う' } });
+    await userEvent.click(save);
+    expect(api.find('PUT', '/words')[0].body.words.map((w: any) => w.reading)).toEqual(['きょ', 'う']);
+  });
+
   it('enhance: a reading can be applied to every same word at once', async () => {
     localStorage.removeItem('kara.enhanceTab');
     const pv = fixturePV();

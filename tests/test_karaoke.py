@@ -1499,3 +1499,20 @@ def test_independent_ruby_outline_uses_its_own_mora_times(tmp_path):
     sung = next(l for l in text.splitlines() if ",KRuby," in l and l.endswith("まど") and "\\clip" in l)
     assert "\\3c&H0000FF&" in sung
     assert [int(b) - int(a) for a, b in re.findall(r"\\t\((\d+),(\d+),\\clip", sung)] == [1, 200, 200, 1]
+
+
+def test_word_boundaries_keep_current_timings_and_restore_only_the_real_snapshot(tmp_path):
+    h = _project(tmp_path)
+    line = h.project.lyrics.sung_lines()[0]
+    snapshot = lambda: [s.model_dump(mode="json") for s in line.segments]
+    before = snapshot()
+    old_times = [(u.unit_id, u.start_ms) for u in h.project.result().units]
+    S.set_line_words(h, line.id, before, [{"surface": "窓に", "reading": "まどに"},
+                                         {"surface": "舞う", "reading": "まう"}, {"surface": "桜", "reading": "さくら"}])
+    assert S.staleness(h.project, h.project.result()) is None
+    assert [(u.unit_id, u.start_ms) for u in h.project.result().units] == old_times
+    assert {u.segment_id for u in h.project.result().units[:3]} == {line.segments[0].id}
+    with pytest.raises(S.ServiceError, match="只能恢复"):
+        S.restore_line_words(h, line.id, snapshot(), snapshot())
+    S.restore_line_words(h, line.id, snapshot(), before)
+    assert snapshot() == before and S.staleness(h.project, h.project.result()) is None
