@@ -189,11 +189,11 @@ export function SimpleHome() {
     setBusy(true);
     try {
       // big files show how far the upload is (small ones are sent at once)
-      const bg = source === 'audio' ? background : null;
+      const bg = mode !== 'separate' && source === 'audio' ? background : null;
       const extra = mode === 'separate' ? sepAudio : null;
       const progress = file.size + (bg?.size ?? 0) + (extra?.size ?? 0) > 8 * 1024 * 1024 ? (f: number) => setUpload(f) : undefined;
       if (progress) setUpload(0);
-      const t = await addTask(file, lyrics, mode, name, mode === 'separate' ? undefined : styleOpts ?? undefined, progress, bg, extra, mode === 'separate' ? undefined : audioReadings);
+      const t = await addTask(file, mode === 'separate' ? '' : lyrics, mode, name, mode === 'separate' ? undefined : styleOpts ?? undefined, progress, bg, extra, mode === 'separate' ? undefined : audioReadings);
       markOwnTask(t.id);
       toast('ok', '已开始', mode === 'separate'
         ? '分离人声后自动合成伴奏视频，不做字幕'

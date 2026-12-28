@@ -469,6 +469,31 @@ describe('one-click AI readings in the detailed mode', () => {
 });
 
 describe('the new-task form', () => {
+  it('keeps the background draft out of a separation-only upload', async () => {
+    seed();
+    const api = mockApi({
+      'GET /api/tasks': () => [],
+      'PUT /api/settings': (c) => ({ ...SETTINGS, simple: { ...SETTINGS.simple, ...c.body.simple } }),
+      'POST /api/tasks': () => task({ id: 'ta', mode: 'separate', status: 'preparing' }),
+    });
+    const { container } = renderUI(<SimpleHome />);
+    await userEvent.click(screen.getByRole('radio', { name: '音频 + 背景' }));
+    const nextInput = () => container.querySelector<HTMLInputElement>('input[type=file]')!;
+    await userEvent.upload(nextInput(), new File(['a'], 'song.mp3', { type: 'audio/mpeg' }));
+    await userEvent.upload(nextInput(), new File(['p'], 'cover.png', { type: 'image/png' }));
+    await userEvent.click(screen.getByRole('radio', { name: '只分离人声' }));
+    expect(screen.queryByText('cover.png')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /开始分离/ }));
+    await waitFor(() => expect(api.find('POST', '/api/tasks')).toHaveLength(1));
+    const fd = api.find('POST', '/api/tasks')[0].body as FormData;
+    expect(fd.get('mode')).toBe('separate');
+    expect(fd.has('background')).toBe(false);
+    await userEvent.click(screen.getByRole('radio', { name: /普通/ }));
+    expect(await screen.findByText('cover.png')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /换一个/ }));
+    await userEvent.click(screen.getByRole('radio', { name: '视频' }));
+  });
+
   it('explains black padding before and after choosing a background video', async () => {
     seed();
     mockApi({ 'GET /api/tasks': () => [] });
