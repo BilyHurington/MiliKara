@@ -43,6 +43,21 @@ def test_to_stereo_channels():
     assert np.array_equal(resample.to_stereo(unknown), np.stack([expected_mono, expected_mono]))
 
 
+def test_av3a_original_downmix_preserves_signal_without_clipping(tmp_path):
+    sr = 48000
+    t = np.arange(sr, dtype=np.float32) / sr
+    tone = 0.8 * np.sin(2 * np.pi * 440 * t)
+    surround = np.repeat(tone[None, :], 12, axis=0)
+    stereo = resample.to_stereo(surround)
+    path = tmp_path / "original-audio.wav"
+    io.write_wav(path, stereo, sr, subtype="FLOAT")
+    rendered, rendered_sr = io.load_audio(path)
+    assert rendered_sr == sr and rendered.shape == (2, sr)
+    assert np.max(np.abs(rendered)) <= 0.981
+    assert np.max(np.abs(rendered)) > 0.75
+    assert np.allclose(rendered[0], rendered[1], atol=1e-5)
+
+
 @pytest.mark.parametrize("sr_from,sr_to,n", [(44100, 16000, 44101), (48000, 16000, 12345), (22050, 44100, 1001)])
 def test_resample_length_rule(sr_from, sr_to, n):
     y = resample.resample(np.zeros((2, n), np.float32), sr_from, sr_to)

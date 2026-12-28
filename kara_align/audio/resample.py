@@ -47,7 +47,14 @@ def to_stereo(x: np.ndarray) -> np.ndarray:
             [0, 1, center, 0.5, 0, center, 0, center, 0.5, 0, center, 0.5],
         ], dtype=np.float32)
         weights /= np.sqrt(np.sum(weights * weights, axis=1, keepdims=True))
-        return (weights @ x).astype(np.float32)
+        stereo = weights @ x
+        # Correlated channels can sum far above full scale even though each
+        # source channel is safe. Keep the speaker balance while protecting
+        # the original-audio export (and the separator input) from clipping.
+        peak = float(np.max(np.abs(stereo))) if stereo.size else 0.0
+        if peak > 0.98:
+            stereo *= 0.98 / peak
+        return stereo.astype(np.float32)
     mono = x.mean(axis=0, dtype=np.float32)
     return np.repeat(mono[None, :], 2, axis=0)
 
