@@ -328,8 +328,11 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
 
             bg_kind = background[1]
             bg_duration = (background[2] or 0) / 1000.0
+            # Negative offsets are in source seconds. tpad and the output
+            # duration both use song seconds, just like the clip preview.
+            lead_in = max(0.0, -background_offset_s * background_stretch)
             black_only = bg_kind == "video" and (
-                (background_offset_s >= bg_duration > 0) or -background_offset_s >= dur
+                (background_offset_s >= bg_duration > 0) or lead_in >= dur
             )
             if black_only:
                 cmd += ["-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=30:d={dur:.3f}"]
@@ -342,9 +345,9 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
                     filters.insert(0, f"setpts=(PTS-STARTPTS)*{background_stretch:.6f}"
                                    if background_stretch != 1.0 else "setpts=PTS-STARTPTS")
                     pads = []
-                    if background_offset_s < 0:
+                    if lead_in:
                         pads.append(
-                            f"start_mode=add:start_duration={-background_offset_s:.6f}"
+                            f"start_mode=add:start_duration={lead_in:.6f}"
                         )
                     pads.append(f"stop_mode=add:stop_duration={dur:.6f}")
                     filters.insert(1, f"tpad={':'.join(pads)}:color=black")

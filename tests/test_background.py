@@ -137,6 +137,29 @@ def test_background_video_is_padded_with_black_around_its_content(tmp_path):
         assert bool(brightness < 1) is black
 
 
+@pytest.mark.parametrize("offset,stretch,probe_s,black", [
+    (-0.5, 2.0, 0.7, True),  # 0.5 source seconds become 1.0 song second
+    (-5.2, 0.5, 2.8, False),  # starts at 2.6 s, not beyond the 5 s song
+])
+def test_negative_offset_and_stretch_use_song_time_for_black_padding(tmp_path, offset, stretch, probe_s, black):
+    import io
+
+    h = _aligned(tmp_path)
+    S.set_background(h, _clip(tmp_path / "live.mp4"))
+    opts = dict(background_offset_s=offset, background_stretch=stretch)
+    preview = S.karaoke_preview(h, round(probe_s * 1000), **opts)
+    out = S.karaoke_burn(h, audio="original", **opts)
+    path = h.dir / "exports" / out["filename"]
+    burned = subprocess.run([ffmpeg_path(), "-v", "error", "-ss", str(probe_s), "-i", str(path),
+                             "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                            capture_output=True, check=True).stdout
+    for frame in (preview, burned):
+        # Sample away from the subtitles.
+        with Image.open(io.BytesIO(frame)) as im:
+            brightness = np.asarray(im.convert("RGB"))[:100].mean()
+        assert bool(brightness < 1) is black
+
+
 def test_background_video_offset_reaches_preview_and_burn(tmp_path, monkeypatch):
     from kara_align.karaoke import render
     from kara_align.karaoke.background import input_args
