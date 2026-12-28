@@ -188,7 +188,7 @@ def unmet_requirements(wheel: Path) -> list[str]:
             req = Requirement(ln.split(":", 1)[1].strip())
         except Exception:
             continue
-        if req.marker is not None and not any(req.marker.evaluate({"extra": e}) for e in ("", "ml", "separation")):
+        if req.marker is not None and not any(req.marker.evaluate({"extra": e}) for e in ("", "ml", "separation", "yue", "fa")):
             continue  # dev tools, or not for this system
         try:
             have = metadata.version(req.name)

@@ -130,6 +130,12 @@ def test_a_program_package_in_the_folder_needs_no_network(tmp_path, monkeypatch,
     assert (root / "fonts" / "NotoSansCJK-Bold.ttc").exists()
 
 
+@pytest.mark.parametrize("extra", ["yue", "fa"])
+def test_packaged_language_dependencies_are_checked(tmp_path, extra):
+    wheel = make_wheel(tmp_path, "1.4.0", requires=(f"missing-language-package>=1; extra == '{extra}'",))
+    assert any("missing-language-package" in msg for msg in update.unmet_requirements(wheel))
+
+
 def test_other_dependencies_need_the_full_package(tmp_path, monkeypatch, started):
     root = old_folder(tmp_path)
     before = snapshot(root)

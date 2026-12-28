@@ -119,7 +119,13 @@ def jyutping_readings(run: str) -> list[tuple[str, Optional[str], list[str]]]:
 
 
 def rule_segments(text: str) -> list[Segment]:
-    return chinese.segments_with(text, "yue", jyutping_readings)
+    segs = chinese.segments_with(text, "yue", jyutping_readings)
+    if source() is None:
+        for seg in segs:
+            if seg.lang == "yue" and seg.units:
+                seg.uncertain = True
+                seg.note = "缺少粤拼词典，暂用普通话拼音，请核对"
+    return segs
 
 
 def debug_info() -> dict[str, Any]:

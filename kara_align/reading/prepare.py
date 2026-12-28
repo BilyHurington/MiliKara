@@ -447,6 +447,9 @@ def capability_warnings(doc: LyricsDoc, backend_langs: Sequence[str]) -> list[st
             if not s.units and s.surface.strip() and s.uncertain:
                 missing.append(f"{ln.id}:{s.surface}")
     msgs = []
+    if any(s.lang == "yue" and s.reading_source == "rule" and s.units
+           for ln in doc.sung_lines() for s in ln.segments) and not cantonese.source():
+        msgs.append("缺少粤拼词典，当前规则读音回退为普通话拼音。请安装粤拼词典后重新运行规则注音。")
     names = LANG_NAMES
     for lang, n in sorted(counts.items()):
         msgs.append(f"{n} 个{names.get(lang, lang)}片段不在当前模型支持的语言内（{', '.join(sorted(langs))}），"

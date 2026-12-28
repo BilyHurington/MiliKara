@@ -97,6 +97,10 @@ def test_without_a_dictionary_the_reading_is_pinyin(monkeypatch):
     monkeypatch.setattr(cantonese, "_loaded", True)
     monkeypatch.setattr(cantonese, "_source", None)
     assert cantonese.source() is None
+    doc = LyricsDoc(lines=[Line(text="我哋")], language="yue")
+    prepare_doc(doc)
+    assert all(s.uncertain for s in doc.lines[0].segments if s.units)
+    assert any("普通话拼音" in m for m in capability_warnings(doc, ["yue"]))
     assert "milikara[yue]" in cantonese.missing_hint()
     assert cantonese.jyutping_readings("我")[0][1] == "wo"  # pinyin fallback, not "ngo"
 
