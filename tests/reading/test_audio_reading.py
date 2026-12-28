@@ -1796,3 +1796,24 @@ def test_listening_rechecks_timing_before_apply(tmp_path, monkeypatch, change):
     assert not summary["applied"]
     reopened = S.open_dir(h.dir).project.lyrics.line(line.id)
     assert next(seg.reading for seg in reopened.segments if seg.surface == "運命") == "うんめい"
+
+
+def test_trial_window_is_invalidated_by_decode_settings(tmp_path):
+    h = S.create_dir(tmp_path / "proj", "song", mode="lrc")
+    S.add_media(h, _write_wav(tmp_path / "song.wav", 8.0), "original")
+    pv = S.parse_lyrics(h, "[00:02.00]この運命を\n[00:05.00]君と歩く", mode="lrc")
+    S.apply_lyrics(h, pv["preview_id"])
+    S.calibration_op(h, "confirm-zero")
+    lid = h.project.lyrics.sung_lines()[0].id
+    backend = ScriptedBackend([("konosadameo", 500, 1900), ("kimitoaruku", 5000, 6400)])
+    old = analyze_audio_readings(h, preset="mms-dict", line_ids=[lid], backend=backend)
+    S.update_settings(h, config={"decode": {"left_margin_ms": 0}})
+    new = analyze_audio_readings(h, preset="mms-dict", line_ids=[lid], backend=backend)
+    assert old["audio_meta"]["lines"][lid]["confidence"] == "high"
+    assert new["audio_meta"]["lines"][lid]["confidence"] == "unchanged"
+    assert old["audio_meta"]["lines"][lid]["start_ms"] < new["audio_meta"]["lines"][lid]["start_ms"]
+    summary = S.apply_audio_readings(h, old["report_id"])
+    assert summary["conflicts"] == [lid] and not summary["applied"]
+    assert not S.apply_audio_readings(h, new["report_id"])["conflicts"]
+    saved = S.open_dir(h.dir).project.lyrics.line(lid)
+    assert next(seg.reading for seg in saved.segments if seg.surface == "運命") == "うんめい"

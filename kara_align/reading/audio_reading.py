@@ -157,7 +157,12 @@ def _trial_inputs(project: Project) -> dict[str, str]:
             ln.id, reading_ai.audio_line_fingerprint(ln), starts.get(ln.id), ends.get(ln.id),
             ln.anchor.tolerance_ms if ln.anchor else None,
         ))
-    return {voice: stable_hash(entries) for voice, entries in voices.items()}
+    # Listening supplies its own backend, model and track. The remaining
+    # settings feed emission generation, planning, retries and window padding.
+    settings = project.config.model_dump(
+        mode="json", exclude={"backend", "backend_auto", "model_id", "model_revision", "audio_role"}
+    )
+    return {voice: stable_hash([settings, entries]) for voice, entries in voices.items()}
 
 
 def current_preview_windows(project: Project, context: dict) -> dict[str, tuple[int, int]]:
