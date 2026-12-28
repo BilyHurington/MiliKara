@@ -414,7 +414,13 @@ def update_settings(h: ProjectHandle, *, name: Optional[str] = None, mode: Optio
         new_config = None
         if config:
             try:
-                if "backend" in config and "backend_auto" not in config:
+                if config.get("model_id") is not None or config.get("model_revision") is not None:
+                    config = {**config, "backend_auto": False}
+                elif config.get("backend_auto") is True:
+                    # The API can restore automatic selection with just this flag.
+                    config = {**config, "backend": AlignConfig.automatic_backend(p.lyrics.language),
+                              "model_id": None, "model_revision": None}
+                elif "backend" in config and "backend_auto" not in config:
                     config = {**config, "backend_auto": False}
                 new_config = AlignConfig.model_validate(_deep_merge(p.config.model_dump(mode="json"), config))
             except ValueError as e:
@@ -576,9 +582,10 @@ def _auto_backend_for(p: Project) -> list[str]:
     from .reading.prepare import LANG_NAMES
 
     cfg, lang = p.config, p.lyrics.language
-    if not cfg.backend_auto or cfg.model_id is not None or cfg.backend not in ("mms-ja", "mms-mixed"):
+    if (not cfg.backend_auto or cfg.model_id is not None or cfg.model_revision is not None
+            or cfg.backend not in ("mms-ja", "mms-mixed")):
         return []
-    want = "mms-mixed" if lang in ("zh", "yue") else "mms-ja"
+    want = AlignConfig.automatic_backend(lang)
     if cfg.backend == want:
         return []
     cfg.backend = want
@@ -672,6 +679,7 @@ def prepare_readings(h: ProjectHandle, overwrite_rule: bool = True) -> dict:
 
     with h.lock:
         rep = prepare_doc(h.project.lyrics, overwrite_rule=overwrite_rule)
+        rep.messages.extend(_auto_backend_for(h.project))
         h.save()
         return asdict(rep)
 
@@ -685,7 +693,10 @@ def set_lyrics_language(h: ProjectHandle, lang: str) -> list[str]:
     with h.lock:
         p = h.project
         if p.lyrics.language == lang:
-            return []
+            messages = _auto_backend_for(p)
+            if messages:
+                h.save()
+            return messages
         set_doc_language(p.lyrics, lang)
         rep = prepare_doc(p.lyrics, overwrite_rule=True)
         messages = [f"语言已改为{LANG_NAMES.get(lang, lang)}，{len(rep.prepared)} 行规则读音已重新生成"]

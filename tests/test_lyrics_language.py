@@ -151,3 +151,36 @@ def test_language_switch_uses_line_context_around_confirmed_word(tmp_path, text,
 
     assert readings(first) == readings(other)
     assert any(s.units for s in first.segments[1:])
+
+
+@pytest.mark.parametrize("old,backend,auto", [
+    ({"backend": "mms-ja"}, "mms-mixed", True),
+    ({"backend": "mms-ja", "backend_auto": False}, "mms-ja", False),
+    ({"backend": "mms-ja", "model_revision": "pinned"}, "mms-ja", False),
+    ({"backend": "wav2vec2-ctc", "model_id": "custom"}, "wav2vec2-ctc", False),
+    ({"backend": "scripted"}, "scripted", False),
+])
+def test_legacy_backend_migration_preserves_user_selections(tmp_path, old, backend, auto):
+    import json
+
+    h = _project(tmp_path, "[00:01]我想你")
+    file = h.dir / "project.json"
+    data = json.loads(file.read_text("utf-8"))
+    data["config"] = old
+    file.write_text(json.dumps(data), "utf-8")
+    h = S.open_dir(h.dir)
+    assert (h.project.config.backend, h.project.config.backend_auto) == (backend, auto)
+    S.set_lyrics_language(h, "zh")
+    S.prepare_readings(h)
+    cfg = S.open_dir(h.dir).project.config
+    assert (cfg.backend, cfg.backend_auto) == (backend, auto)
+    assert (cfg.model_id, cfg.model_revision) == (old.get("model_id"), old.get("model_revision"))
+
+
+@pytest.mark.parametrize("backend,model", [("mms-fa", None), ("wav2vec2-ctc", "custom")])
+def test_auto_flag_alone_resolves_backend(tmp_path, backend, model):
+    h = _project(tmp_path, "[00:01]我想你", config={"backend": backend, "model_id": model})
+    S.update_settings(h, config={"backend_auto": True})
+    assert h.project.config.backend == "mms-mixed"
+    cfg = S.open_dir(h.dir).project.config
+    assert cfg.backend_auto and cfg.backend == "mms-mixed" and cfg.model_id is None

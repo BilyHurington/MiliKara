@@ -22,7 +22,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from ..models import FMT_PROJECT, PROJECT_ID_PATTERN, SCHEMA_VERSION, SHA256_PATTERN, Project, utcnow
+from ..models import FMT_PROJECT, PROJECT_ID_PATTERN, SCHEMA_VERSION, SHA256_PATTERN, AlignConfig, Project, utcnow
 
 PROJECT_FILE = "project.json"
 MAX_PROJECT_JSON_BYTES = 64 * 1024 * 1024
@@ -149,6 +149,16 @@ def parse_project_json(text: str, project_id: Optional[str] = None) -> Project:
 def migrate(data: dict) -> dict:
     """Upgrade older schema versions in place (only v1 exists so far)."""
     data["version"] = SCHEMA_VERSION
+    # Before backend_auto, only the stock mms-ja settings were the default.
+    # Leave historical result configs untouched: they describe actual runs.
+    cfg = data.setdefault("config", {})
+    lyrics = data.get("lyrics", {})
+    if isinstance(cfg, dict) and isinstance(lyrics, dict):
+        custom = cfg.get("model_id") is not None or cfg.get("model_revision") is not None
+        if "backend_auto" not in cfg:
+            cfg["backend_auto"] = cfg.get("backend", "mms-ja") == "mms-ja" and not custom
+        if cfg.get("backend_auto") is True and not custom and cfg.get("backend", "mms-ja") in ("mms-ja", "mms-mixed"):
+            cfg["backend"] = AlignConfig.automatic_backend(lyrics.get("language", "ja"))
     return data
 
 

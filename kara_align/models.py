@@ -444,6 +444,10 @@ class TailConfig(_Base):
 
 
 class AlignConfig(_Base):
+    @staticmethod
+    def automatic_backend(language: str) -> str:
+        return "mms-mixed" if language in ("zh", "yue") else "mms-ja"
+
     backend: str = "mms-ja"
     backend_auto: bool = True  # follow the lyrics until a backend is explicitly selected
     model_id: Optional[str] = None  # override weights (e.g. HF repo id)
