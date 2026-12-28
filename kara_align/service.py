@@ -1163,6 +1163,8 @@ def ai_apply(h: ProjectHandle, report_id: str, line_ids: Optional[list[str]] = N
         raise ServiceError("请通过听音注音预览应用听音识别结果")
     with h.lock:
         new_doc, summary = apply_patch(h.project.lyrics, report, include_line_ids=line_ids)
+        if summary.get("conflicts"):
+            raise ServiceError("报告已过期：校验后歌词、读音或语言已修改，请重新校验 AI 结果")
         h.project.lyrics = new_doc
         for rt in h.project.ai_roundtrips:
             if rt.id == rt_id:

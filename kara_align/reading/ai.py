@@ -25,6 +25,7 @@ from .prepare import _assign_surfaces, detect_lang, units_from_spec
 
 MAX_REPLY_CHARS = 2_000_000
 PATCH_VERSION = 1
+SNAPSHOT_VERSION = 2  # independent of the JSON reply format
 
 _TIME_KEY_RE = re.compile(
     r"^(start|end|begin|time|times|timestamp|timestamps|ms|start_ms|end_ms|offset|offset_ms|duration|"
@@ -35,9 +36,9 @@ _TIME_KEY_PART_RE = re.compile(r"(^|_)(start|end|time|timestamp|offset|duration|
 _OMISSION_RE = re.compile(r"^\s*[\(（\[]?\s*(同上|同前|略|repeat|x\s*\d+|×\s*\d+|…+|\.{3,})\s*[\)）\]]?\s*$", re.I)
 
 
-def line_reading_hash(line: Line) -> str:
-    return stable_hash([line.text, [(s.surface, s.lang, s.reading, [u.reading for u in s.units], s.confirmed)
-                                    for s in line.segments]])
+def line_reading_hash(line: Line, language: str) -> str:
+    """Track everything an AI regrouping replaces, including newly locked spans."""
+    return stable_hash([language, line.text, line.is_sung, [s.model_dump(mode="json") for s in line.segments]])
 
 
 def audio_line_fingerprint(line: Line) -> str:
@@ -49,7 +50,10 @@ def audio_line_fingerprint(line: Line) -> str:
 
 
 def snapshot_id_for(doc: LyricsDoc, line_ids: Sequence[str]) -> str:
-    return "snap-" + stable_hash([doc.text_revision(), doc.reading_revision(), list(line_ids)], 12)
+    selected = set(line_ids)
+    hashes = {ln.id: line_reading_hash(ln, doc.language) for ln in doc.lines if ln.id in selected}
+    return "snap-" + stable_hash([SNAPSHOT_VERSION, doc.language, doc.text_revision(),
+                                  doc.reading_revision(), list(line_ids), hashes], 16)
 
 
 @dataclass
@@ -179,7 +183,7 @@ def build_prompt(doc: LyricsDoc, line_ids: Optional[Sequence[str]] = None, lang:
         reading_revision=doc.reading_revision(),
         line_ids=ids,
         prompt=prompt,
-        report={"line_hashes": {ln.id: line_reading_hash(ln) for ln in lines},
+        report={"line_hashes": {ln.id: line_reading_hash(ln, doc.language) for ln in lines},
                 "line_texts": {ln.id: ln.text for ln in lines}},
     )
     return PromptBundle(prompt=prompt, snapshot_id=snap, roundtrip=rt)
@@ -253,12 +257,15 @@ class PatchReport:
     warnings: list[str] = field(default_factory=list)
     lines: list[LinePatchResult] = field(default_factory=list)
     missing_line_ids: list[str] = field(default_factory=list)
+    validated_hashes: dict[str, str] = field(default_factory=dict)
 
     def applicable_ids(self) -> list[str]:
         return [lr.line_id for lr in self.lines if lr.applicable]
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        data.pop("validated_hashes")  # in-memory preconditions, never taken from a reply
+        return data
 
 
 def _find_time_keys(obj: Any, path: str = "") -> list[str]:
@@ -444,7 +451,7 @@ def validate_patch(doc: LyricsDoc, patch_obj: Any, roundtrips: Sequence[AiRoundt
         rep.errors.append("缺少 lines 数组")
     snap = patch_obj.get("snapshot")
     rep.snapshot = snap if isinstance(snap, str) else None
-    rt = next((r for r in roundtrips if r.snapshot_id == rep.snapshot), None) if rep.snapshot else None
+    rt = next((r for r in reversed(roundtrips) if r.snapshot_id == rep.snapshot), None) if rep.snapshot else None
     if rt is None:
         rep.warnings.append("未找到对应的提示词快照，将逐行按当前原文校验")
     else:
@@ -487,10 +494,8 @@ def validate_patch(doc: LyricsDoc, patch_obj: Any, roundtrips: Sequence[AiRoundt
             rep.lines.append(LinePatchResult(line_id=lid, status="stale_text",
                                              reasons=[f"原文不一致：回传 {text!r}，当前 {ln.text!r}"]))
             continue
-        if lid in line_hashes and line_hashes[lid] != line_reading_hash(ln):
-            status_reading_changed = True
-        else:
-            status_reading_changed = False
+        current_hash = line_reading_hash(ln, doc.language)
+        status_reading_changed = lid in line_hashes and line_hashes[lid] != current_hash
         reasons: list[str] = []
         segs = _validate_segments(ln, pl.get("segments"), reasons, lang_hint=doc.language, audio_preview=audio_preview)
         if reasons:
@@ -509,6 +514,7 @@ def validate_patch(doc: LyricsDoc, patch_obj: Any, roundtrips: Sequence[AiRoundt
         diff = _diff(ln, segs)
         status = "stale_reading" if status_reading_changed else "ok"
         lr = LinePatchResult(line_id=lid, status=status, segments=segs, diff=diff)
+        rep.validated_hashes[lid] = current_hash
         if status_reading_changed:
             lr.reasons.append("生成提示词后该行读音已被修改，请重新生成提示词")
         if any(d.locked and d.changed for d in diff):
@@ -562,13 +568,20 @@ def apply_patch(doc: LyricsDoc, report: PatchReport, *, include_line_ids: Option
     new_doc = doc.model_copy(deep=True)
     lines = {ln.id: ln for ln in new_doc.lines}
     allowed = set(include_line_ids) if include_line_ids is not None else None
-    applied, unchanged, skipped = [], [], []
+    applied, unchanged, skipped, conflicts = [], [], [], []
     for lr in report.lines:
         ok = lr.status == "ok" or (include_stale_reading and lr.status == "stale_reading")
         if not ok or (allowed is not None and lr.line_id not in allowed):
             skipped.append(lr.line_id)
             continue
-        ln = lines[lr.line_id]
+        ln = lines.get(lr.line_id)
+        # The audio path has separate window and track preconditions, and
+        # preserves live display-only edits. AI can replace whole word spans.
+        if ln is None or (reading_source == "ai" and
+                          report.validated_hashes.get(lr.line_id) != line_reading_hash(ln, doc.language)):
+            skipped.append(lr.line_id)
+            conflicts.append(lr.line_id)
+            continue
         if "".join(s["surface"] for s in lr.segments) != ln.text:
             skipped.append(lr.line_id)
             continue
@@ -603,7 +616,10 @@ def apply_patch(doc: LyricsDoc, report: PatchReport, *, include_line_ids: Option
         before = [s.model_dump() for s in ln.segments]
         ln.segments = new_segs
         (applied if [s.model_dump() for s in new_segs] != before else unchanged).append(lr.line_id)
-    return new_doc, {"applied": applied, "unchanged": unchanged, "skipped": skipped}
+    summary = {"applied": applied, "unchanged": unchanged, "skipped": skipped}
+    if conflicts:
+        summary["conflicts"] = conflicts
+    return new_doc, summary
 
 
 def _segment_from_spec(spec: dict, *, reading_source: ReadingSource = "ai") -> Segment:

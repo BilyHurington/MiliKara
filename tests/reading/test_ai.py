@@ -339,3 +339,66 @@ def test_ai_mixed_segments_and_invalid_romanization():
                   {"lang": "zh"}, {"reading": "ごだ", "units": ["ご", "だ"]}):
         patch["lines"][0]["segments"] = [{**segments[0], **wrong}, *segments[1:]]
         assert not validate_patch(doc, patch).ok
+
+
+@pytest.mark.parametrize("change", ["manual", "language"])
+def test_ai_apply_rechecks_validated_spans_before_regrouping(tmp_path, monkeypatch, change):
+    from kara_align import service as S
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = S.create_dir(tmp_path / "song", "song", "lrc")
+    S.apply_lyrics(h, S.parse_lyrics(h, "[00:01]行走", origin="paste")["preview_id"])
+    S.set_lyrics_language(h, "zh")
+    line = h.project.lyrics.sung_lines()[0]
+    out = S.ai_prompt(h)
+    patch = {"snapshot": out["snapshot_id"], "lines": [{"id": line.id, "text": line.text, "segments": [
+        {"surface": "行走", "reading": "xingzou", "units": ["xing", "zou"]}]}]}
+    reply = S.ai_validate(h, json.dumps(patch))
+    assert reply["report"]["ok"]
+    if change == "manual":
+        S.set_segment_reading(h, line.id, line.segments[0].id, "hang")
+    else:
+        S.set_lyrics_language(h, "yue")
+    expected = h.project.lyrics.model_dump()
+    with pytest.raises(S.ServiceError, match="报告已过期"):
+        S.ai_apply(h, reply["report_id"])
+    reopened = S.open_dir(h.dir).project
+    assert reopened.lyrics.model_dump() == expected
+    assert reopened.ai_roundtrips[-1].status == "validated"
+
+
+def test_ai_snapshot_distinguishes_languages_for_identical_syllables_and_ids():
+    from kara_align.models import Segment, Unit
+
+    line = Line(text="兵", segments=[Segment(surface="兵", lang="zh", reading="bing", units=[Unit(reading="bing")])])
+    doc = LyricsDoc(language="zh", lines=[line])
+    first = build_prompt(doc)
+    doc.language = "yue"
+    line.segments[0].lang = "yue"
+    second = build_prompt(doc)
+    assert first.snapshot_id != second.snapshot_id
+    patch = {"snapshot": second.snapshot_id, "lines": [{"id": line.id, "text": line.text,
+             "segments": [{"surface": "兵", "reading": "bing", "units": ["bing"]}]}]}
+    rounds = [first.roundtrip, second.roundtrip]
+    assert validate_patch(doc, patch, rounds).ok
+    patch["snapshot"] = first.snapshot_id
+    assert validate_patch(doc, patch, rounds).lines[0].status == "stale_reading"
+    line.segments[0].confirmed = True
+    assert build_prompt(doc).snapshot_id != second.snapshot_id
+
+
+def test_ai_prompt_separates_legacy_hashes_and_uses_latest_matching_roundtrip():
+    from kara_align.models import stable_hash
+
+    doc = make_doc()
+    old = build_prompt(doc).roundtrip
+    old.snapshot_id = "snap-" + stable_hash([doc.text_revision(), doc.reading_revision(), old.line_ids], 12)
+    old.report["line_hashes"] = {ln.id: stable_hash([ln.text, [
+        (s.surface, s.reading, [u.reading for u in s.units], s.confirmed) for s in ln.segments
+    ]]) for ln in doc.lines}
+    first = build_prompt(doc)
+    latest = build_prompt(doc)
+    assert old.snapshot_id != first.snapshot_id == latest.snapshot_id
+    report = validate_patch(doc, good_patch(latest.snapshot_id), [old, first.roundtrip, latest.roundtrip])
+    assert report.roundtrip_id == latest.roundtrip.id
+    assert report.applicable_ids() == old.line_ids
