@@ -28,7 +28,7 @@ export function LineReseparate({ stat, targets }: { stat: LineStats; targets: Li
   const presets = info?.separation_presets ?? [];
   const [source, setSource] = useState<Source>('instrumental');
   const [preset, setPreset] = useState(
-    presets.find((p) => p.name === 'karaoke-roformer')?.name ?? presets[0]?.name ?? 'karaoke-roformer');
+    presets.find((p) => p.name === 'melband-roformer')?.name ?? presets[0]?.name ?? 'melband-roformer');
   const available = info?.separation_available ?? false;
   const stems = !!view.audio.vocals?.available && !!view.audio.instrumental?.available;
   const selected = targets.length ? targets : [stat];

@@ -18,7 +18,7 @@ export function SeparationCard() {
   const running = job && (job.status === 'queued' || job.status === 'running');
   const presets = info?.separation_presets ?? [];
   const [preset, setPreset] = useState(
-    presets.find((p) => p.name === 'karaoke-roformer')?.name ?? presets[0]?.name ?? 'karaoke-roformer');
+    presets.find((p) => p.name === 'melband-roformer')?.name ?? presets[0]?.name ?? 'melband-roformer');
   const [device, setDevice] = useState<'auto' | 'cpu'>('auto');
   const hasOriginal = project.audio.some((a) => a.role === 'original');
   const origSha = project.audio.find((a) => a.role === 'original')?.sha256;

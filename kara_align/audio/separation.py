@@ -67,6 +67,11 @@ class SeparationPreset:
     # optional second pass: separate the first pass's instrumental again with this model and add
     # whatever vocals it catches to the vocals stem (its instrumental becomes the final one)
     cleanup_model_filename: Optional[str] = None
+    # residual instrumental: replace the model's instrumental with ``original - vocals``.  Whatever
+    # the vocal model left behind (harmonies, backing vocals) stays on the untouched original
+    # waveform – no separation artifacts, no pitch/timbre damage – at the cost of also keeping any
+    # lead vocal the model missed.
+    residual_instrumental: bool = False
 
 
 # High-frequency / high-voice cleanup model shared by the "-hi" presets.
@@ -77,11 +82,11 @@ _CLEANUP_MDX23C = "MDX23C-8KFFT-InstVoc_HQ.ckpt"
 PRESETS: list[SeparationPreset] = [
     SeparationPreset(
         "melband-roformer", "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt", "MelBand RoFormer",
-        "提取全部人声（含和声）；分离干净，速度与质量平衡（Apple 芯片 GPU 约 1 分钟处理 1 分钟音频）。",
+        "默认预设，提取全部人声（含和声）；分离干净，速度与质量平衡（Apple 芯片 GPU 约 1 分钟处理 1 分钟音频）。",
         minimum_input_samples=352800),
     SeparationPreset(
         "karaoke-roformer", "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt", "MelBand RoFormer",
-        "默认：卡拉OK 模型（Aufr33-Viperx），只剥主唱，和声留在伴奏里；二胡、萨克斯等器乐也更不容易"
+        "卡拉OK 模型（Aufr33-Viperx），只剥主唱，和声留在伴奏里；二胡、萨克斯等器乐也更不容易"
         "被误当人声去掉。要提取全部人声时改用 melband-roformer。",
         minimum_input_samples=352800),
     SeparationPreset(
@@ -118,6 +123,14 @@ PRESETS: list[SeparationPreset] = [
         "保留和声 + 高音增强：降 3 个半音分离再还原。不做二次清理（清理模型会把和声也剥掉）。",
         minimum_input_samples=352800,
         pitch_down_semitones=3),
+    SeparationPreset(
+        "karaoke-roformer-keepchorus", "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
+        "MelBand RoFormer",
+        "完整保留合唱 / 和声：伴奏取 原曲−人声 残差而非模型输出，模型没抓走的和声、伴唱保持原始波形"
+        "（无分离伪影、音高音色不变）；代价是主唱没抓干净的部分也会留在伴奏里。适合男女合唱等"
+        "和声重要的歌。",
+        minimum_input_samples=352800,
+        residual_instrumental=True),
 ]
 
 
@@ -513,6 +526,14 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
                 "model_filename": p.cleanup_model_filename,
                 "extra_outputs": [o.name for o in cothers],
             })[f"{role}_length_fix"] = action
+
+    if p.residual_instrumental:
+        # residual instrumental: the harmony / backing vocals the model left behind keep their
+        # original waveform (untouched phase & spectrum); both stems are on the original timeline
+        # after fix_stem_length, so the subtraction is sample-exact
+        ref = to_stereo(orig)
+        stems["instrumental"] = (ref - stems["vocals"]).astype(np.float32)
+        report["instrumental_source"] = "residual (original - vocals)"
 
     if progress:
         progress(0.92, "检查分轨时间轴")

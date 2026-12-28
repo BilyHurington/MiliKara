@@ -213,7 +213,7 @@ class SeparationRangesApplyBody(BaseModel):
 
 class LineReseparateBody(BaseModel):
     source: Literal["original", "vocals", "instrumental"] = "instrumental"
-    preset: str = "karaoke-roformer"
+    preset: str = "melband-roformer"
     device: Literal["auto", "cpu"] = "auto"
 
 

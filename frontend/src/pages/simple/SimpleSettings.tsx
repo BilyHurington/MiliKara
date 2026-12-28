@@ -150,11 +150,11 @@ export function SimpleSettings() {
                         <tbody className="divide-y divide-line text-muted">
                           <tr>
                             <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">karaoke-roformer</td>
-                            <td className="px-3 py-1.5">默认：卡拉OK伴唱，只消主唱，和声留在伴奏里；有二胡、萨克斯等像人声的器乐时也不容易误伤</td>
+                            <td className="px-3 py-1.5">卡拉OK伴唱，只消主唱，和声留在伴奏里；有二胡、萨克斯等像人声的器乐时也不容易误伤</td>
                           </tr>
                           <tr>
                             <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">melband-roformer</td>
-                            <td className="px-3 py-1.5">要提取全部人声（含和声）时用；分离干净，速度与质量平衡</td>
+                            <td className="px-3 py-1.5">默认预设，提取全部人声（含和声）；分离干净，速度与质量平衡</td>
                           </tr>
                           <tr>
                             <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">bs-roformer</td>

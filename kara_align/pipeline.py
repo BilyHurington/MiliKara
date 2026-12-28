@@ -128,7 +128,7 @@ class TaskProcessing(_Base):
     ai_model: str = ""
     ai_readings: bool = True
     separate: bool = True
-    separation_preset: str = "karaoke-roformer"
+    separation_preset: str = "melband-roformer"
     separation_device: Literal["auto", "cpu"] = "auto"
     audio_readings: bool = False
     asr_preset: str = "mms-dict"
