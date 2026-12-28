@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from ..lrc import format_lrc_tag, has_valid_times, parse_lrc
+from ..lrc import has_valid_times, normalize_platform_lrc, parse_lrc
 from .safe_http import SafeClient
 from .types import CollectionListing, FetchedSong, FetchError, SongRef
 
@@ -39,21 +39,10 @@ def _cover(s: dict) -> Optional[str]:
 def normalize_netease_lrc(text: str) -> str:
     """Convert NetEase JSON credit lines (``{"t":0,"c":[{"tx":..}]}``) to LRC lines.
 
-    The time ``t`` comes from the platform; nothing is invented.
+    Kept under the old name: the implementation lives in :func:`kara_align.lyrics.lrc.normalize_platform_lrc`
+    so pasted / uploaded LRC gets the same treatment.
     """
-    out = []
-    for line in text.replace("\r\n", "\n").split("\n"):
-        s = line.strip()
-        if s.startswith("{") and s.endswith("}"):
-            try:
-                obj = json.loads(s)
-                body = "".join(c.get("tx", "") for c in obj.get("c", []))
-                out.append(f"{format_lrc_tag(int(obj['t']), 'ms')}{body}" if "t" in obj else body)
-                continue
-            except (ValueError, KeyError, TypeError, AttributeError):
-                pass
-        out.append(line)
-    return "\n".join(out)
+    return normalize_platform_lrc(text)
 
 
 def _detail(client: SafeClient, ids: list[str]) -> list[dict]:

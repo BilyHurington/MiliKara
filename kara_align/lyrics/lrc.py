@@ -174,6 +174,30 @@ def has_valid_times(parsed: ParsedLrc) -> bool:
     return any(e.text for e in parsed.entries)
 
 
+def normalize_platform_lrc(text: str) -> str:
+    """NetEase-style JSON credit lines (``{"t":0,"c":[{"tx":..}]}``) → ordinary LRC lines.
+
+    The time ``t`` comes from the platform; nothing is invented.  Lines that are
+    not such a credit line (e.g. a pasted project JSON) pass through unchanged.
+    """
+    import json
+
+    out = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict) and isinstance(obj.get("c"), list):
+                body = "".join(str(c.get("tx") or "") for c in obj["c"] if isinstance(c, dict))
+                out.append(f"{format_lrc_tag(int(obj['t']), 'ms')}{body}" if "t" in obj else body)
+                continue
+        out.append(line)
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------------------
 # formatting
 # ---------------------------------------------------------------------------
