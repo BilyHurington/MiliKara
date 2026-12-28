@@ -383,6 +383,9 @@ class AudioAsset(_Base):
     origin_offset_samples: int = 0
     sync_checked: bool = False
     sync_report: Optional[dict[str, Any]] = None
+    # stems from earlier separations / imports stay on disk, inactive: only the active stem of a
+    # role is played, aligned with and exported (Project.asset returns it)
+    active: bool = True
     source: AudioSource = Field(default_factory=AudioSource)
 
 
@@ -1288,10 +1291,15 @@ class Project(_Base):
     song_info_text: Optional[str] = None
 
     def asset(self, role: str) -> Optional[AudioAsset]:
+        """The asset in use for a role.  Stems keep earlier versions (inactive); the original is
+        always replaced, so several originals never coexist."""
+        fallback = None
         for a in self.audio:
             if a.role == role:
-                return a
-        return None
+                if a.active:
+                    return a
+                fallback = fallback or a
+        return fallback if role == "original" else None
 
     def result(self, result_id: Optional[str] = None) -> Optional[AlignmentResult]:
         rid = result_id or self.active_result_id

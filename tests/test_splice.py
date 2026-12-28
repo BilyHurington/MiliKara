@@ -131,6 +131,9 @@ def test_parse_timepoint():
     assert parse_timepoint(95.1) == 95.1
     assert parse_timepoint("1:35") == 95.0
     assert parse_timepoint("1:10.5") == 70.5
+    assert parse_timepoint("1:10.500") == 70.5  # mm:ss.000
+    assert parse_timepoint("0:00.001") == 0.001
+    assert parse_timepoint("49.500") == 49.5
     assert parse_timepoint("1:02:03") == 3723.0
     with pytest.raises(ValueError):
         parse_timepoint("abc")

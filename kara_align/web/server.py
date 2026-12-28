@@ -1103,6 +1103,19 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         h = handle(pid)
         return S.peaks(h, S.get_asset(h, asset_id), per_second)
 
+    @app.post("/api/projects/{pid}/audio/{asset_id}/activate")
+    def activate_stem(pid: str, asset_id: str):
+        """Choose which kept stem of a role the player, alignment and exports use."""
+        h = handle(pid)
+        guard(S.set_active_stem, h, asset_id)
+        return view(h)
+
+    @app.delete("/api/projects/{pid}/audio/{asset_id}")
+    def remove_stem(pid: str, asset_id: str):
+        h = handle(pid)
+        guard(S.delete_stem, h, asset_id)
+        return view(h)
+
     @app.post("/api/projects/{pid}/separate")
     def separate(pid: str, body: SeparateBody):
         from ..audio.separation import PRESET_NAMES, is_known_preset
@@ -1454,7 +1467,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         if splice_ranges is not None:
             if not isinstance(splice_ranges, list) or not all(
                     isinstance(r, (list, tuple)) and len(r) == 2 for r in splice_ranges):
-                raise HTTPException(400, "splice_ranges 必须是 [[开始, 结束], …]（秒数或 m:ss）")
+                raise HTTPException(400, "splice_ranges 必须是 [[开始, 结束], …]（秒数或 m:ss.000）")
 
         def run(job: Job):
             out = S.karaoke_burn_versions(h, versions, background=body.get("background", "auto"),

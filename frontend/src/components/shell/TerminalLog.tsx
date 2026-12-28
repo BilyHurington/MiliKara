@@ -79,7 +79,7 @@ export function TerminalLog() {
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2">
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-1.5 px-1">
         <span className="text-[11px] text-subtle">与运行 milikara serve 的终端相同</span>
         <div className="ml-auto flex items-center gap-1">

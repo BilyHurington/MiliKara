@@ -1,19 +1,18 @@
 // Optional vocal separation. Failures are reported, never silently replaced
 // by the original; stems keep the original timeline (sync report shown).
 
-import { AudioLines, Check, Cpu, Scissors, X } from 'lucide-react';
+import { AudioLines, Check, Cpu, Scissors, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '@/lib/api';
 import { cn, fmtMs, ROLE_LABEL } from '@/lib/format';
 import type { AudioAsset, Job } from '@/lib/types';
-import { cancelJob, isOpenProject, ppath, refreshProject, run, trackJob, useApp, useJob, useProject, useView } from '@/store/app';
+import { cancelJob, isOpenProject, ppath, refreshProject, run, trackJob, useApp, useJob, useProject } from '@/store/app';
 import { Badge, Button, Callout, Card, CardBody, CardHeader, ConfirmButton, Progress, Segmented } from '@/components/ui';
 import { DiagnosticsButton } from '@/components/DiagnosticsButton';
 import { HelpButton } from '@/components/guide/Help';
 
 export function SeparationCard() {
   const project = useProject()!;
-  const view = useView()!;
   const info = useApp((s) => s.info);
   const job = useJob('separate');
   const running = job && (job.status === 'queued' || job.status === 'running');
@@ -22,6 +21,7 @@ export function SeparationCard() {
     presets.find((p) => p.name === 'karaoke-roformer')?.name ?? presets[0]?.name ?? 'karaoke-roformer');
   const [device, setDevice] = useState<'auto' | 'cpu'>('auto');
   const hasOriginal = project.audio.some((a) => a.role === 'original');
+  const origSha = project.audio.find((a) => a.role === 'original')?.sha256;
   const stems = project.audio.filter((a) => a.role === 'vocals' || a.role === 'instrumental');
   const available = info?.separation_available ?? false;
 
@@ -103,9 +103,15 @@ export function SeparationCard() {
           {stems.length === 0 ? (
             <p className="text-[13px] text-subtle">还没有人声 / 伴奏分轨。也可以在“音频与歌词”中导入已有的同源分轨。</p>
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2">
-              {stems.map((a) => <StemTile key={a.id} asset={a} outdated={!!view.audio[a.role as 'vocals']?.outdated} />)}
-            </div>
+            <>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {stems.map((a) => <StemTile key={a.id} asset={a}
+                  outdated={!!a.source.parent_sha256 && a.source.parent_sha256 !== origSha} />)}
+              </div>
+              <p className="mt-2 text-[11px] leading-4 text-subtle">
+                历次分离和导入的分轨都会保留；播放器、对齐和导出只用标着“使用中”的那条。
+              </p>
+            </>
           )}
         </div>
       </CardBody>
@@ -143,18 +149,37 @@ function JobStatus({ job, title = '分离任务', progressLabel = '人声分离�
 
 function StemTile({ asset, outdated }: { asset: AudioAsset; outdated: boolean }) {
   const sync = asset.sync_report as Record<string, any> | null;
+  const activate = () => run(async () => {
+    await api.post(ppath(`/audio/${asset.id}/activate`));
+    return refreshProject();
+  }, '无法切换分轨');
+  const remove = () => run(async () => {
+    await api.del(ppath(`/audio/${asset.id}`));
+    return refreshProject();
+  }, '无法删除分轨');
   return (
-    <div className={cn('rounded-xl border px-4 py-3', outdated ? 'border-warn/50 bg-warn-soft/50' : 'border-line')}>
+    <div className={cn('rounded-xl border px-4 py-3',
+      outdated ? 'border-warn/50 bg-warn-soft/50' : asset.active ? 'border-accent/50 bg-accent-soft/40' : 'border-line')}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[13px] font-semibold">{ROLE_LABEL[asset.role]}</span>
         <Badge tone="neutral">{asset.source.kind === 'separation' ? '分离' : '导入'}</Badge>
-        {outdated ? <Badge tone="warn" dot className="ml-auto">来自更换前的原曲</Badge>
-          : sync && <Badge tone={sync.ok ? 'ok' : 'warn'} dot className="ml-auto">{sync.ok ? '同步正常' : '同步未验证'}</Badge>}
+        {asset.active && !outdated && <Badge tone="ok" dot>使用中</Badge>}
+        <span className="ml-auto flex items-center gap-1">
+          {outdated ? <Badge tone="warn" dot>来自更换前的原曲</Badge>
+            : sync && <Badge tone={sync.ok ? 'ok' : 'warn'} dot>{sync.ok ? '同步正常' : '同步未验证'}</Badge>}
+          {!asset.active && !outdated && (
+            <Button size="xs" variant="ghost" onClick={activate}>使用这条</Button>
+          )}
+          <ConfirmButton size="xs" variant="ghost" icon={<Trash2 className="size-3.5" />}
+            question="删除这条分轨？文件会从磁盘移除" confirmLabel="删除" keepLabel="保留"
+            aria-label="删除分轨" onConfirm={remove} />
+        </span>
       </div>
       {outdated && <div className="mt-1 text-xs text-warn">来自更换前的原曲，需重新分离（点上方“开始分离”）；在此之前不会被使用。</div>}
       <div className="mt-1 text-xs text-muted">
         {fmtMs(asset.duration_ms)} · {asset.sample_rate} Hz · {asset.channels} 声道
         {asset.source.model && <> · {asset.source.model}</>}
+        {typeof asset.source.config?.preset === 'string' && <> · 预设 {asset.source.config.preset}</>}
       </div>
       {sync && (
         <div className="mt-1.5 text-xs text-subtle">

@@ -30,6 +30,14 @@ import { HelpButton } from '@/components/guide/Help';
 
 interface LineSpan { id: string; index: number; text: string; start: number; end: number; countdown: boolean | null }
 
+/** The current playhead as `m:ss.000` — the splice range fields' format. */
+function fmtPlayhead(): string {
+  const total = Math.max(0, Math.round(player.positionMs()));
+  const m = Math.floor(total / 60000);
+  const s = Math.floor((total % 60000) / 1000);
+  return `${m}:${String(s).padStart(2, '0')}.${String(total % 1000).padStart(3, '0')}`;
+}
+
 export function KaraokePage() {
   const project = useProject()!;
   // subtitles, preview, ASS and the video always use the project's current (active) result
@@ -718,11 +726,21 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
                     <div className="space-y-2">
                       {spliceRanges.map((r, i) => (
                         <div key={i} className="flex items-center gap-2">
-                          <Input className="w-20" placeholder="0:00" value={r.start} aria-label="开始"
+                          <Input className="w-24 font-mono" placeholder="0:00.000" value={r.start} aria-label="开始"
                             onChange={(e) => setSpliceRanges(spliceRanges.map((x, j) => j === i ? { ...x, start: e.target.value } : x))} />
+                          <Tip content="把当前播放位置填入开始">
+                            <Button variant="ghost" size="sm" aria-label="开始填入播放位置"
+                              onClick={() => setSpliceRanges(spliceRanges.map((x, j) => j === i ? { ...x, start: fmtPlayhead() } : x))}>
+                              <Crosshair className="size-4" /></Button>
+                          </Tip>
                           <span className="text-subtle">–</span>
-                          <Input className="w-20" placeholder="0:49" value={r.end} aria-label="结束"
+                          <Input className="w-24 font-mono" placeholder="0:49.500" value={r.end} aria-label="结束"
                             onChange={(e) => setSpliceRanges(spliceRanges.map((x, j) => j === i ? { ...x, end: e.target.value } : x))} />
+                          <Tip content="把当前播放位置填入结束">
+                            <Button variant="ghost" size="sm" aria-label="结束填入播放位置"
+                              onClick={() => setSpliceRanges(spliceRanges.map((x, j) => j === i ? { ...x, end: fmtPlayhead() } : x))}>
+                              <Crosshair className="size-4" /></Button>
+                          </Tip>
                           <Button variant="ghost" size="sm" aria-label="删除时间段"
                             onClick={() => setSpliceRanges(spliceRanges.filter((_, j) => j !== i))}><Trash2 className="size-4" /></Button>
                         </div>
@@ -731,7 +749,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
                         <Button variant="outline" size="sm" onClick={() => setSpliceRanges([...spliceRanges, { start: '', end: '' }])}>添加时间段</Button>
                         <Button variant="outline" size="sm" onClick={fillAutoGaps}>填入自动检测结果</Button>
                       </div>
-                      <div className="text-xs text-subtle">这些时间段（m:ss）用原曲，其余全用消音伴唱；一个都不填则全曲消音。歌词里没有的和声段落自动检测会漏，请在这里补上。</div>
+                      <div className="text-xs text-subtle">这些时间段用原曲，其余全用消音伴唱；一个都不填则全曲消音。格式 m:ss.000（毫秒可选，也接受秒数），点 <Crosshair className="inline size-3" /> 填入当前播放位置。歌词里没有的和声段落自动检测会漏，请在这里补上。</div>
                     </div>
                   )}
                 </div>

@@ -142,7 +142,9 @@ export interface AudioAsset {
   origin_offset_samples: number;
   sync_checked: boolean;
   sync_report: Record<string, any> | null;
-  source: { kind: string; filename: string | null; model: string | null; model_version: string | null; notes: string[]; config: Record<string, any> };
+  /** stems of earlier separations / imports are kept but inactive: only the active one plays and exports */
+  active: boolean;
+  source: { kind: string; filename: string | null; model: string | null; model_version: string | null; notes: string[]; config: Record<string, any>; parent_sha256: string | null };
 }
 
 export interface DecodeConfig {

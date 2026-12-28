@@ -142,7 +142,7 @@ function LogPanel({ onClose }: { onClose: () => void }) {
           <IconButton label="关闭运行日志（Esc）" onClick={onClose}><X className="size-4" /></IconButton>
         </span>
       </div>
-      <div className={cn('min-h-0 flex-1 p-2', tab === 'terminal' ? 'flex' : 'overflow-auto')}>
+      <div className={cn('min-h-0 flex-1 p-2', tab === 'terminal' ? 'flex flex-col' : 'overflow-auto')}>
         {tab === 'terminal' ? <TerminalLog /> : <JobsView />}
       </div>
       <div onPointerDown={start('size')} onPointerMove={move} onPointerUp={end} onPointerCancel={end}

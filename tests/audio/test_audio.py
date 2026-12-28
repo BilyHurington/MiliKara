@@ -368,8 +368,51 @@ def test_fix_stem_length():
 def test_classify_outputs(tmp_path):
     v, i, o = separation._classify_outputs(["s_(Vocals)_m.wav", "s_(Instrumental)_m.wav"], tmp_path)
     assert v.name.startswith("s_(Vocals)") and i.name.startswith("s_(Instrumental)")
+    # multi-stem model: no (Instrumental) – caller merges the other stems instead
+    v, i, o = separation._classify_outputs(
+        ["s_(Vocals)_m.wav", "s_(Drums)_m.wav", "s_(Bass)_m.wav", "s_(Other)_m.wav"], tmp_path)
+    assert i is None and [p.name for p in o] == ["s_(Drums)_m.wav", "s_(Bass)_m.wav", "s_(Other)_m.wav"]
     with pytest.raises(separation.SeparationError):
-        separation._classify_outputs(["s_(Vocals)_m.wav", "s_(Drums)_m.wav"], tmp_path)
+        separation._classify_outputs(["s_(Drums)_m.wav"], tmp_path)
+
+
+def test_separate_merges_multi_stem_outputs(tmp_path, monkeypatch):
+    """A multi-stem model (Demucs) outputs no (Instrumental): its non-vocal stems are summed."""
+    import soundfile as sf
+
+    from kara_align.audio import separation as S
+
+    sr, samples = 8000, 4000
+    rng = np.random.default_rng(0)
+    src = tmp_path / "song.wav"
+    sf.write(src, rng.standard_normal((samples, 2)).astype(np.float32) * 0.1, sr)
+    monkeypatch.setattr(S, "ensure_available", lambda: "test")
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", """
+import json, sys
+from pathlib import Path
+import soundfile as sf
+args = json.loads(sys.argv[1])
+audio, sr = sf.read(args["input"], always_2d=True)
+out = Path(args["out_dir"])
+name = Path(args["input"]).stem
+files = []
+for stem, gain in (("Vocals", 0.5), ("Drums", 0.1), ("Bass", 0.2), ("Other", 0.3)):
+    p = out / f"{name}_({stem})_htdemucs_ft.wav"
+    sf.write(p, audio * gain, sr)
+    files.append(str(p))
+print("@@RESULT@@" + json.dumps({"files": files}), flush=True)
+""")
+
+    result = S.separate(src, tmp_path / "separation", "demucs-htdemucs")
+
+    original, osr = io.load_audio(src)
+    instrumental, isr = io.load_audio(result.instrumental_path)
+    vocals, vsr = io.load_audio(result.vocals_path)
+    assert osr == isr == vsr == sr
+    assert np.allclose(instrumental, 0.6 * original, atol=1e-4)
+    assert np.allclose(vocals, 0.5 * original, atol=1e-4)
+    assert result.report["instrumental_merged_from"] == [
+        "input_(Drums)_htdemucs_ft.wav", "input_(Bass)_htdemucs_ft.wav", "input_(Other)_htdemucs_ft.wav"]
 
 
 def test_presets():

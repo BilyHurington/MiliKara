@@ -357,11 +357,13 @@ def project_view(h: ProjectHandle) -> dict:
         # knows to reload the instrumental (whose playback keeps those vocals)
         keep_hash = stable_hash([KEEP_VOCAL_RENDER_VERSION, keep_vocal_ranges(h)]) if any(ln.keep_vocal for ln in p.lyrics.lines) else ""
         # a stem separated from a replaced original is listed but not usable
+        # only the stem in use per role: earlier separations stay in project.audio (the
+        # 注音与分离 page lists and switches them) but are never played or exported
         audio = {a.role: {"asset_id": a.id, "duration_ms": a.duration_ms, "sample_rate": a.sample_rate,
                           "available": a.path is not None and (a.role == "original" or stems_ok),
                           "outdated": a.role in ("vocals", "instrumental") and not stems_ok,
                           **({"keep_vocal_hash": keep_hash} if a.role == "instrumental" else {})}
-                 for a in p.audio}
+                 for a in p.audio if a.role == "original" or a.active}
         try:
             cap = capability_warnings(p.lyrics, backend_languages(p))
         except Exception:
@@ -1219,13 +1221,19 @@ def add_audio(h: ProjectHandle, src_path: Path, role: str, filename: Optional[st
                     else _sync_report(h, orig, asset)  # the original changed meanwhile: check again
                 asset.sync_checked = True
                 asset.source.parent_sha256 = orig.sha256
-        # a new original invalidates stems derived from another original
-        replaced = [a.path for a in p.audio if a.role == role]
-        p.audio = [a for a in p.audio if a.role != role]
         if role == "original":
+            # a new original invalidates stems derived from another original
+            replaced = [a.path for a in p.audio if a.role == role]
+            p.audio = [a for a in p.audio if a.role != role]
             for a in p.audio:
                 if a.source.parent_sha256 and a.source.parent_sha256 != asset.sha256:
                     a.source.notes.append("原曲已更换：此音轨对应旧原曲")
+        else:
+            # imported stems join the history: earlier ones stay on disk, just deactivated
+            replaced = []
+            for a in p.audio:
+                if a.role == role:
+                    a.active = False
         p.audio.append(asset)
         h.save()
         drop_replaced(h, replaced)
@@ -2511,8 +2519,10 @@ def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] 
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
     with h.lock:
-        replaced = [a.path for a in h.project.audio if a.role in ("vocals", "instrumental")]
-        h.project.audio = [a for a in h.project.audio if a.role not in ("vocals", "instrumental")]
+        # earlier stem sets stay on disk (switchable in 注音与分离); the new set becomes active
+        for a in h.project.audio:
+            if a.role in ("vocals", "instrumental"):
+                a.active = False
         sync = report.get("sync") if isinstance(report.get("sync"), dict) else {}
         for a in assets:
             # the separator reports sync per stem: keep each stem's own report
@@ -2520,7 +2530,6 @@ def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] 
             a.sync_checked = a.sync_report is not None
             h.project.audio.append(a)
         h.save()
-        drop_replaced(h, replaced)
     return {"report": report, "assets": [a.id for a in assets]}
 
 
@@ -2859,14 +2868,14 @@ def apply_separation_ranges(
             import_asset(output_paths[0], "vocals", h.assets_dir, source, project_dir=h.dir),
             import_asset(output_paths[1], "instrumental", h.assets_dir, source, project_dir=h.dir),
         ]
-        replaced = [a.path for a in h.project.audio if a.role in ("vocals", "instrumental")]
-        h.project.audio = [a for a in h.project.audio if a.role not in ("vocals", "instrumental")]
+        for a in h.project.audio:
+            if a.role in ("vocals", "instrumental"):
+                a.active = False
         for asset in updated:
             asset.sync_checked = False
             asset.sync_report = None
             h.project.audio.append(asset)
         h.save()
-        drop_replaced(h, replaced)
     shutil.rmtree(preview_dir, ignore_errors=True)
     return {"assets": [a.id for a in updated], "ranges_applied": len(entries), "preview_id": preview_id}
 
@@ -3012,6 +3021,37 @@ def require_stems(h: ProjectHandle, what: str) -> tuple[AudioAsset, AudioAsset]:
     if not stems_current(h.project):
         raise ServiceError(f"{what}需要重新进行人声分离：现有分轨来自更换前的原曲")
     return v, i
+
+
+def _stem(h: ProjectHandle, asset_id: str, what: str) -> AudioAsset:
+    a = next((x for x in h.project.audio if x.id == asset_id), None)
+    if a is None or a.role not in ("vocals", "instrumental"):
+        raise ServiceError(f"{what}：没有这条分轨")
+    return a
+
+
+def set_active_stem(h: ProjectHandle, asset_id: str) -> None:
+    """Choose which of the kept stems of a role the player, alignment and exports use."""
+    with h.lock:
+        a = _stem(h, asset_id, "使用分轨")
+        orig = h.project.asset("original")
+        if orig is not None and a.source.parent_sha256 and a.source.parent_sha256 != orig.sha256:
+            raise ServiceError("这条分轨来自更换前的原曲，不能使用；请重新分离")
+        for x in h.project.audio:
+            if x.role == a.role:
+                x.active = x.id == a.id
+        h.save()
+
+
+def delete_stem(h: ProjectHandle, asset_id: str) -> None:
+    """Remove one kept stem (the active one may be deleted too: the role is then empty until
+    another stem is chosen or separated)."""
+    with h.lock:
+        a = _stem(h, asset_id, "删除分轨")
+        path = a.path
+        h.project.audio = [x for x in h.project.audio if x.id != a.id]
+        h.save()
+        drop_replaced(h, [path])
 
 
 def mix_bus_gain(h: ProjectHandle, settings: dict) -> dict:

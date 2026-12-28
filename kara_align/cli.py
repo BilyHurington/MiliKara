@@ -387,7 +387,7 @@ def cmd_burn(a) -> None:
         for s in a.splice_range:
             parts = s.split("-")
             if len(parts) != 2:
-                raise SystemExit(f"--splice-range 格式应为 开始-结束（如 1:10-1:35）：{s}")
+                raise SystemExit(f"--splice-range 格式应为 开始-结束（如 1:10-1:35.500）：{s}")
             ranges.append((parts[0], parts[1]))
     out = S.karaoke_burn(h, background=a.background, audio=a.audio, quality=a.quality, vocal_keep_pct=a.vocal,
                          splice=a.splice or ranges is not None, splice_ranges=ranges, progress=_progress)
@@ -687,7 +687,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--splice", action="store_true",
                    help="--audio mix 时，无人声段（前奏/间奏/尾奏）保留原曲：被分离模型一并削掉的二胡等乐器得以保留")
     p.add_argument("--splice-range", action="append", metavar="开始-结束",
-                   help="手动指定 --splice 保留原曲的时间段（秒数或 m:ss，如 1:10-1:35），可重复；"
+                   help="手动指定 --splice 保留原曲的时间段（秒数或 m:ss.000，如 1:10-1:35.500），可重复；"
                         "给出后不再按歌词自动检测")
 
     p = add("package", cmd_package, "导出便携项目包")

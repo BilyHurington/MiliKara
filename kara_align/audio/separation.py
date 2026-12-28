@@ -271,18 +271,27 @@ print("@@RESULT@@" + json.dumps({"files": files}), flush=True)
 """
 
 
-def _classify_outputs(files: list[str], out_dir: Path) -> tuple[Path, Path, list[Path]]:
+def _classify_outputs(files: list[str], out_dir: Path) -> tuple[Path, Optional[Path], list[Path]]:
     paths = [Path(f) if os.path.isabs(f) else out_dir / f for f in files]
     vocals = [p for p in paths if "(vocals)" in p.name.lower()]
     inst = [p for p in paths if any(k in p.name.lower() for k in ("(instrumental)", "(no vocals)", "(no_vocals)"))]
     others = [p for p in paths if p not in vocals and p not in inst]
     if not vocals:
         raise SeparationError(f"分离器没有输出人声分轨：{[p.name for p in paths]}")
-    if not inst:
-        raise SeparationError(
-            "分离器没有输出伴奏分轨（多分轨模型？）；"
-            f"输出：{[p.name for p in paths]}，不会用相减的方式推导伴奏")
-    return vocals[0], inst[0], others
+    return vocals[0], inst[0] if inst else None, others
+
+
+def _merge_stems(others: list[Path], sr: int, out_path: Path) -> Path:
+    """Sum a multi-stem model's non-vocal stems (e.g. Demucs Drums + Bass + Other) into the
+    instrumental.  These are the model's own outputs on the same timeline – not a subtraction."""
+    merged: Optional[np.ndarray] = None
+    for o in others:
+        x, xsr = load_audio(o)
+        if xsr != sr:
+            raise SeparationError(f"分轨 {o.name} 采样率 {xsr} != 原曲 {sr}；拒绝重采样")
+        merged = x if merged is None else merged + x
+    write_wav(out_path, merged, sr, subtype="FLOAT")
+    return out_path
 
 
 def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], None]],
@@ -412,9 +421,28 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
     args = {"input": str(decoded), "out_dir": str(raw_dir), "model_filename": p.model_filename,
             "sample_rate": sr, "device": device, "model_dir": str(models_dir())}
     if progress:
-        progress(0.05, f"加载分离模型 {p.model_filename}")
+        notes = [p.architecture, f"设备 {device}"]
+        if p.pitch_down_semitones:
+            notes.append(f"先降 {p.pitch_down_semitones} 个半音再分离")
+        if p.cleanup_model_filename:
+            notes.append("之后还有一次高音清理")
+        progress(0.05, f"加载分离模型 {p.model_filename}（{'，'.join(notes)}）")
     files = _run_child(args, cancel, progress, stall_s, python, device, "人声分离", 0.05, span1)
     v_raw, i_raw, others = _classify_outputs(files, raw_dir)
+    merged_from: Optional[list[str]] = None
+    if i_raw is None:
+        if not others:
+            raise SeparationError(
+                f"分离器没有输出伴奏分轨，也没有其他分轨可合并为伴奏：{[Path(f).name for f in files]}")
+        # multi-stem model (Demucs): Drums + Bass + Other summed into the instrumental
+        merged_from = [o.name for o in others]
+        i_raw = _merge_stems(others, sr, raw_dir / "input_(Instrumental)_merged.wav")
+    if progress:
+        took = int(time.monotonic() - started)
+        what = f"分离完成，输出 {len(files)} 个分轨"
+        if merged_from:
+            what += f"；无伴奏轨，{len(merged_from)} 个非人声分轨（{'、'.join(merged_from)}）已合并为伴奏"
+        progress(0.05 + span1, f"{what}，用时 {took // 60}:{took % 60:02d}")
 
     report: dict = {
         "preset": p.name, "model_filename": p.model_filename, "architecture": p.architecture,
@@ -434,6 +462,8 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
         "original_sha256": file_sha256(original_path), "original_num_samples": int(orig.shape[1]),
         "extra_outputs": [o.name for o in others],
     }
+    if merged_from:
+        report["instrumental_merged_from"] = merged_from
 
     pad = int(round(p.leading_padding_samples * sr / 44100))
     stems: dict[str, np.ndarray] = {}
@@ -461,6 +491,15 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
                  "device": device, "model_dir": str(models_dir())}
         cfiles = _run_child(cargs, cancel, progress, stall_s, python, device, "二次清理", 0.58, 0.32)
         cv_raw, ci_raw, cothers = _classify_outputs(cfiles, cleanup_raw)
+        if ci_raw is None:
+            if not cothers:
+                raise SeparationError(
+                    "二次清理没有输出伴奏分轨，也没有其他分轨可合并："
+                    f"{[Path(f).name for f in cfiles]}")
+            ci_raw = _merge_stems(cothers, sr, cleanup_raw / "cleanup_(Instrumental)_merged.wav")
+        if progress:
+            took = int(time.monotonic() - started)
+            progress(0.90, f"二次清理完成，累计用时 {took // 60}:{took % 60:02d}")
         for role, craw in (("vocals", cv_raw), ("instrumental", ci_raw)):
             x, xsr = load_audio(craw)
             if xsr != sr:
@@ -486,7 +525,11 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
     }
     report["elapsed_s"] = round(time.monotonic() - started, 2)
     if progress:
-        progress(1.0, "完成")
+        lag_v = report["sync"]["vocals"]["lag_ms"]
+        lag_i = report["sync"]["instrumental"]["lag_ms"]
+        progress(0.97, f"时间轴检查：人声 {lag_v:+.1f} ms，伴奏 {lag_i:+.1f} ms")
+        took = int(report["elapsed_s"])
+        progress(1.0, f"完成（总用时 {took // 60}:{took % 60:02d}）")
     return SeparationOutput(outputs["vocals"], outputs["instrumental"], report)
 
 
