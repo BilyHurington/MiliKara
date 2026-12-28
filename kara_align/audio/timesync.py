@@ -86,7 +86,14 @@ def _robust_line(x: np.ndarray, y: np.ndarray, iterations: int = 8) -> tuple[flo
     return float(slope), float(intercept), keep
 
 
-def fit_speed(song: np.ndarray, video: np.ndarray) -> dict:
+def audio_origin_ms(info: dict) -> float:
+    """Decoded sample zero relative to the first picture, including audio that leads it."""
+    start = info.get("start_s", 0.0)
+    return (info.get("audio_start_s", start) - info.get("video_start_s", start)) * 1000
+
+
+def fit_speed(song: np.ndarray, video: np.ndarray, *, song_origin_ms: float = 0.0,
+              video_audio_origin_ms: float = 0.0) -> dict:
     """``ratio`` / ``offset_ms`` of the video against the song, from two dB envelopes.
 
     ``confident`` is false when too few windows agree: then the numbers are only a
@@ -101,7 +108,11 @@ def fit_speed(song: np.ndarray, video: np.ndarray) -> dict:
         if corrs.size == 0:
             continue
         k = int(np.argmax(corrs))
-        votes.append((start * HOP_MS, (lo + k - start) * HOP_MS, float(corrs[k])))
+        # The lag represents the middle of the window. Fit on the output timelines:
+        # video = ratio * song + (PCM intercept + audio origin - ratio * song origin).
+        song_ms = (start + win / 2) * HOP_MS + song_origin_ms
+        lag = (lo + k - start) * HOP_MS + video_audio_origin_ms - song_origin_ms
+        votes.append((song_ms, lag, float(corrs[k])))
     good = [v for v in votes if v[2] >= MIN_CORR]
     if len(good) < MIN_INLIERS:
         raise ValueError(f"能对上的片段太少（{len(good)} 个），无法判断速度")
@@ -130,15 +141,21 @@ def fit_speed(song: np.ndarray, video: np.ndarray) -> dict:
     }
 
 
-def analyse(song_audio: np.ndarray, song_sr: int, video_path, *, cancel=None) -> dict:
+def analyse(song_audio: np.ndarray, song_sr: int, video_path, *, song_origin_ms: float = 0.0, cancel=None) -> dict:
     """Compare a video's audio track with the song (both decoded here at ``ANALYSIS_SR``)."""
+    from .video import probe_media
+
+    info = probe_media(video_path)
+    if not info["has_audio"]:
+        raise ValueError("背景视频没有音轨，无法自动检测；请手动输入偏移量和拉伸")
     video, _ = load_audio(video_path, mono=True, target_sr=ANALYSIS_SR, cancel=cancel)
     song = to_mono(song_audio)
     if song_sr != ANALYSIS_SR:
         from .resample import resample
 
         song = resample(song.astype(np.float32), song_sr, ANALYSIS_SR)
-    fit = fit_speed(band_envelope(song, ANALYSIS_SR), band_envelope(video[0], ANALYSIS_SR))
+    fit = fit_speed(band_envelope(song, ANALYSIS_SR), band_envelope(video[0], ANALYSIS_SR),
+                    song_origin_ms=song_origin_ms, video_audio_origin_ms=audio_origin_ms(info))
     fit["stretch"] = round(1.0 / fit["ratio"], 5)  # the factor that makes the video follow the song
     return fit
 

@@ -193,6 +193,8 @@ def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional
                 background_offset_s: float = 0.0, background_stretch: float = 1.0) -> bytes:
     """One frame at audio time ``t_ms``: the video frame there, the background's frame there,
     or black when a shifted or stretched background video does not cover that time."""
+    from .background import cover_filter, input_args, picture_timing
+
     w, h = size
     t = max(0.0, t_ms / 1000.0)
     with tempfile.TemporaryDirectory() as td:
@@ -201,11 +203,12 @@ def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional
         # the frame gets pts = t so the subtitles filter draws the state at t
         # millisecond timebase first: a 1 fps source would round t to whole seconds
         vf = f"settb=1/1000,setpts=PTS-STARTPTS+{t:.3f}/TB,{_subtitles_filter('k.ass')}"
+        retry_video = None
         if background is not None:
-            from .background import cover_filter, input_args
-
             background_t = t / background_stretch + background_offset_s
             background_duration = (background[2] or 0) / 1000.0
+            if background[1] == "video" and background_duration:
+                background_duration -= picture_timing(background[0])[0]
             if background[1] == "video" and (
                     background_t < 0 or (background_duration and background_t >= background_duration)):
                 inp = ["-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=30:d=1"]
@@ -213,13 +216,25 @@ def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional
                 inp = input_args(background[0], background[1], at_s=t, duration_ms=background[2],
                                  offset_s=background_offset_s, stretch=background_stretch)  # type: ignore[arg-type]
                 vf = f"{cover_filter(w, h)},{vf}"
+                if background[1] == "video":
+                    retry_video = background[0]
         elif video is not None:
+            retry_video = video
             inp = ["-ss", f"{t + audio_offset_s:.3f}", "-i", str(video)]
             vf = f"scale={w}:{h},{vf}"
         else:
             inp = ["-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=1:d=1"]
         cmd = [ffmpeg_path(), "-v", "error", "-nostdin", "-y", *inp, "-vf", vf, "-frames:v", "1", str(out)]
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=td)
+        if r.returncode == 0 and not out.exists() and retry_video is not None:
+            # Accurate seek rounds up. Inside the last frame there is no later picture:
+            # seek back two frame periods and take the last decoded frame, retaining
+            # the original subtitle time. The short reverse is only run on an empty seek.
+            _, fps = picture_timing(retry_video)
+            seek_at = cmd.index("-ss") + 1
+            cmd[seek_at] = f"{max(0.0, float(cmd[seek_at]) - 2 / fps):.6f}"
+            cmd[cmd.index("-vf") + 1] = f"reverse,{vf}"
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=td)
         if r.returncode != 0 or not out.exists():
             raise RenderError(f"预览渲染失败：{r.stderr.strip()[-300:]}")
         return out.read_bytes()
@@ -231,7 +246,7 @@ def preview_clip(ass_text: str, start_ms: int, duration_ms: int, size: tuple[int
                  background: Optional[tuple[Path, str, Optional[int]]] = None,
                  background_offset_s: float = 0.0, background_stretch: float = 1.0) -> bytes:
     """A bounded, seekable MP4 on the song timeline, using the burn's ASS and picture rules."""
-    from .background import cover_filter
+    from .background import cover_filter, picture_timing
 
     start = start_ms / 1000.0
     dur = duration_ms / 1000.0
@@ -250,8 +265,8 @@ def preview_clip(ass_text: str, start_ms: int, duration_ms: int, size: tuple[int
                 path, _, bg_duration_ms = background
                 source_at = start / background_stretch + background_offset_s
                 rate = background_stretch
-                remaining = (bg_duration_ms or 0) / 1000.0
-                if remaining and source_at >= remaining:
+                remaining = (bg_duration_ms or 0) / 1000.0 - picture_timing(path)[0]
+                if bg_duration_ms and source_at >= remaining:
                     path = None
                 vf = cover_filter(w, h)
             else:
@@ -262,7 +277,8 @@ def preview_clip(ass_text: str, start_ms: int, duration_ms: int, size: tuple[int
                 if video_duration_ms and source_at >= video_duration_ms / 1000.0:
                     path = None
             if path is not None:
-                cmd += ["-ss", f"{max(0, source_at):.6f}", "-i", str(path)]
+                seek = max(0, source_at) + (picture_timing(path)[0] if background is not None else 0)
+                cmd += ["-ss", f"{seek:.6f}", "-i", str(path)]
                 # Source time zero may occur after the song window begins.
                 pad = max(0.0, -source_at * rate)
                 vf += f",setpts=(PTS-STARTPTS)*{rate:.6f},tpad=start_mode=add:start_duration={pad:.6f}:stop_mode=add:stop_duration={dur:.6f}:color=black"
@@ -324,10 +340,12 @@ def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int,
         cmd = [ffmpeg_path(), "-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-nostats"]
         limit: list[str] = []
         if background is not None:
-            from .background import cover_filter, input_args
+            from .background import cover_filter, input_args, picture_timing
 
             bg_kind = background[1]
             bg_duration = (background[2] or 0) / 1000.0
+            if bg_kind == "video" and bg_duration:
+                bg_duration -= picture_timing(background[0])[0]
             # Negative offsets are in source seconds. tpad and the output
             # duration both use song seconds, just like the clip preview.
             lead_in = max(0.0, -background_offset_s * background_stretch)

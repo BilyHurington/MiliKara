@@ -2040,7 +2040,8 @@ def karaoke_suggest_background_offset(h: ProjectHandle) -> dict:
     """Align the background video's first audible sound with the original audio's."""
     from .audio.analysis import first_audible_ms
     from .audio.io import AudioError, load_audio
-    from .audio.video import audio_offset_s, probe_media
+    from .audio.timesync import audio_origin_ms
+    from .audio.video import probe_media
 
     bg = _background_file(h)
     if bg is None or bg[0].kind != "video":
@@ -2065,7 +2066,7 @@ def karaoke_suggest_background_offset(h: ProjectHandle) -> dict:
     if song_sound_ms is None:
         raise ServiceError("原曲没有检测到明显声音；请手动输入偏移量")
 
-    background_onset_ms = int(round(audio_offset_s(info) * 1000)) + background_sound_ms
+    background_onset_ms = int(round(audio_origin_ms(info))) + background_sound_ms
     song_origin_ms = int(round(original.origin_offset_samples * 1000 / original.sample_rate))
     song_onset_ms = song_origin_ms + song_sound_ms
     offset_s = (background_onset_ms - song_onset_ms) / 1000.0
@@ -2085,7 +2086,7 @@ def karaoke_suggest_background_sync(h: ProjectHandle) -> dict:
     (stretch 1).  Nothing is saved: the UI fills the fields and the user keeps editing.
     """
     from .audio import timesync
-    from .audio.io import AudioError, load_audio, probe_audio
+    from .audio.io import AudioError, load_audio
 
     bg = _background_file(h)
     if bg is None or bg[0].kind != "video":
@@ -2093,14 +2094,11 @@ def karaoke_suggest_background_sync(h: ProjectHandle) -> dict:
     original = h.project.asset("original")
     if original is None:
         raise ServiceError("请先上传原曲")
-    try:
-        probe_audio(bg[1])
-    except AudioError:
-        raise ServiceError("背景视频没有音轨，无法自动检测；请手动输入偏移量和拉伸") from None
 
     try:
         song, sr = load_audio(asset_path(h, original), mono=True, target_sr=timesync.ANALYSIS_SR)
-        fit = timesync.analyse(song[0], sr, bg[1])
+        fit = timesync.analyse(song[0], sr, bg[1],
+                               song_origin_ms=original.origin_offset_samples * 1000.0 / original.sample_rate)
         fit["offset_s"] = round(fit["offset_ms"] / 1000.0, 3)
         return fit
     except (AudioError, ValueError) as e:

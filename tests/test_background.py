@@ -160,6 +160,39 @@ def test_negative_offset_and_stretch_use_song_time_for_black_padding(tmp_path, o
         assert bool(brightness < 1) is black
 
 
+def test_static_preview_uses_last_picture_until_video_end(tmp_path):
+    import io
+
+    h = _aligned(tmp_path)
+    bg = tmp_path / "last.mp4"
+    subprocess.run([ffmpeg_path(), "-v", "error", "-f", "lavfi", "-i", "color=black:s=160x90:r=25:d=2",
+                    "-vf", "drawbox=color=white:t=fill:enable='eq(n,49)'", "-c:v", "libx264", str(bg)], check=True)
+    S.set_background(h, bg)
+    for t, white in [(1980, True), (1999, True), (2000, False)]:
+        frame = Image.open(io.BytesIO(S.karaoke_preview(h, t))).convert("RGB")
+        assert (frame.getpixel((10, 10))[0] > 200) == white
+
+
+def test_seeking_delayed_picture_uses_first_frame_as_origin(tmp_path):
+    import io
+
+    h = _aligned(tmp_path)
+    bg = tmp_path / "delayed.mkv"
+    subprocess.run([ffmpeg_path(), "-v", "error", "-itsoffset", "1", "-f", "lavfi", "-i",
+                    "color=black:s=160x90:r=25:d=3", "-i", str(tmp_path / "song.wav"),
+                    "-vf", "drawbox=color=white:t=fill:enable='between(n,25,34)'", "-c:v", "libx264",
+                    "-c:a", "flac", "-fps_mode", "passthrough", "-t", "4", str(bg)], check=True)
+    S.set_background(h, bg)
+    assert probe_media(bg)["video_start_s"] == 1
+    preview = S.karaoke_preview(h, 1100)
+    burn = S.karaoke_burn(h, audio="none", background_offset_s=1)
+    burned = subprocess.run([ffmpeg_path(), "-v", "error", "-ss", "0.1", "-i", str(h.dir / "exports" / burn["filename"]),
+                             "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"], capture_output=True,
+                            check=True).stdout
+    for frame in [preview, burned]:
+        assert Image.open(io.BytesIO(frame)).convert("RGB").getpixel((10, 10))[0] > 200
+
+
 def test_background_video_offset_reaches_preview_and_burn(tmp_path, monkeypatch):
     from kara_align.karaoke import render
     from kara_align.karaoke.background import input_args
@@ -251,6 +284,29 @@ def test_background_stretch_follows_a_faster_live_take(tmp_path):
     assert abs(fit["ratio"] - 1 / speed) < 0.01, fit
     assert abs(fit["offset_ms"] - lead_s * 1000) < 250, fit
     assert fit["inliers"] >= timesync.MIN_INLIERS
+
+
+@pytest.mark.parametrize("delay,speed,origin", [(2, 1, 0), (2, 1.04, 1), (-2, 1.04, 1)])
+def test_sync_respects_both_stream_starts_and_song_origin(tmp_path, delay, speed, origin):
+    from kara_align.audio import timesync
+
+    song, live, _, _ = _tune(speed=speed, lead_s=0)
+    sr = timesync.ANALYSIS_SR
+    sf.write(tmp_path / "song.wav", song, sr)
+    sf.write(tmp_path / "live.wav", live, sr)
+    bg = tmp_path / "live.mkv"
+    subprocess.run([ffmpeg_path(), "-v", "error", "-itsoffset", str(max(0, -delay)),
+                    "-f", "lavfi", "-i", "color=c=red:s=160x90:d=42", "-itsoffset", str(max(0, delay)),
+                    "-i", str(tmp_path / "live.wav"), "-c:a", "flac", "-c:v", "libx264", "-fps_mode", "passthrough",
+                    str(bg)], check=True)
+    h = S.create_dir(tmp_path / "project", "song", "plain")
+    S.add_media(h, tmp_path / "song.wav", "original")
+    h.project.asset("original").origin_offset_samples = origin * sr
+    S.set_background(h, bg)
+    fit = S.karaoke_suggest_background_sync(h)
+    assert fit["confident"] and abs(fit["ratio"] - 1 / speed) < 0.01, fit
+    assert fit["offset_s"] == pytest.approx(delay - origin / speed, abs=0.08 if speed != 1 else 0.001)
+    assert S.karaoke_suggest_background_offset(h)["offset_s"] == pytest.approx(delay - origin, abs=0.04)
 
 
 def test_background_sync_endpoint_reports_the_stretch(tmp_path, monkeypatch):

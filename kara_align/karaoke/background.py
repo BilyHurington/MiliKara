@@ -11,6 +11,7 @@ the background is scaled to cover it.  Subtitles are laid out for that frame.
 
 from __future__ import annotations
 
+import functools
 import os
 from pathlib import Path
 from typing import Literal, Optional
@@ -80,6 +81,20 @@ def cover_filter(w: int, h: int) -> str:
     return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
 
 
+@functools.lru_cache(maxsize=16)
+def _picture_timing(path: Path, mtime_ns: int, length: int) -> tuple[float, float]:
+    from ..audio.video import probe_media
+
+    info = probe_media(path)
+    return max(0.0, info["video_start_s"] - info["start_s"]), info.get("fps") or 25.0
+
+
+def picture_timing(path: Path) -> tuple[float, float]:
+    """FFmpeg seeks from container start, but our offsets start at the first picture."""
+    st = path.stat()
+    return _picture_timing(path, st.st_mtime_ns, st.st_size)
+
+
 def input_args(path: Path, kind: Kind, *, at_s: Optional[float] = None, duration_ms: Optional[int] = None,
                offset_s: float = 0.0, stretch: float = 1.0) -> list[str]:
     """ffmpeg input options for a background picture or video.
@@ -89,7 +104,8 @@ def input_args(path: Path, kind: Kind, *, at_s: Optional[float] = None, duration
     video).  Videos are not looped; callers pad uncovered time with black."""
     if kind == "image":
         return ["-loop", "1", "-framerate", "30", "-i", str(path)]
-    if at_s is not None:
-        pos = at_s / stretch + offset_s
-        return ["-ss", f"{max(0.0, pos):.3f}", "-i", str(path)]
-    return ["-ss", f"{offset_s:.3f}", "-i", str(path)] if offset_s > 0 else ["-i", str(path)]
+    pos = (at_s or 0.0) / stretch + offset_s
+    if at_s is None and pos <= 0:
+        return ["-i", str(path)]
+    delay, _ = picture_timing(path)
+    return ["-ss", f"{delay + max(0.0, pos):.3f}", "-i", str(path)]
