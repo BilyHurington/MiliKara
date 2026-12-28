@@ -21,9 +21,12 @@ def apply_word_edit(line: Line, expected: list[dict[str, Any]], words: list[dict
     result: list[Segment] = []
     offset = 0
     old_at: dict[tuple[int, int], Segment] = {}
+    old_spans: list[tuple[int, int, Segment]] = []
     for seg in old:
-        old_at[(offset, offset + len(seg.surface))] = seg
-        offset += len(seg.surface)
+        end = offset + len(seg.surface)
+        old_at[(offset, end)] = seg
+        old_spans.append((offset, end, seg))
+        offset = end
     if offset != len(line.text):
         raise ValueError("当前片段与歌词文字不一致")
 
@@ -46,6 +49,15 @@ def apply_word_edit(line: Line, expected: list[dict[str, Any]], words: list[dict
             seg = previous.model_copy(deep=True) if previous else Segment(surface=surface, lang=word.get("lang") or "ja")
             scratch = Line(text=surface, segments=[seg])
             set_segment_reading(scratch, seg.id, reading, units, confirm=True)
+            if previous is None:
+                covered = [(start, stop, old_seg) for start, stop, old_seg in old_spans
+                           if offset <= start and stop <= end]
+                old_units = [u for _, _, old_seg in covered for u in old_seg.units]
+                if (covered and covered[0][0] == offset and covered[-1][1] == end
+                        and all(covered[i][1] == covered[i + 1][0] for i in range(len(covered) - 1))
+                        and [u.reading for u in old_units] == [u.reading for u in seg.units]):
+                    for new_unit, old_unit in zip(seg.units, old_units):
+                        new_unit.id = old_unit.id
             result.append(seg)
         else:
             if previous and not previous.reading and not previous.units:

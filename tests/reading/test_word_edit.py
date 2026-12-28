@@ -34,6 +34,17 @@ def test_conflict_and_bad_surface_leave_line_unchanged():
         apply_word_edit(line, before, [{"surface": "君へ", "reading": "きみへ"}])
 
 
+def test_merge_preserves_unit_ids_when_reading_is_unchanged():
+    line = Line(text="好き", segments=[
+        Segment(surface="好", reading="す", units=[Unit(reading="す")]),
+        Segment(surface="き", reading="き", units=[Unit(reading="き")]),
+    ])
+    old_ids = [u.id for s in line.segments for u in s.units]
+    apply_word_edit(line, snapshot(line), [{"surface": "好き", "reading": "すき", "units": ["す", "き"]}])
+    assert len(line.segments) == 1
+    assert [u.id for u in line.segments[0].units] == old_ids
+
+
 def test_http_per_character_save_conflict_and_undo(tmp_path):
     from fastapi.testclient import TestClient
     from kara_align.web.server import create_app
