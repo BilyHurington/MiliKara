@@ -27,7 +27,7 @@ import { CalibrateDialog } from './CalibrateDialog';
 import { ReadingsDialog } from './ReadingsDialog';
 import { TaskStyleStep } from './TaskStyleStep';
 import { FirstTip, HelpButton } from '@/components/guide/Help';
-import { STAGE_WHAT, type HelpKey } from '@/lib/guide';
+import { BACKGROUND_VIDEO_HINT, STAGE_WHAT, type HelpKey } from '@/lib/guide';
 
 const PROVIDER_LABEL = { manual: '手动（网页聊天）', claude: 'Claude Code', codex: 'Codex', openai: 'API' } as const;
 
@@ -274,7 +274,7 @@ export function SimpleHome() {
           <StepBlock n={2} title="视频或音频" help="simple.media">
             <Segmented<'video' | 'audio'> label="画面来源" value={source} onChange={(v) => { setSource(v); saveSource(v); }} options={[
               { value: 'video', label: '视频', title: '字幕烧录在视频自己的画面上' },
-              { value: 'audio', label: '音频 + 背景', title: '只有音频：配一张图片或一段循环播放的视频作为画面' },
+              { value: 'audio', label: '音频 + 背景', title: `给音频配一张图片或一段视频。${BACKGROUND_VIDEO_HINT}。` },
             ]} />
             <div className="mt-2.5 space-y-2">
               {source === 'video' ? (
@@ -290,10 +290,10 @@ export function SimpleHome() {
                   )}
                   {background ? (
                     <FileRow file={background} icon={<ImageIcon className="size-5 shrink-0 text-accent" />} onClear={() => setBackground(null)}
-                      note={isImage(background) ? '背景图片' : '背景视频 · 不循环，按需补黑'} />
+                      note={isImage(background) ? '背景图片' : BACKGROUND_VIDEO_HINT} />
                   ) : (
                     <DropZone compact accept={BACKGROUND_ACCEPT} onFile={setBackground} title="拖入背景图片或视频（可选）"
-                      hint="视频会循环播放、不用它的声音；不选则为纯黑背景。输出画面按背景的比例，长边 1920" />
+                      hint={`${BACKGROUND_VIDEO_HINT}，成片不使用背景视频的声音。不选背景则为纯黑画面。输出画面按背景比例，长边 1920。`} />
                   )}
                 </>
               )}

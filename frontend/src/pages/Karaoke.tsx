@@ -25,7 +25,7 @@ import { setSimpleDefault } from '@/store/simple';
 import { countdownPlan } from '@/lib/countdown';
 import { useFitHeight } from '@/lib/useFitHeight';
 import { singersSettled } from '@/store/singers';
-import { INTRO } from '@/lib/guide';
+import { BACKGROUND_VIDEO_HINT, INTRO } from '@/lib/guide';
 import { HelpButton } from '@/components/guide/Help';
 
 interface LineSpan { id: string; index: number; text: string; start: number; end: number; countdown: boolean | null }
@@ -557,7 +557,7 @@ function BackgroundControl({ pic }: { pic: PictureInfo }) {
           <span className="min-w-0 truncate" title={bg.filename ?? ''}>{bg.filename}</span>
         </div>
       ) : (
-        <div>{pic.source === 'video' ? '可以换成一张图片或一段循环播放的视频' : '可以用一张图片或一段循环播放的视频作为画面'}</div>
+        <div>{pic.source === 'video' ? '可以换成一张图片或一段视频' : '可以用一张图片或一段视频作为画面'}。{BACKGROUND_VIDEO_HINT}。</div>
       )}
       <div className="flex flex-wrap gap-1.5">
         <Button size="xs" variant="outline" loading={busy} icon={<Upload className="size-3.5" />} onClick={() => input.current?.click()}>
@@ -721,7 +721,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
                   <Badge tone="ok" title="合成 Live 录像时的推荐用法：先点“自动对齐”，同时得到偏移和拉伸">
                     ★ 推荐 · Live 视频合成
                   </Badge>
-                  <Tip content={<span className="block max-w-64">自动对齐比较背景视频音轨与原曲的节奏，算出偏移和拉伸；建议仍可手动微调。拉伸 1 为原速，1.04 表示把快 4% 的 Live 视频拉回歌曲节奏。正数偏移跳过视频开头，负数开头加黑屏。视频不循环，缺画面的部分补黑。</span>}>
+                  <Tip content={<span className="block max-w-64">自动对齐比较背景视频音轨与原曲的节奏，算出偏移和拉伸；建议仍可手动微调。拉伸 1 为原速，1.04 表示把快 4% 的 Live 视频拉回歌曲节奏。正数偏移跳过视频开头，负数开头加黑屏。{BACKGROUND_VIDEO_HINT}。</span>}>
                     <button type="button" aria-label="背景视频偏移用法"
                       className="grid size-5 place-items-center rounded-full border border-line-strong text-[11px] font-semibold text-muted hover:border-accent hover:text-accent">?</button>
                   </Tip>

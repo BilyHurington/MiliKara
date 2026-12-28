@@ -469,6 +469,21 @@ describe('one-click AI readings in the detailed mode', () => {
 });
 
 describe('the new-task form', () => {
+  it('explains black padding before and after choosing a background video', async () => {
+    seed();
+    mockApi({ 'GET /api/tasks': () => [] });
+    const { container } = renderUI(<SimpleHome />);
+    await userEvent.click(screen.getByRole('radio', { name: '音频 + 背景' }));
+    const hint = /背景视频不循环，时长不足时补黑/;
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    const video = new File(['v'], 'short.mp4', { type: 'video/mp4' });
+    await userEvent.upload(container.querySelectorAll<HTMLInputElement>('input[type=file]')[1], video);
+    expect(screen.getByText('short.mp4')).toBeInTheDocument();
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /换一个/ }));
+    await userEvent.click(screen.getByRole('radio', { name: '视频' }));
+  });
+
   it('sends the audio with a background picture, and keeps the background for the next song', async () => {
     seed();
     const api = mockApi({ 'GET /api/tasks': () => [], 'POST /api/tasks': () => task({ id: 'tb', status: 'preparing' }) });

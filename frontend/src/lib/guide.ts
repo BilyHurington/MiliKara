@@ -6,6 +6,8 @@
 
 import type { Step } from '@/store/app';
 
+export const BACKGROUND_VIDEO_HINT = '背景视频不循环，时长不足时补黑';
+
 export const TUTORIAL = 'https://github.com/BilyHurington/MiliKara/blob/main/docs/tutorial.md';
 
 /** Sections of docs/tutorial.md (GitHub's heading anchors). */
@@ -76,7 +78,7 @@ export const HELP = {
     points: [
       '放视频：字幕烧录在视频自己的画面上。',
       '只放音频：歌词来自音乐链接时，用模糊的歌曲封面做背景；否则是纯黑。',
-      '音频 + 背景：再放一张图片，或一段循环播放的视频（不用它的声音）。背景会一直留着，连续做几首可以共用。',
+      `音频 + 背景：再放一张图片或一段视频。${BACKGROUND_VIDEO_HINT}，成片不使用背景视频的声音。连续做几首可以共用背景。`,
     ],
     doc: DOC.simple,
   },
