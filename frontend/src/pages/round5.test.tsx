@@ -118,6 +118,7 @@ describe('player decoding and project switches (F-M7 / F-M10)', () => {
     player.setLoop(1000, 2000);
     const replaced = structuredClone(other);
     replaced.project.audio.find((a) => a.role === 'original')!.id = 'new-original';
+    replaced.view.audio.original!.asset_id = 'new-original';
     await act(async () => { await player.syncAssets('other', replaced); });
     expect(player.offsetMs).toBe(0);
     expect(player.loop).toEqual({ on: false, start: null, end: null });
@@ -128,6 +129,26 @@ describe('player decoding and project switches (F-M7 / F-M10)', () => {
     pv.view.audio.vocals = { ...pv.view.audio.vocals!, available: false, outdated: true };
     await loadPlayer(pv);
     expect(player.availableSources()).toEqual(['original', 'instrumental']);
+  });
+
+  it('loads the active stem when historical stems share a role', async () => {
+    const pv = fixturePV();
+    const older = { ...pv.project.audio.find((a) => a.role === 'vocals')!, id: 'older-vocals', active: false };
+    pv.project.audio.unshift(older);
+    const api = await loadPlayer(pv);
+    const activeId = pv.view.audio.vocals!.asset_id;
+    await act(async () => { player.setSource('vocals'); await tick(20); });
+    expect(api.find('GET', 'playback.wav').at(-1)?.url).toContain(`/audio/${activeId}/playback.wav`);
+    expect(player.assets.vocals).toBe(activeId);
+
+    pv.view.audio.vocals!.asset_id = older.id;
+    await act(async () => { await player.syncAssets(PID, pv); });
+    expect(player.assets.vocals).toBe(older.id);
+    expect(api.find('GET', 'playback.wav').at(-1)?.url).toContain(`/audio/${older.id}/playback.wav`);
+
+    pv.view.audio.vocals!.asset_id = activeId;
+    await act(async () => { await player.syncAssets(PID, pv); });
+    expect(player.assets.vocals).toBe(activeId);
   });
 });
 

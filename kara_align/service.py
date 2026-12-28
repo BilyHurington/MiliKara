@@ -2519,6 +2519,9 @@ def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] 
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
     with h.lock:
+        current_original = h.project.asset("original")
+        if current_original is None or current_original.id != orig.id or current_original.sha256 != orig.sha256:
+            raise ServiceError("分离期间原曲已更换，请重新分离")
         # earlier stem sets stay on disk (switchable in 注音与分离); the new set becomes active
         for a in h.project.audio:
             if a.role in ("vocals", "instrumental"):
@@ -2685,7 +2688,7 @@ def preview_separation_ranges(
 
     original, normalized = _validate_range_items(h, items, device)
     vocals, instrumental = require_stems(h, "局部二次分离")
-    assets = {asset.role: asset for asset in h.project.audio}
+    assets = {"original": original, "vocals": vocals, "instrumental": instrumental}
     sources: dict[str, tuple[np.ndarray, tuple[int, int]]] = {}
     _, project_root = _range_preview_roots(h)
     project_root.mkdir(parents=True, exist_ok=True)
@@ -2758,7 +2761,9 @@ def preview_separation_ranges(
             "project_id": h.project.id, "created_at": time.time(), "device": device,
             "sample_rate": sr, "num_samples": num_samples,
             "original_sha256": original.sha256, "vocals_sha256": vocals.sha256,
-            "instrumental_sha256": instrumental.sha256, "entries": rows,
+            "instrumental_sha256": instrumental.sha256,
+            "original_id": original.id, "vocals_id": vocals.id, "instrumental_id": instrumental.id,
+            "entries": rows,
         }
         store.atomic_write_text(preview_dir / "manifest.json", json.dumps(manifest, ensure_ascii=False))
         complete = True
@@ -2779,7 +2784,10 @@ def preview_separation_ranges(
 def _verify_range_preview_assets(h: ProjectHandle, manifest: dict) -> tuple[AudioAsset, AudioAsset, AudioAsset]:
     original = h.project.asset("original")
     vocals, instrumental = require_stems(h, "应用局部二次分离")
-    if (original is None or manifest.get("original_sha256") != original.sha256
+    if (original is None or manifest.get("original_id") != original.id
+            or manifest.get("vocals_id") != vocals.id
+            or manifest.get("instrumental_id") != instrumental.id
+            or manifest.get("original_sha256") != original.sha256
             or manifest.get("vocals_sha256") != vocals.sha256
             or manifest.get("instrumental_sha256") != instrumental.sha256
             or manifest.get("sample_rate") != original.sample_rate

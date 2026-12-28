@@ -101,6 +101,24 @@ def test_stems_of_a_replaced_original_cannot_be_activated(project, tmp_path):
         S.set_active_stem(h, victim.id)
 
 
+def test_separation_does_not_activate_results_after_original_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(sep, "separate", _fake_separate)
+    h = S.create_dir(tmp_path / "p", "x", "plain")
+    S.add_audio(h, _wav(tmp_path / "first.wav"), "original")
+    previous_original = h.project.asset("original").id
+
+    def replace_during_separation(src, out_dir, preset, **kw):
+        result = _fake_separate(src, out_dir, preset, **kw)
+        S.add_audio(h, _wav(tmp_path / "second.wav", seed=7), "original")
+        return result
+
+    monkeypatch.setattr(sep, "separate", replace_during_separation)
+    with pytest.raises(S.ServiceError, match="原曲已更换"):
+        S.run_separation(h, "melband-roformer")
+    assert h.project.asset("original").id != previous_original
+    assert h.project.asset("vocals") is None
+
+
 def test_imported_stems_join_the_history(tmp_path, monkeypatch):
     monkeypatch.setattr(sep, "separate", _fake_separate)
     h = S.create_dir(tmp_path / "p", "x", "plain")

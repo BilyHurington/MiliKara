@@ -39,7 +39,7 @@ export function AudioCard() {
     }
   }, '上传音频失败');
 
-  const asset = (role: Role) => project.audio.find((a) => a.role === role) ?? null;
+  const asset = (role: Role) => project.audio.find((a) => a.id === view.audio[role]?.asset_id && a.role === role) ?? null;
   const original = asset('original');
 
   return (

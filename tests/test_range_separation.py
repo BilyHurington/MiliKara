@@ -91,6 +91,34 @@ def test_preview_is_cropped_and_apply_obeys_order_and_source(range_project, monk
         S.separation_range_preview_file(h, result["preview_id"], 0, "vocals")
 
 
+def test_preview_uses_active_history_and_switch_invalidates_it(range_project, monkeypatch, tmp_path):
+    from kara_align.audio.io import write_stem
+
+    h, sr = range_project
+    old = h.project.asset("instrumental")
+    replacement = tmp_path / "second-instrumental.wav"
+    sf.write(replacement, np.full((10 * sr, 2), 0.7, dtype=np.float32), sr, subtype="FLOAT")
+    S.add_audio(h, replacement, "instrumental")
+    active = h.project.asset("instrumental")
+    assert active.id != old.id
+
+    def separate(input_path, out_dir, preset, **kwargs):
+        data, sample_rate = load_audio(input_path)
+        vocals = write_stem(out_dir / "vocals", np.full_like(data, 0.3), sample_rate)
+        instrumental = write_stem(out_dir / "instrumental", np.full_like(data, 0.4), sample_rate)
+        return SeparationOutput(vocals, instrumental, {"model_filename": preset, "config": {}})
+
+    monkeypatch.setattr("kara_align.audio.separation.separate", separate)
+    preview = S.preview_separation_ranges(h, [
+        {"start_ms": 2000, "end_ms": 3000, "source": "vocals", "preset": "melband-roformer"},
+    ])
+    audition, _ = load_audio(S.separation_range_preview_file(h, preview["preview_id"], 0, "instrumental"))
+    assert np.allclose(audition, 0.7, atol=1e-4)
+    S.set_active_stem(h, old.id)
+    with pytest.raises(S.ServiceError, match="已变化"):
+        S.apply_separation_ranges(h, preview["preview_id"])
+
+
 def test_keep_vocal_keeps_original_over_marked_lines(range_project, tmp_path):
     from kara_align.models import Line, LyricsDoc
 

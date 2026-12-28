@@ -25,7 +25,10 @@ export function StudioDock() {
   const p = usePlayer();
 
   // keep decoded buffers in sync with the project's audio assets
-  const assetKey = pv ? pv.project.audio.map((a) => `${a.role}:${a.id}:${pv.view.audio[a.role as 'original']?.available}:${pv.view.audio[a.role as 'original']?.outdated ?? false}:${pv.view.audio[a.role as 'original']?.keep_vocal_hash ?? ''}`).join('|') : '';
+  const assetKey = pv ? (['original', 'vocals', 'instrumental'] as const).map((role) => {
+    const v = pv.view.audio[role];
+    return `${role}:${v?.asset_id ?? ''}:${v?.available ?? false}:${v?.outdated ?? false}:${v?.keep_vocal_hash ?? ''}`;
+  }).join('|') : '';
   useEffect(() => {
     if (pid && pv) void player.syncAssets(pid, pv);
     else player.reset();
@@ -300,8 +303,7 @@ function WaveArea() {
   const source = usePlayer().source;
   const waveRole = source === 'mix' ? 'original' : source;
   const assetId = useApp((s) => {
-    const audio = s.pv?.project.audio ?? [];
-    return (audio.find((a) => a.role === waveRole) ?? audio.find((a) => a.role === 'original'))?.id ?? null;
+    return s.pv?.view.audio[waveRole]?.asset_id ?? s.pv?.view.audio.original?.asset_id ?? null;
   });
   const lastPid = useRef<string | null>(null);
   const [getOverlays] = useState(makeOverlays);

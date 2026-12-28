@@ -84,10 +84,10 @@ class Player {
     const durations: Partial<Record<Role, number>> = {};
     const versions: Partial<Record<Role, string>> = {};
     for (const role of ROLES) {
-      const a = pv.project.audio.find((x) => x.role === role);
       const v = pv.view.audio[role];
+      const a = pv.project.audio.find((x) => x.id === v?.asset_id && x.role === role);
       if (a && v?.available && !v.outdated) {
-        wanted[role] = a.id;
+        wanted[role] = v.asset_id;
         durations[role] = v.duration_ms || a.duration_ms;
         if (v.keep_vocal_hash) versions[role] = v.keep_vocal_hash;
       }
@@ -108,6 +108,7 @@ class Player {
     this.versions = versions;
     for (const role of ROLES) {
       if (this.bufferIds[role] && this.bufferIds[role] !== this.bufferKey(role)) this.dropBuffer(role);
+      if (this.loading[role] && this.loading[role] !== this.bufferKey(role)) delete this.loading[role];
     }
     const avail = this.availableSources();
     if (avail.length && !avail.includes(this.source)) this.source = avail[0];
