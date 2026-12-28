@@ -2566,25 +2566,26 @@ def playback_wav(h: ProjectHandle, asset: AudioAsset) -> Path:
     return out
 
 
-def export_audio_wav(h: ProjectHandle, asset: AudioAsset) -> Path:
-    """Return the same rendered WAV for the player and the Export page."""
+def export_audio_wav(h: ProjectHandle, asset: AudioAsset, *, for_mix: bool = False) -> Path:
+    """Standalone WAVs are peak-limited. A mix needs the unscaled splice before bus gain."""
     if asset.role == "instrumental":
         orig, ranges, version = _keep_render(h)
         if orig and version:
-            return _render_kept_wav(h, asset, orig, ranges, version)
+            return _render_kept_wav(h, asset, orig, ranges, version, for_mix=for_mix)
     return playback_wav(h, asset)
 
 
 def _render_kept_wav(h: ProjectHandle, asset: AudioAsset, orig: AudioAsset,
-                     ranges: list[tuple[float, float]], version: str) -> Path:
+                     ranges: list[tuple[float, float]], version: str, *, for_mix: bool = False) -> Path:
     from .audio.splice import splice_instrumental
 
-    out = _cache_file("keep-vocal", asset, f"-{version}.wav")
+    suffix = "-mix.wav" if for_mix else ".wav"
+    out = _cache_file("keep-vocal", asset, f"-{version}{suffix}")
     if not out.exists():
         tmp = out.with_name(f".{out.stem}.{new_id()}.tmp.wav")
         try:
             splice_instrumental(asset_path(h, orig), asset_path(h, asset), tmp, ranges, match_level=True,
-                                preserve_full_range=True, final_pcm=True)
+                                preserve_full_range=True, final_pcm=not for_mix)
             os.replace(tmp, out)
         finally:
             tmp.unlink(missing_ok=True)
@@ -3238,9 +3239,12 @@ def mix_bus_gain(h: ProjectHandle, settings: dict) -> dict:
     v, i = require_stems(h, "人声保留比例")
     s = mix_settings(h.project.mix, settings)
     vd, sr = load_audio(asset_path(h, v))
-    idata, sr2 = load_audio(asset_path(h, i), target_sr=sr)
+    orig, ranges, version = _keep_render(h)
+    inst = _render_kept_wav(h, i, orig, ranges, version, for_mix=True) if orig and version else asset_path(h, i)
+    idata, _ = load_audio(inst, target_sr=sr)
+    length = orig.num_samples if orig and orig.sample_rate == v.sample_rate else None
     _, rep = mix_stems(vd, idata, sr, s.vocal_keep_pct, s.instrumental_pct, s.master,
-                       limiter="normalize_peak" if s.limiter == "normalize_peak" else "none")
+                       limiter="normalize_peak" if s.limiter == "normalize_peak" else "none", length=length)
     return {"bus_gain": rep.bus_gain, "peak_before": rep.peak_before}
 
 

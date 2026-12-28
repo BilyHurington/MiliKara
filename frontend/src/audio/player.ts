@@ -117,10 +117,14 @@ class Player {
     await this.ensureLoaded();
   }
 
+  private mixSplice(role: Role) {
+    return role === 'instrumental' && this.source === 'mix' && !!this.versions[role];
+  }
+
   /** The identity of a role's decoded buffer: its asset plus the server-side playback version. */
   private bufferKey(role: Role): string | undefined {
     const id = this.assets[role];
-    return id ? `${id}|${this.versions[role] ?? ''}` : undefined;
+    return id ? `${id}|${this.versions[role] ?? ''}${this.mixSplice(role) ? '|mix' : ''}` : undefined;
   }
 
   private dropBuffer(role: Role) {
@@ -156,7 +160,7 @@ class Player {
       const version = this.versions[role];
       jobs.push((async () => {
         try {
-          const suffix = version ? `?kv=${encodeURIComponent(version)}` : '';
+          const suffix = version ? `?kv=${encodeURIComponent(version)}${this.mixSplice(role) ? '&for_mix=true' : ''}` : '';
           const res = await fetch(`/api/projects/${pid}/audio/${id}/playback.wav${suffix}`);
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const buf = await ctx.decodeAudioData(await res.arrayBuffer());
@@ -167,7 +171,7 @@ class Player {
             this.bufferIds[role] = key;
           }
         } catch (e: any) {
-          if (this.pid === pid) {
+          if (this.pid === pid && this.loading[role] === key && this.bufferKey(role) === key) {
             this.error = `加载音频失败：${e?.message ?? e}`;
             this.pendingPlay = null;
           }
@@ -384,6 +388,10 @@ class Player {
     const pos = this.positionMs();
     const wasPlaying = this.playing || this.pendingPlay !== null;
     this.source = source;
+    // The standalone splice is normalized, while the mix applies one gain to both stems.
+    if (this.bufferIds.instrumental && this.bufferIds.instrumental !== this.bufferKey('instrumental')) {
+      this.dropBuffer('instrumental');
+    }
     this.recomputeDuration();
     if (wasPlaying) {
       this.start(pos);

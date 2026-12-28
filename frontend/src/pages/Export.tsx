@@ -261,7 +261,8 @@ function MixCard() {
         .catch(() => { if (!stop) setGain(null); });
     }, 300);
     return () => { stop = true; clearTimeout(t); };
-  }, [canMix, p, q, master, limiter]);
+  }, [canMix, p, q, master, limiter, project.id, view.audio.vocals?.asset_id,
+    view.audio.instrumental?.asset_id, view.audio.instrumental?.keep_vocal_hash]);
 
   const videoRunning = videoJob && (videoJob.status === 'queued' || videoJob.status === 'running');
   const exportVideo = () => run(async () => {

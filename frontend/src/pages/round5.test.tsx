@@ -101,6 +101,20 @@ describe('player decoding and project switches (F-M7 / F-M10)', () => {
     expect(Object.keys(player.buffers).sort()).toEqual(['instrumental', 'vocals']);  // the original was freed
   });
 
+  it('switches between standalone and unscaled instrumental splices while playing', async () => {
+    const pv = fixturePV();
+    pv.view.audio.instrumental!.keep_vocal_hash = 'kept';
+    player.setSource('original');
+    const api = await loadPlayer(pv);
+    player.play(1200);
+    for (const source of ['instrumental', 'mix', 'instrumental'] as const) {
+      await act(async () => { player.setSource(source); await tick(20); });
+      expect(player.playing).toBe(true);
+    }
+    expect(api.find('GET', 'playback.wav?kv=').map((c) => c.url.split('?')[1]))
+      .toEqual(['kv=kept', 'kv=kept&for_mix=true', 'kv=kept']);
+  });
+
   it('another project stops playback and resets position and loop; a replaced original too', async () => {
     const pv = fixturePV();
     await loadPlayer(pv);

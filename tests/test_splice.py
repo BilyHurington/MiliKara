@@ -296,3 +296,29 @@ def test_separation_only_export_limits_retained_vocals_before_aac(tmp_path, monk
     filename = S.offvocal_video(h)["filename"]
     decoded, _ = load_audio(h.dir / "exports" / filename)
     assert 0.9 < np.max(np.abs(decoded)) < 1
+
+
+def test_mix_preview_and_export_share_unlimited_splice_and_bus_gain(tmp_path, monkeypatch):
+    from kara_align import service as S
+    from kara_align.models import Line, LyricsDoc
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = S.create_dir(tmp_path / "song", "t", "lrc")
+    sr = 16000
+    data = .9 * np.sin(2 * np.pi * 110 * np.arange(4 * sr) / sr)
+    for role in ("original", "vocals", "instrumental"):
+        path = write_wav(tmp_path / f"{role}.wav", data if role != "vocals" else data * 0, sr)
+        S.add_audio(h, path, role)
+    h.project.lyrics = LyricsDoc(lines=[Line(text="a", imported_start_ms=1000, imported_end_ms=3000, keep_vocal=True)])
+    inst = h.project.asset("instrumental")
+    standalone = S.export_audio_wav(h, inst)
+    preview = S.export_audio_wav(h, inst, for_mix=True)
+    assert np.max(np.abs(load_audio(standalone)[0])) < 1
+    assert np.max(np.abs(load_audio(preview)[0])) > 1.1
+    settings = {"vocal_keep_pct": 0, "limiter": "normalize_peak"}
+    gain = S.mix_bus_gain(h, settings)
+    report = S.export_mix(h, settings, tmp_path / "out.wav", save=False)["report"]
+    assert gain["bus_gain"] == report["bus_gain"] < 1
+    assert gain["peak_before"] == report["peak_before"]
+    h.project.lyrics.lines[0].keep_vocal = False
+    assert S.mix_bus_gain(h, settings)["bus_gain"] == 1

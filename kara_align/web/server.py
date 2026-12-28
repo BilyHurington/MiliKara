@@ -1405,12 +1405,10 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         return FileResponse(p, filename=b.filename or p.name)
 
     @app.get("/api/projects/{pid}/audio/{asset_id}/playback.wav")
-    def playback(pid: str, asset_id: str):
+    def playback(pid: str, asset_id: str, for_mix: bool = False):
         h = handle(pid)
         asset = S.get_asset(h, asset_id)
-        # the instrumental is rendered with the 不参与分离 lines kept (same file the Export page
-        # downloads); every other role is the plain decoded stem
-        path = S.export_audio_wav(h, asset)
+        path = S.export_audio_wav(h, asset, for_mix=for_mix)
         return FileResponse(path, media_type="audio/wav", filename=f"{asset.role}.wav",
                             headers={"Cache-Control": "no-store"})
 
