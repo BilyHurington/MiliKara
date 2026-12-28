@@ -26,6 +26,7 @@ export interface Toast { id: number; kind: 'ok' | 'error' | 'info' | 'warn'; tit
 
 export interface UndoEntry {
   rid: string; uid: string; before: ManualEdit | null; after: ManualEdit | null; label: string;
+  sequenceLineId?: string;  // 一键对齐 needs an atomic restore with updated diagnostics
   /** several units changed as one step (a whole line moved): undone / redone together */
   items?: { uid: string; before: ManualEdit | null; after: ManualEdit | null }[];
   /** who sings which lines (the 演唱者 page; no result: `rid` / `uid` are empty); `key`: the next

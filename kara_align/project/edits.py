@@ -103,12 +103,14 @@ def clear_manual(result: AlignmentResult, unit_id: str) -> UnitTiming:
     return ut
 
 
-def restore_manual(result: AlignmentResult, unit_id: str, edit: Optional[dict]) -> UnitTiming:
+def restore_manual(result: AlignmentResult, unit_id: str, edit: Optional[dict], *,
+                   duration_ms: Optional[int] = None) -> UnitTiming:
     """Set the manual state exactly (used by UI undo/redo)."""
     if edit is None:
         return clear_manual(result, unit_id)
     e = ManualEdit.model_validate(edit)
-    return set_manual(result, unit_id, e.start_ms, e.end_ms, locked=e.locked, note=e.note or "撤销/重做")
+    return set_manual(result, unit_id, e.start_ms, e.end_ms, locked=e.locked, note=e.note or "撤销/重做",
+                      duration_ms=duration_ms)
 
 
 def retime_units(result: AlignmentResult, unit_ids: list[str], start_ms: Optional[int], end_ms: Optional[int],
@@ -197,6 +199,8 @@ def _refresh_line(result: AlignmentResult, line_id: str) -> None:
         if lt.line_id == line_id:
             lt.start_ms = min(starts) if starts else None
             lt.end_ms = max(ends) if ends else None
+            if lt.anchor_ms is not None:
+                lt.anchor_residual_ms = lt.start_ms - lt.anchor_ms if lt.start_ms is not None else None
 
 
 def manual_count(result: AlignmentResult) -> int:

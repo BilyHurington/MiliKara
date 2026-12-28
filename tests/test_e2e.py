@@ -644,3 +644,43 @@ def test_review_reseparation_and_reruns_use_displayed_result(tmp_path, monkeypat
         S.reseparate_lines(h, [lid], "original", "melband-roformer", progress=edit_at_commit,
                            result_id=displayed.id, expected_spans={lid: (4500, 5200)})
     assert [a.id for a in h.project.audio] == before
+
+
+def test_sequence_restores_diagnostics_atomically_across_interleaved_voices(tmp_path):
+    import shutil
+
+    from fastapi.testclient import TestClient
+
+    from kara_align.project import edits
+    from kara_align.web.server import create_app
+
+    h = _project(tmp_path, "plain")
+    pv = S.parse_lyrics(h, "きみと\nきみと\nあるいた", origin="paste")
+    S.apply_lyrics(h, pv["preview_id"])
+    first, other, second = h.project.lyrics.sung_lines()
+    other.voice = "harmony"
+    result = S.run_align(h)
+    units = [u for u in result.units if u.line_id == first.id]
+    for u, (s, e) in zip(units, [(1000, 1600), (1500, 1900), (1800, 2000)]):
+        edits.set_manual(result, u.unit_id, s, e)
+    manuals = {u.unit_id: u.manual.model_dump() for u in units}
+    h.save()
+    root, pid = tmp_path / "workspace", h.project.id
+    root.mkdir()
+    shutil.move(str(h.dir), str(root / pid))
+    prefix = f"/api/projects/{pid}/results/{result.id}/lines/{first.id}"
+    with TestClient(create_app(root)) as client:
+        aligned = client.post(prefix + "/align-sequence", json={"start_ms": 2200}).json()
+        assert [i["line_id"] for i in aligned["issues"] if i["code"] == "line_overlap"] == [second.id]
+        assert "line_overlap" in aligned["lines"][2]["flags"]
+        bad = {**manuals, units[-1].unit_id: {"start_ms": 300, "end_ms": 100}}
+        assert client.post(prefix + "/restore", json={"manuals": bad}).status_code == 400
+        saved = S.open_dir(root / pid).project.result()
+        assert saved.lines[0].start_ms == 2200
+        restored = client.post(prefix + "/restore", json={"manuals": manuals}).json()
+        assert sum(i["code"] == "unit_overlap" for i in restored["issues"]) == 2
+        assert not any(i["code"] == "line_overlap" for i in restored["issues"])
+        assert "line_overlap" not in restored["lines"][2]["flags"]
+        saved = S.open_dir(root / pid).project.result()
+        assert saved.lines[0].start_ms == 1000 and saved.lines[0].end_ms == 2000
+        assert [i.model_dump(mode="json") for i in saved.issues] == restored["issues"]

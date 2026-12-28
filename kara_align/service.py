@@ -3528,6 +3528,8 @@ def align_line_sequence(h: ProjectHandle, result_id: str, line_id: str, start_ms
 
     with h.lock:
         target = get_result(h, result_id)
+        if target.stale:
+            raise ServiceError("当前结果已过期，请重新对齐")
         source_issues = [i for i in target.issues if i.line_id == line_id]
         original = h.project.asset("original")
         try:
@@ -3535,6 +3537,32 @@ def align_line_sequence(h: ProjectHandle, result_id: str, line_id: str, start_ms
         except EditError as e:
             raise ServiceError(str(e)) from e
         _recheck_adopted(h.project, target, [line_id], source_issues)
+        h.save()
+        return units
+
+
+def restore_line(h: ProjectHandle, result_id: str, line_id: str,
+                 manuals: dict[str, Optional[dict]]) -> list[UnitTiming]:
+    """Restore a complete sequence on a copy so invalid undo payloads cannot partially apply."""
+    from .project.edits import restore_manual
+
+    with h.lock:
+        target = get_result(h, result_id)
+        if target.stale:
+            raise ServiceError("当前结果已过期，请重新对齐")
+        ids = {u.unit_id for u in target.units if u.line_id == line_id}
+        if not ids or ids != set(manuals):
+            raise ServiceError("整行撤销缺少单元或单元已变化，请刷新后重试")
+        draft = target.model_copy(deep=True)
+        original = h.project.asset("original")
+        try:
+            units = [restore_manual(draft, u.unit_id, manuals[u.unit_id],
+                                    duration_ms=original.duration_ms if original else None)
+                     for u in draft.units if u.line_id == line_id]
+        except ValueError as e:
+            raise ServiceError(f"无法恢复整行时间：{e}") from e
+        _recheck_adopted(h.project, draft, [line_id], [i for i in target.issues if i.line_id == line_id])
+        target.units, target.lines, target.issues = draft.units, draft.lines, draft.issues
         h.save()
         return units
 
@@ -3652,8 +3680,17 @@ def _recheck_adopted(p: Project, target: AlignmentResult, line_ids: list[str], s
     from .align import checks as chk
 
     ids = set(line_ids)
-    order = [lt.line_id for lt in target.lines]
-    after = {order[k + 1] for k, lid in enumerate(order[:-1]) if lid in ids}
+    voices = {ln.id: ln.voice for ln in p.lyrics.lines}
+    # check_lines compares consecutive timed lines within each independent voice.
+    after: set[str] = set()
+    pending: set[str] = set()
+    for lt in target.lines:
+        voice = voices.get(lt.line_id, "main")
+        if voice in pending and lt.start_ms is not None:
+            after.add(lt.line_id)
+            pending.remove(voice)
+        if lt.line_id in ids:
+            pending.add(voice)
     keep = []
     for i in target.issues:
         if i.line_id in ids and (i.code in chk.CHECK_CODES or i.code in ("unstable_boundary", "decode_failed",
@@ -3687,7 +3724,6 @@ def _recheck_adopted(p: Project, target: AlignmentResult, line_ids: list[str], s
     for lid in ids:
         if lid in lines_by_id:
             lines_by_id[lid].flags = [f for f in lines_by_id[lid].flags if f not in line_flags]
-    voices = {ln.id: ln.voice for ln in p.lyrics.lines}
     cov_issues, _ = chk.check_coverage(units, [lines_by_id[x] for x in line_ids if x in lines_by_id], cfg)
     new = (chk.check_units(units, cfg) + chk.check_line_gaps(units, cfg) + cov_issues
            + chk.check_unit_order(units, voices))
@@ -3703,7 +3739,7 @@ def _recheck_adopted(p: Project, target: AlignmentResult, line_ids: list[str], s
         if lt is None or c is None:
             continue
         take = line_flags[1:] if lid in ids else ("order_conflict", "line_overlap")
-        lt.flags = [f for f in lt.flags if f not in take] + [f for f in c.flags if f in take and f not in lt.flags]
+        lt.flags = [f for f in lt.flags if f not in take] + [f for f in c.flags if f in take]
     new += [i for i in line_issues if i.line_id in ids or (i.line_id in after and i.code in ("order_conflict",
                                                                                              "line_overlap"))]
     target.issues = keep + [i for i in new if i.code != "low_coverage"]

@@ -65,8 +65,11 @@ describe('manual edits with undo/redo', () => {
     const api = mockApi({
       [`POST /api/projects/${useApp.getState().pid}/results/${r.id}/lines/${lineId}/align-sequence`]: () => ({
         units: aligned,
-        line,
-        issues: [],
+        lines: [line, { ...r.lines[1], flags: ['line_overlap'] }, ...r.lines.slice(2)],
+        issues: [{ code: 'line_overlap', line_id: r.lines[1].line_id }],
+      }),
+      [`POST /api/projects/${useApp.getState().pid}/results/${r.id}/lines/${lineId}/restore`]: () => ({
+        units, lines: r.lines, issues: r.issues,
       }),
     });
 
@@ -80,6 +83,15 @@ describe('manual edits with undo/redo', () => {
       label: '一键对齐整行',
       items: aligned.map((u) => expect.objectContaining({ uid: u.unit_id, after: u.manual })),
     });
+    expect(currentResult()!.lines[1].flags).toContain('line_overlap');
+    await undo();
+    expect(api.find('POST', '/restore')).toHaveLength(1);
+    expect(api.find('POST', '/restore')[0].body.manuals).toEqual(Object.fromEntries(units.map((u) => [u.unit_id, u.manual])));
+    expect(currentResult()!.issues).toEqual(r.issues);
+    expect(currentResult()!.lines).toEqual(r.lines);
+    await redo();
+    expect(api.find('POST', '/restore')[1].body.manuals).toEqual(Object.fromEntries(aligned.map((u) => [u.unit_id, u.manual])));
+
   });
 
   it('edit → undo → redo goes through the server and restores exact states', async () => {

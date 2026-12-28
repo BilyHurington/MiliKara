@@ -290,6 +290,10 @@ class RestoreBody(BaseModel):
     manual: Optional[dict] = None
 
 
+class RestoreLineBody(BaseModel):
+    manuals: dict[str, Optional[dict]]
+
+
 class CleanProjectBody(BaseModel):
     exports: Union[bool, list[str]] = False  # all exported files, or the ones named
     stems: bool = False
@@ -2005,22 +2009,26 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             h.save()
             return {"units": [u.model_dump(mode="json") for u in units]}
 
+    def line_edit(pid: str, rid: str, lid: str, edit, value):
+        h = handle(pid)
+        with h.lock:
+            result_or_404(h, rid)
+            units = edit(h, rid, lid, value)
+            result = S.get_result(h, rid)
+            return {
+                "units": [u.model_dump(mode="json") for u in units],
+                "line": next(lt.model_dump(mode="json") for lt in result.lines if lt.line_id == lid),
+                "lines": [lt.model_dump(mode="json") for lt in result.lines],
+                "issues": [i.model_dump(mode="json") for i in result.issues],
+            }
+
     @app.post("/api/projects/{pid}/results/{rid}/lines/{lid}/align-sequence")
     def align_line_sequence(pid: str, rid: str, lid: str, body: AlignSequenceBody):
-        h = handle(pid)
-        result_or_404(h, rid)
-        try:
-            units = S.align_line_sequence(h, rid, lid, body.start_ms)
-        except S.ServiceError as e:
-            raise HTTPException(400, str(e)) from e
-        result = S.get_result(h, rid)
-        line = next(lt for lt in result.lines if lt.line_id == lid)
-        issues = [i for i in result.issues if i.line_id == lid]
-        return {
-            "units": [u.model_dump(mode="json") for u in units],
-            "line": line.model_dump(mode="json"),
-            "issues": [i.model_dump(mode="json") for i in issues],
-        }
+        return line_edit(pid, rid, lid, S.align_line_sequence, body.start_ms)
+
+    @app.post("/api/projects/{pid}/results/{rid}/lines/{lid}/restore")
+    def restore_line(pid: str, rid: str, lid: str, body: RestoreLineBody):
+        return line_edit(pid, rid, lid, S.restore_line, body.manuals)
 
     @app.post("/api/projects/{pid}/results/{rid}/units/retime")
     def retime_units(pid: str, rid: str, body: RetimeUnitsBody):

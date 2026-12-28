@@ -11,7 +11,9 @@ import { api } from '@/lib/api';
 import type { AlignmentResult, Issue, LineTiming, ManualEdit, ProjectView, UnitTiming } from '@/lib/types';
 import { currentResult, patchResult, resultFrom, run, setPV, toast, useApp, type UndoEntry } from './app';
 
-function applyUnits(pid: string, rid: string, updated: UnitTiming[], line?: LineTiming, lineIssues?: Issue[]) {
+type SequenceResult = { units: UnitTiming[]; lines: LineTiming[]; issues: Issue[] };
+
+function applyUnits(pid: string, rid: string, updated: UnitTiming[], sequence?: SequenceResult) {
   const pv = useApp.getState().pv;
   if (!pv || pv.project.id !== pid) return;  // another project was opened meanwhile
   const r = pv.project.results.find((x) => x.id === rid);
@@ -19,17 +21,14 @@ function applyUnits(pid: string, rid: string, updated: UnitTiming[], line?: Line
   const updatedById = new Map(updated.map((u) => [u.unit_id, u]));
   const units = r.units.map((u) => updatedById.get(u.unit_id) ?? u);
   const changedLines = new Set(updated.map((u) => u.line_id));
-  const lines = r.lines.map((l) => {
-    if (line?.line_id === l.line_id) return line;
+  const lines = sequence?.lines ?? r.lines.map((l) => {
     if (!changedLines.has(l.line_id)) return l;
     const lineUnits = units.filter((u) => u.line_id === l.line_id);
     const starts = lineUnits.map((u) => u.start_ms).filter((x): x is number => x !== null);
     const ends = lineUnits.map((u) => u.end_ms).filter((x): x is number => x !== null);
     return { ...l, start_ms: starts.length ? Math.min(...starts) : null, end_ms: ends.length ? Math.max(...ends) : null };
   });
-  const issues = line && lineIssues
-    ? [...r.issues.filter((i) => i.line_id !== line.line_id), ...lineIssues]
-    : r.issues;
+  const issues = sequence?.issues ?? r.issues;
   patchResult({ ...r, units, lines, issues } as AlignmentResult);
 }
 
@@ -110,16 +109,16 @@ export function alignLineSequence(lineId: string, startMs: number, rid = current
     const r = useApp.getState().pv?.project.results.find((x) => x.id === rid);
     const lineUnits = (r?.units ?? []).filter((u) => u.line_id === lineId);
     const before = new Map(lineUnits.map((u) => [u.unit_id, u.manual ?? null]));
-    const response = await api.post<{ units: UnitTiming[]; line: LineTiming; issues: Issue[] }>(
+    const response = await api.post<SequenceResult>(
       `/api/projects/${pid}/results/${rid}/lines/${lineId}/align-sequence`,
       { start_ms: startMs },
     );
-    applyUnits(pid, rid, response.units, response.line, response.issues);
+    applyUnits(pid, rid, response.units, response);
     if (useApp.getState().pid !== pid || !response.units.length) return;
     const items = response.units.map((u) => ({ uid: u.unit_id, before: before.get(u.unit_id) ?? null, after: u.manual }));
     push({
       rid, uid: items[0].uid, before: items[0].before, after: items[0].after,
-      label: '一键对齐整行', items,
+      label: '一键对齐整行', items, sequenceLineId: lineId,
     });
   }, '一键对齐失败'));
 }
@@ -180,11 +179,17 @@ function step(from: 'undo' | 'redo') {
       if (e.singers) {
         const lines = from === 'undo' ? e.singers.before : e.singers.after;
         setPV(await api.put<ProjectView>(`/api/projects/${pid}/singers`, { lines }));
-      }
-      for (const it of items) {
-        const manual: ManualEdit | null = from === 'undo' ? it.before : it.after;
-        const ut = await api.post<UnitTiming>(upath(pid, e.rid, it.uid, '/restore'), { manual });
-        applyUnit(pid, e.rid, ut);
+      } else if (e.sequenceLineId) {
+        const manuals = Object.fromEntries(items.map((it) => [it.uid, from === 'undo' ? it.before : it.after]));
+        const response = await api.post<SequenceResult>(
+          `/api/projects/${pid}/results/${e.rid}/lines/${e.sequenceLineId}/restore`, { manuals });
+        applyUnits(pid, e.rid, response.units, response);
+      } else {
+        for (const it of items) {
+          const manual: ManualEdit | null = from === 'undo' ? it.before : it.after;
+          const ut = await api.post<UnitTiming>(upath(pid, e.rid, it.uid, '/restore'), { manual });
+          applyUnit(pid, e.rid, ut);
+        }
       }
       if (useApp.getState().pid !== pid) return;
       useApp.setState((st) => ({ [to]: [...st[to], e] }) as any);
