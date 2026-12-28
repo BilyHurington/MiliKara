@@ -1442,7 +1442,7 @@ def offvocal_video(h: ProjectHandle, *, cancel: Optional[CancelToken] = None,
     stem = _export_stem(h)
     video = h.project.video
     with tempfile.TemporaryDirectory() as td:
-        inst_path = _instrumental_with_keep(h, Path(td), inst, cancel=cancel)
+        inst_path = _instrumental_with_keep(h, Path(td), inst, cancel=cancel, final_pcm=True)
         if video is not None:
             vpath = store.asset_abspath(h.dir, video.path)
             if vpath is None or not vpath.exists():
@@ -2224,7 +2224,7 @@ def keep_vocal_ranges(h: ProjectHandle) -> list[tuple[float, float]]:
 
 
 def _instrumental_with_keep(h: ProjectHandle, tmpdir: Path, inst: AudioAsset,
-                            cancel: Optional[CancelToken] = None) -> Path:
+                            cancel: Optional[CancelToken] = None, *, final_pcm: bool = False) -> Path:
     """The instrumental to mix / mux: the separated stem, with the original sound kept over the
     lines marked 不参与分离 (a vocal the separation removed there stays in the accompaniment).
     The stored stem itself is never changed (no line marked: the stem's own path)."""
@@ -2237,7 +2237,7 @@ def _instrumental_with_keep(h: ProjectHandle, tmpdir: Path, inst: AudioAsset,
 
     out = Path(tmpdir) / "instrumental-keep-vocal.wav"
     splice_instrumental(asset_path(h, orig), path, out, ranges, match_level=True,
-                        preserve_full_range=True, cancel=cancel)
+                        preserve_full_range=True, final_pcm=final_pcm, cancel=cancel)
     return out
 
 

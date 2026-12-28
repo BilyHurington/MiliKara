@@ -276,3 +276,23 @@ def test_shared_instrumental_is_versioned_by_original_for_playback_and_peaks(tmp
         h.project.lyrics.lines[0].keep_vocal = False
         assert S.peaks(h, inst, 1000)["maxs"] != wave["maxs"]
     assert all(a != b for a, b in zip(versions[440], versions[880]))
+
+
+def test_separation_only_export_limits_retained_vocals_before_aac(tmp_path, monkeypatch):
+    import shutil
+    from kara_align import service as S
+    from kara_align.models import Line, LyricsDoc
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("needs ffmpeg")
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = S.create_dir(tmp_path / "song", "t", "lrc")
+    sr = 48000
+    data = .9 * np.sin(2 * np.pi * 110 * np.arange(4 * sr) / sr)
+    for role in ("original", "instrumental", "vocals"):
+        path = write_wav(tmp_path / f"{role}.wav", data if role != "vocals" else data * 0, sr)
+        S.add_audio(h, path, role)
+    h.project.lyrics = LyricsDoc(lines=[Line(text="a", imported_start_ms=1000, imported_end_ms=3000, keep_vocal=True)])
+    filename = S.offvocal_video(h)["filename"]
+    decoded, _ = load_audio(h.dir / "exports" / filename)
+    assert 0.9 < np.max(np.abs(decoded)) < 1
