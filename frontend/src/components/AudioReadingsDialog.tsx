@@ -274,14 +274,6 @@ export function AudioReadingsDialog({
             autoChecked.add(lr.line_id);
           }
         }
-        // If nothing was auto-checked as high confidence, select medium changed lines for convenience when single-line
-        if (autoChecked.size === 0 && initialLineIds?.length) {
-          for (const lr of res.report.lines) {
-            if (lr.status === 'ok' && metaLines[lr.line_id]?.segments?.some((s) => s.confidence !== 'rejected')) {
-              autoChecked.add(lr.line_id);
-            }
-          }
-        }
         setSelected(autoChecked);
       } else if (done.status === 'failed') {
         setError(readableError(done.error || '听音识别失败'));
@@ -588,12 +580,12 @@ export function AudioReadingsDialog({
 
             {displayLines.length === 0 ? (
               rejectedSegCount > 0 ? (
-                <Callout tone="ok" title="没有通过声学验证的读音改动">
-                  现有读音已与歌声一致；另有 {rejectedSegCount} 处声学未通过的识别项已默认隐藏，如需核对可在下方展开查看。
+                <Callout tone="ok" title="没有通过验证的读音改动">
+                  有 {rejectedSegCount} 处建议未通过验证，已保留原读音。可展开查看并试听。
                 </Callout>
               ) : (
-                <Callout tone="ok" title="没有发现需要修改的读音">
-                  现有读音与歌声发音一致，或可切换为“全部行”查看识别到的逐句假名。
+                <Callout tone="ok" title="暂无读音修改建议">
+                  未生成修改建议。可切换到“全部行”查看识别结果并试听原句。
                 </Callout>
               )
             ) : (
@@ -650,8 +642,8 @@ export function AudioReadingsDialog({
                   <span className="flex items-center gap-1.5 font-medium">
                     {showRejected ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
                     {showRejected
-                      ? `收起声学未通过的识别项（${rejectedSegCount} 处 · ${rejectedLineCount} 行）`
-                      : `查看声学未通过的识别项（${rejectedSegCount} 处 · ${rejectedLineCount} 行，默认隐藏）`}
+                      ? `收起未通过验证的识别项（${rejectedSegCount} 处 · ${rejectedLineCount} 行）`
+                      : `查看未通过验证的识别项（${rejectedSegCount} 处 · ${rejectedLineCount} 行，默认隐藏）`}
                   </span>
                   <span className="text-[11px] text-subtle">低置信误报已过滤</span>
                 </button>
@@ -688,7 +680,7 @@ export function AudioReadingsDialog({
                     </ul>
                   ) : (
                     <div className="border-t border-line px-3 py-2 text-[11px] text-muted">
-                      已在上方的歌词列表中展开显示所有声学未通过的词条（标灰显示，默认不会应用；点击词条仍可手动微调）。
+                      已在上方的歌词列表中展开显示所有未通过验证的词条（标灰显示，默认不会应用；点击词条仍可手动微调）。
                     </div>
                   )
                 )}
@@ -868,7 +860,7 @@ function AudioSegChip({
       {!override && sm.confidence !== 'rejected' && sm.match_kind === 'mms_dict' && (
         <Badge tone="neutral">词典优选</Badge>
       )}
-      {sm.confidence === 'rejected' && <Badge tone="neutral">声学未通过</Badge>}
+      {sm.confidence === 'rejected' && <Badge tone="neutral">未通过验证</Badge>}
     </button>
   );
 }

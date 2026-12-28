@@ -237,7 +237,7 @@ describe('audio-grounded readings UI', () => {
     await waitFor(() => expect(api.find('POST', '/api/tasks/t_done/reexport')).toHaveLength(1));
   });
 
-  it('AudioReadingsDialog works standalone in Detailed Mode without reexport', async () => {
+  it.each(['high', 'medium'])('only preselects high confidence in single-line review (%s)', async (confidence) => {
     const pv = fixturePV();
     pv.project.id = 'p2';
     seed();
@@ -259,19 +259,23 @@ describe('audio-grounded readings UI', () => {
           report: { ok: true, snapshot_match: true, warnings: [], errors: [], lines: [{ line_id: 'L1', status: 'ok', reasons: [], diff: [{ surface: '明日', old_reading: 'あした', new_reading: 'あす', old_units: ['あ', 'し', 'た'], new_units: ['あ', 'す'] }] }] },
           audio_meta: {
             audio_asset_id: 'a1', audio_role: 'vocals', preset: 'mms-dict', device: 'cpu', elapsed_s: 0.4, warnings: [],
-            lines: { L1: { start_ms: 0, end_ms: 1000, heard_kana: '', anchor_quality: 1.0, confidence: 'high', segments: [{ seg_index: 0, surface: '明日', old_reading: 'あした', new_reading: 'あす', heard_reading: 'あす', match_kind: 'mms_dict', confidence: 'high', old_score: -3.0, new_score: -0.5, delta_score: 2.5, katakana: false }] } },
+            lines: { L1: { start_ms: 0, end_ms: 1000, heard_kana: '', anchor_quality: 1.0, confidence, segments: [{ seg_index: 0, surface: '明日', old_reading: 'あした', new_reading: 'あす', heard_reading: 'あす', match_kind: 'mms_dict', confidence, old_score: -3.0, new_score: -0.5, delta_score: 2.5, katakana: false }] } },
           },
         },
       }),
     });
 
     let closed = false;
-    renderUI(<AudioReadingsDialog projectId="p2" onClose={() => { closed = true; }} />);
+    renderUI(<AudioReadingsDialog projectId="p2" initialLineIds={['L1']} onClose={() => { closed = true; }} />);
     const sel = await screen.findByRole('combobox', { name: '语音识别模型' });
     await userEvent.selectOptions(sel, 'mms-dict');
     await userEvent.click(screen.getByRole('button', { name: /开始听音识别/ }));
     expect(await screen.findByText('あす')).toBeInTheDocument();
     expect(screen.getByText('词典优选')).toBeInTheDocument();
+    if (confidence === 'medium') {
+      expect(screen.getByRole('button', { name: /应用所选 0 行/ })).toBeDisabled();
+      await userEvent.click(screen.getAllByRole('checkbox').at(-1)!);
+    }
     await userEvent.click(screen.getByRole('button', { name: /应用所选 1 行/ }));
     await waitFor(() => expect(api.find('POST', '/api/projects/p2/readings/audio/apply')).toHaveLength(1));
     await waitFor(() => expect(closed).toBe(true));
@@ -364,25 +368,25 @@ describe('audio-grounded readings UI', () => {
     expect(screen.queryByText('ひかりん')).not.toBeInTheDocument();
     expect(screen.queryByText('そらあ')).not.toBeInTheDocument();
     expect(screen.queryByText('空へ')).not.toBeInTheDocument();
-    expect(screen.queryByText('声学未通过')).not.toBeInTheDocument();
+    expect(screen.queryByText('未通过验证')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /应用所选 1 行/ })).toBeInTheDocument();
 
-    const expandBtn = screen.getByRole('button', { name: /查看声学未通过的识别项/ });
+    const expandBtn = screen.getByRole('button', { name: /查看未通过验证的识别项/ });
     expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
     await userEvent.click(expandBtn);
 
-    expect(screen.getByRole('button', { name: /收起声学未通过的识别项/ })).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('button', { name: /收起未通过验证的识别项/ })).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('ひかりん')).toBeInTheDocument();
     expect(screen.getAllByText('そらあ').length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText('空へ')).toBeInTheDocument();
-    expect(screen.getAllByText('声学未通过')).toHaveLength(2);
+    expect(screen.getAllByText('未通过验证')).toHaveLength(2);
     expect(screen.getByRole('button', { name: /应用所选 1 行/ })).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole('button', { name: /收起声学未通过的识别项/ }));
+    await userEvent.click(screen.getByRole('button', { name: /收起未通过验证的识别项/ }));
     expect(screen.queryByText('ひかりん')).not.toBeInTheDocument();
     expect(screen.queryByText('そらあ')).not.toBeInTheDocument();
     expect(screen.queryByText('空へ')).not.toBeInTheDocument();
-    expect(screen.queryByText('声学未通过')).not.toBeInTheDocument();
+    expect(screen.queryByText('未通过验证')).not.toBeInTheDocument();
   });
 
   it('cancel acknowledges immediately and does not repeat the request while the job winds down', async () => {

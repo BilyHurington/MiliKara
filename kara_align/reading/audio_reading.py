@@ -5,7 +5,7 @@ Given a project with audio (preferring separated vocals), this module:
    alignment that warms EmissionCache, or calibrated LRC anchors).
 2. **Stage 1 (always runs)**: Evaluates curated ``lyrics_dict`` candidates
    directly on the built-in singing-trained ``mms-ja`` CTC emissions, resolving
-   common polyphones/poetic readings cleanly with zero ASR hallucination.
+   common polyphones/poetic readings without free-form transcription.
 3. **Stage 2 (preset-dependent)**: Runs the configured ASR preset (or ``mms-ja``
    mora-CTC rescue for severe outliers in ``mms-dict`` mode) to catch out-of-dict
    ateji on remaining unlocked segments, then verifies acoustically on ``mms-ja``.
@@ -228,6 +228,30 @@ def _score_line_details(
         return None
     seg_means = {idx: float(np.mean(vals)) for idx, vals in scores_by_idx.items() if vals}
     return seg_means, float(np.mean(all_scores))
+
+
+def _implausible_open_reading(proposal: SegmentProposal) -> bool:
+    """Reject open decodes that absorb neighbouring words or repeat CTC peaks.
+
+    Only check novel kana. A dictionary reading can legitimately repeat morae
+    or be much longer than another pronunciation of the same word.
+    """
+    if proposal.match_kind != "open_asr":
+        return False
+    morae = [m.text for m in split_morae(proposal.new_reading)]
+    baseline = len(split_morae(proposal.old_reading or ""))
+    if len(morae) > max(6, 2 * baseline):
+        return True
+    # A single double (e.g. こころ) is normal. Repeated doubled peaks or
+    # three consecutive copies of a short phrase are typical decoder loops.
+    doubles = sum(a == b for a, b in zip(morae, morae[1:]))
+    if doubles >= 2 and doubles * 4 >= len(morae):
+        return True
+    return any(
+        morae[i:i + 3 * size] == morae[i:i + size] * 3
+        for size in (1, 2, 3)
+        for i in range(len(morae) - 3 * size + 1)
+    )
 
 
 def _classify_confidence(
@@ -706,10 +730,17 @@ def analyze_audio_readings(
 
             line_delta = (new_line - base_line) if (new_line is not None and base_line is not None) else None
             delta = (new_sc - old_sc) if (old_sc is not None and new_sc is not None) else None
-            if is_rescue_ctc:
-                if delta is None or line_delta is None or not (delta >= 0.45 and line_delta >= 0.02):
+            if _implausible_open_reading(p):
+                conf = "rejected"
+            elif is_rescue_ctc:
+                if working_scores.get(p.seg_index, 0.0) >= -3.0:
+                    # Another word triggered rescue. Keep this one intact.
                     conf = "rejected"
-                elif delta >= 0.65 and line_delta >= 0.05:
+                elif delta is None or line_delta is None or not (delta >= 0.45 and line_delta >= 0.02):
+                    conf = "rejected"
+                # Rescue decodes and verifies on the same emission. Only
+                # a dictionary match can qualify for automatic application.
+                elif p.match_kind == "dict" and delta >= 0.65 and line_delta >= 0.05:
                     conf = "high"
                 else:
                     conf = "medium"

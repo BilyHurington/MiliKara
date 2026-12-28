@@ -182,6 +182,57 @@ def test_audio_reading_mms_dict_stage1_end_to_end(tmp_path):
     assert line_meta["segments"][0]["new_reading"] == "さだめ"
 
 
+def test_soba_dict_candidate_precedes_noisy_rescue(tmp_path):
+    h = S.create_dir(tmp_path / "song", "song", mode="lrc")
+    S.add_media(h, _write_wav(tmp_path / "song.wav", 3.0), "original")
+    pv = S.parse_lyrics(h, "[00:00.40]君の傍で\n", mode="lrc")
+    S.apply_lyrics(h, pv["preview_id"])
+    S.calibration_op(h, "confirm-zero")
+    line = h.project.lyrics.sung_lines()[0]
+    seg = next(s for s in line.segments if s.surface == "傍")
+    seg.reading = "かたわら"
+    seg.units = [Unit(reading=m) for m in seg.reading]
+    seg.candidates = []
+    out = analyze_audio_readings(h, preset="mms-dict", backend=ScriptedBackend([("kiminosobade", 400, 2400)]))
+    result = out["audio_meta"]["lines"][line.id]
+    suggestion = next(s for s in result["segments"] if s["surface"] == "傍")
+    assert (suggestion["new_reading"], suggestion["match_kind"]) == ("そば", "mms_dict")
+
+
+@pytest.mark.parametrize("heard,confidence", [
+    ("おっそそばばあっでで", "rejected"),
+    ("そそばば", "rejected"),
+    ("そばそばそば", "rejected"),
+    ("せかい", "medium"),
+    ("ささやき", "medium"),
+])
+def test_ctc_rescue_does_not_auto_apply_open_decodes(tmp_path, monkeypatch, heard, confidence):
+    from kara_align.reading import audio_reading as ar
+
+    h = S.create_dir(tmp_path / "song", "song", mode="lrc")
+    S.add_media(h, _write_wav(tmp_path / "song.wav", 3.0), "original")
+    pv = S.parse_lyrics(h, "[00:00.40]場所へ\n", mode="lrc")
+    S.apply_lyrics(h, pv["preview_id"])
+    S.calibration_op(h, "confirm-zero")
+    line = h.project.lyrics.sung_lines()[0]
+    original = line.segments[0].reading
+
+    # Even a very large improvement on the decoder's own emissions is
+    # insufficient evidence. Dictionary alternatives score like the baseline.
+    def score(*args):
+        value = -0.54 if len(args) == 7 and args[6][0][0] == heard else -4.603
+        return {0: value}, value
+
+    monkeypatch.setattr(ar, "_score_line_details", score)
+    monkeypatch.setattr(ar, "decode_mora_ctc", lambda *_: heard + "へ")
+    out = analyze_audio_readings(h, preset="mms-dict", backend=ScriptedBackend([("basyo", 400, 2400)]))
+    meta = out["audio_meta"]["lines"][line.id]
+    assert meta["segments"][0]["confidence"] == confidence
+    assert meta["confidence"] == ("unchanged" if confidence == "rejected" else "medium")
+    S.apply_audio_readings(h, out["report_id"], [line.id])
+    assert h.project.lyrics.sung_lines()[0].segments[0].reading == (original if confidence == "rejected" else heard)
+
+
 def test_audio_reading_two_stage_synergy_protects_dict_word(tmp_path):
     """Stage 1 mms_dict locks common polyphone against noisy ASR while Stage 2 catches unknown ateji."""
     h = S.create_dir(tmp_path / "proj_2stage", "song", mode="lrc")

@@ -46,6 +46,7 @@ LYRICS_CANDIDATES: dict[str, list[CandidateSpec]] = {
     "夜": [("よる", False), ("よ", False)],
     "一日": [("いちにち", False), ("ついたち", False), ("ひとひ", False)],
     "一秒": [("いちびょう", False)],
+    "傍": [("そば", False), ("かたわら", False)],
     "一歩": [("いっぽ", False), ("ひとあし", False)],
 
     # Pronouns & people

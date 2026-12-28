@@ -104,7 +104,7 @@ ASR_PRESETS: tuple[AsrPreset, ...] = (
         output_script="mms_dict",
         engine="mms_dict",
         requires_download=False,
-        notes="先用自带日语歌声模型直接对词典多音字候选声学打分，零幻觉、免下载、速度快；极端异常词辅以音拍解码补救",
+        notes="内置日语歌声模型优先比较词典读音，无需额外下载。词典外的音拍解码建议需试听确认。",
     ),
     AsrPreset(
         name="kana-whisper",
