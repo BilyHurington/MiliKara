@@ -68,3 +68,39 @@ def test_http_per_character_save_conflict_and_undo(tmp_path):
         restored = client.put(url + "/restore", json={"expected": after, "restore": before})
         assert restored.status_code == 200, restored.text
         assert restored.json()["project"]["lyrics"]["lines"][0]["segments"] == before
+
+
+def test_script_change_preserves_custom_unit_boundaries_and_ids():
+    seg = Segment(surface="運命", reading="うんめい", units=[Unit(reading="うん"), Unit(reading="めい")])
+    line = Line(text=seg.surface, segments=[seg])
+    for spelling, expected in (("ウンメイ", ["ウン", "メイ"]), ("うんめい", ["うん", "めい"])):
+        apply_word_edit(line, snapshot(line), [{"surface": seg.surface, "reading": spelling, "units": None}])
+        assert [u.ruby or u.reading for u in line.units()] == expected
+        assert [u.id for u in line.units()] == [u.id for u in seg.units]
+
+
+def test_written_katakana_survives_reopen_without_invalidating_timings(tmp_path, monkeypatch):
+    import numpy as np
+    import soundfile as sf
+    from kara_align import service as S
+    from kara_align.align.backends.fake import ScriptedBackend
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = S.create_dir(tmp_path / "song", "song", mode="lrc")
+    S.update_settings(h, config={"backend": "scripted"})
+    sf.write(tmp_path / "song.wav", 0.1 * np.sin(np.arange(48000) * 0.1), 16000)
+    S.add_audio(h, tmp_path / "song.wav", "original")
+    S.apply_lyrics(h, S.parse_lyrics(h, "[00:00.50]運命", origin="paste")["preview_id"])
+    S.set_lyrics_language(h, "ja")
+    S.calibration_op(h, "confirm-zero")
+    monkeypatch.setattr(ScriptedBackend, "default_script", [("unmei", 500, 2400)])
+    result = S.run_align(h)
+    before = [u.model_dump() for u in result.units]
+    assert before and all(u.start_ms is not None for u in result.units)
+    line = h.project.lyrics.sung_lines()[0]
+    S.set_line_words(h, line.id, snapshot(line), [{"surface": "運命", "reading": "ウンメイ", "units": None}])
+    project = S.open_dir(h.dir).project
+    word = project.lyrics.line(line.id).segments[0]
+    assert word.katakana and "".join(u.ruby for u in word.units) == "ウンメイ"
+    assert S.staleness(project, project.result()) is None
+    assert [u.model_dump() for u in project.result().units] == before

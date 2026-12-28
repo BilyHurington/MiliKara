@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..models import Line, Segment
-from .japanese import to_hiragana
+from .japanese import to_hiragana, to_katakana
 from .prepare import set_segment_reading
 
 
@@ -40,10 +40,26 @@ def apply_word_edit(line: Line, expected: list[dict[str, Any]], words: list[dict
         units = [u.strip() for u in raw_units] if raw_units is not None else None
         if units is not None and (not units or any(not u for u in units)):
             raise ValueError("发音单元不能为空")
-        same_reading = previous and (previous.reading == reading or (previous.lang == "ja" and to_hiragana(reading) == previous.reading))
-        if same_reading and (units is None or [u.ruby or u.reading for u in previous.units] == units):
-            result.append(previous)
-        elif reading:
+        if previous:
+            # Mirror WordGroupsDialog: compare the written reading, including
+            # per-unit ruby. A script change can still reuse acoustic timings.
+            displayed = [u.ruby or (to_katakana(u.reading) if previous.katakana else u.reading)
+                         for u in previous.units]
+            same_spelling = ("".join(displayed) or previous.reading or "") == reading
+            if same_spelling and (units is None or displayed == units):
+                result.append(previous)
+                offset = end
+                continue
+            if (reading and units is None and previous.lang == "ja"
+                    and to_hiragana(reading) == "".join(u.reading for u in previous.units)):
+                # The editor clears units when the text changes. Preserve custom
+                # grouping when only switching between hiragana and katakana.
+                units = []
+                pos = 0
+                for unit in previous.units:
+                    units.append(reading[pos:pos + len(unit.reading)])
+                    pos += len(unit.reading)
+        if reading:
             seg = previous.model_copy(deep=True) if previous else Segment(surface=surface, lang=word.get("lang") or "ja")
             scratch = Line(text=surface, segments=[seg])
             set_segment_reading(scratch, seg.id, reading, units, confirm=True)
