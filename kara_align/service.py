@@ -1839,11 +1839,21 @@ def karaoke_ass(h: ProjectHandle, style: Optional[dict] = None, *, for_video: bo
 
     r, k = _karaoke_inputs(h, style)
     # with a background the video's picture is not used: its frame, the audio's timeline
-    video = _video_file(h) if for_video and _background_file(h) is None else None
+    bg = _background_file(h)
+    picture_video = _video_file(h) if bg is None else None
+    video = picture_video if for_video else None
     offset = h.project.video.audio_offset_s * 1000 if video else 0.0
     # laid out for the frame as the video shows it (non-square pixels applied)
     size = frame_size(video, resolution(h.project)) if video else None
-    text, warnings = build_ass(h.project, r, k, time_offset_ms=offset, size=size)
+    split_panel = bg[0].cover == "split" if bg else False
+    if bg is None and picture_video is None and k.background.mode == "split":
+        try:
+            _cover_jpeg(h, k.background)
+            split_panel = True
+        except ServiceError:
+            pass
+    text, warnings = build_ass(h.project, r, k, time_offset_ms=offset, size=size,
+                               split_panel=split_panel)
     if r.stale:
         warnings.append(f"对齐结果已过期：{r.stale_reason}")
     if offset:
@@ -1881,7 +1891,8 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
                 if background != "black" and bg is None and video is None else None)
         # the size the video is shown at (non-square pixels applied), like the burn: same layout, no squash
         size = frame_size(video, resolution(h.project)) if video else resolution(h.project)
-        text, _ = build_ass(h.project, r, k, size=size)  # audio timeline; the frame is taken at t (+offset)
+        split_panel = bg[0].cover == "split" if bg else bool(auto is not None and k.background.mode == "split")
+        text, _ = build_ass(h.project, r, k, size=size, split_panel=split_panel)
         if k.pitch.enabled:
             from .karaoke.pitch import append_pitch_overlay
 
@@ -2202,16 +2213,6 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     # the frame the subtitles are drawn on: the video as shown (square pixels), both sides even (yuv420p);
     # the ASS is laid out for exactly that frame
     size = even_size(frame_size(video, resolution(h.project)) if video else resolution(h.project))
-    text, warnings = build_ass(h.project, r, k, time_offset_ms=offset_s * 1000, size=size)
-    show_pitch = k.pitch.enabled if pitch_overlay is None else pitch_overlay
-    if show_pitch:
-        from .karaoke.pitch import append_pitch_overlay
-
-        analysis = _pitch_analysis or _karaoke_pitch(h, cancel=cancel, progress=progress)
-        warnings.extend(w for w in analysis.warnings if w not in warnings)
-        text = append_pitch_overlay(text, analysis.times_ms, analysis.frequencies_hz, size=size,
-                                    duration_ms=orig.duration_ms, offset_ms=offset_s * 1000,
-                                    source_label=analysis.source_label, style=k.pitch)
     stem = Path(h.project.video.filename).stem if video and h.project.video.filename else _export_stem(h)
     pct = float(k.output.vocal_keep_pct if vocal_keep_pct is None else vocal_keep_pct)
     if not 0.0 <= pct <= 100.0:
@@ -2220,6 +2221,24 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     # each burn its own file (export_path): an earlier video, a simple-mode task's too, is never overwritten
     out = export_path(h, f"{stem}-karaoke{suffix}", ".mp4")
     with tempfile.TemporaryDirectory() as td:
+        # with no video or picture, the style's "background" (blurred / split cover) fills the frame
+        burn_bg = (bg[1], bg[0].kind, bg[0].duration_ms) if bg else None
+        if burn_bg is None and background != "black" and video is None:
+            auto = _cover_jpeg_file(h, k.background, Path(td))
+            if auto is not None:
+                burn_bg = (auto, "image", None)
+        split_panel = bg[0].cover == "split" if bg else bool(burn_bg and k.background.mode == "split")
+        text, warnings = build_ass(h.project, r, k, time_offset_ms=offset_s * 1000, size=size,
+                                   split_panel=split_panel)
+        show_pitch = k.pitch.enabled if pitch_overlay is None else pitch_overlay
+        if show_pitch:
+            from .karaoke.pitch import append_pitch_overlay
+
+            analysis = _pitch_analysis or _karaoke_pitch(h, cancel=cancel, progress=progress)
+            warnings.extend(w for w in analysis.warnings if w not in warnings)
+            text = append_pitch_overlay(text, analysis.times_ms, analysis.frequencies_hz, size=size,
+                                        duration_ms=orig.duration_ms, offset_ms=offset_s * 1000,
+                                        source_label=analysis.source_label, style=k.pitch)
         audio_file: Optional[Path] = None
         use_video_audio = False
         if audio == "mix":
@@ -2240,12 +2259,6 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
                         Path(td) / "original-audio.wav", to_stereo(decoded), sample_rate, subtype="FLOAT")
                 else:
                     audio_file = source_audio
-        # with no video or picture, the style's "background" (blurred / split cover) fills the frame
-        burn_bg = (bg[1], bg[0].kind, bg[0].duration_ms) if bg else None
-        if burn_bg is None and background != "black" and video is None:
-            auto = _cover_jpeg_file(h, k.background, Path(td))
-            if auto is not None:
-                burn_bg = (auto, "image", None)
         burn(text, out, size, orig.duration_ms, video=video, audio=audio_file, audio_offset_s=offset_s,
              use_video_audio=use_video_audio, quality=quality, cancel=cancel, progress=progress,
              background=burn_bg, background_offset_s=bg_offset, background_stretch=bg_stretch)

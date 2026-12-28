@@ -7,12 +7,13 @@ import shutil
 import numpy as np
 import pytest
 import soundfile as sf
+from PIL import Image
 
 from kara_align import service as S
 from kara_align.align.backends.fake import ScriptedBackend
 from kara_align.karaoke import ass as A
 from kara_align.karaoke.fonts import Measurer, default_family
-from kara_align.models import KaraokeEffects, KaraokeStyle, Line, Segment, Unit
+from kara_align.models import KaraokeEffects, KaraokeStyle, Line, Segment, SourceSnapshot, Unit
 from kara_align.reading.prepare import units_from_spec
 
 needs_ffmpeg = pytest.mark.skipif(shutil.which("ffprobe") is None, reason="needs ffmpeg with libass")
@@ -282,6 +283,65 @@ def test_center_scrolling_prompter(tmp_path):
     assert pinned  # the sung line sits exactly on the reading line
 
 
+def _main_events_for(text: str, word: str):
+    return [line for line in text.splitlines()
+            if line.startswith("Dialogue") and ",KMain," in line and word in line]
+
+
+def test_single_line_prompter_preserves_next_syllable_with_long_hold(tmp_path):
+    h = _project(tmp_path)
+    st = h.project.karaoke
+    st.layout.position = "center"
+    st.layout.center_scroll = "prompter"
+    st.layout.prompter_neighbors = False
+    st.timing.advance_ms = 0
+    st.timing.hold_ms = 3000
+    text, _ = S.karaoke_ass(h)
+    next_line = _main_events_for(text, "君")
+    assert any(l.split(",")[1] <= "0:00:05.00" and "\\kf40" in l for l in next_line)
+    assert any(l.split(",")[2] == "0:00:05.00" for l in _main_events_for(text, "窓"))
+
+
+@pytest.mark.parametrize("hold_ms,first_end,second_end", [
+    (0, 4900, 5080),       # fast handoff and a very short second line
+    (300, 5050, 5400),    # overlapping singing intervals
+    (10000, 3000, 5400),  # the longest allowed hold still yields to the next line
+])
+def test_prompter_never_starts_after_next_singing(tmp_path, hold_ms, first_end, second_end):
+    h = _project(tmp_path)
+    st = h.project.karaoke
+    st.layout.position = "center"
+    st.layout.center_scroll = "prompter"
+    st.layout.prompter_neighbors = False
+    st.timing.advance_ms = 0
+    st.timing.hold_ms = hold_ms
+    result = h.project.result()
+    first = [u for u in result.units if u.line_id == h.project.lyrics.lines[0].id]
+    second = [u for u in result.units if u.line_id == h.project.lyrics.lines[1].id]
+    first[-1].end_ms = first_end
+    if second_end < second[-1].start_ms:
+        second[0].end_ms = second_end - 40
+        second[-1].start_ms = second_end - 40
+    second[-1].end_ms = second_end
+    text, _ = S.karaoke_ass(h)
+    events = _main_events_for(text, "君")
+    assert events and min(l.split(",")[1] for l in events) <= "0:00:05.00"
+    assert any("\\kf" in l and "\\kf0}" not in l for l in events)
+
+
+def test_enlarged_line_applies_advance_once(tmp_path):
+    h = _project(tmp_path)
+    st = h.project.karaoke
+    st.layout.position = "center"
+    st.layout.current_scale = 130
+    st.timing.advance_ms = 300
+    text, _ = S.karaoke_ass(h)
+    enlarged = [l for l in _main_events_for(text, "君") if "\\fscx130" in l]
+    assert enlarged
+    assert min(l.split(",")[1] for l in enlarged) == "0:00:04.70"
+    assert max(l.split(",")[2] for l in enlarged) == "0:00:05.10"
+
+
 def _pos_y(line: str) -> float:
     m = re.search(r"\\(?:pos|move)\([\d.]+,([\d.]+)", line)
     return float(m.group(1)) if m else -1.0
@@ -384,24 +444,33 @@ def test_the_line_being_sung_is_drawn_larger(tmp_path):
     h.save()
     text, _ = S.karaoke_ass(h)
     assert "fscx" not in text
+
+
+def _split_background(h, tmp_path):
+    cover = tmp_path / "split-cover.jpg"
+    Image.new("RGB", (100, 100), "blue").save(cover)
+    S.set_background(h, cover, cover="split", side="left")
+
+
 def test_center_scrolling_split_keeps_lyrics_off_the_cover_panel(tmp_path):
     h = _project(tmp_path)
     st = h.project.karaoke
     st.layout.position = "center"
     st.layout.center_scroll = "prompter"
+    st.layout.prompter_neighbors = False
     st.background.mode = "split"  # no explicit background: the style itself renders the cover panel
     st.background.side = "left"
+    _split_background(h, tmp_path)
     h.save()
     text, warnings = S.karaoke_ass(h)
     assert not warnings
     # the cover panel takes the left 36%; the lyric column centres on the remaining 64%, not the frame
     panel = round(1920 * 0.36)
     center_x = panel + (1920 - panel) / 2
-    read_y = 0.46 * 1080
     pinned = [l for l in text.splitlines()
-              if l.startswith("Dialogue") and ",KMain," in l and f"\\pos({center_x:.1f},{read_y:.1f})" in l]
-    assert pinned  # the sung line sits on the reading line, off the cover panel
-    assert not any(f"\\pos(960.0,{read_y:.1f})" in l for l in text.splitlines()
+              if l.startswith("Dialogue") and ",KMain," in l and f"\\pos({center_x:.1f}," in l]
+    assert pinned  # the lyric column is centred off the cover panel
+    assert not any("\\pos(960.0," in l for l in text.splitlines()
                    if l.startswith("Dialogue") and ",KMain," in l)  # never full-width centred
 
 
@@ -413,6 +482,7 @@ def test_info_under_the_cover_panel_stays_for_the_whole_song(tmp_path):
     st.info.placement = "cover"  # under the cover panel of a split background
     st.info.fields = ["title", "artist"]
     st.background.mode = "split"  # the panel comes from the style: no explicit background
+    _split_background(h, tmp_path)
     h.project.lyrics.meta.title = "窓に舞う桜"
     h.project.lyrics.meta.artist = "歌い手"
     h.save()
@@ -428,6 +498,41 @@ def test_info_under_the_cover_panel_stays_for_the_whole_song(tmp_path):
     # under the cover panel (not in a corner), from the start of the song to its end
     assert all(f"\\pos({panel_x:.1f}," in l for l in info)
     assert [l.split(",")[1:3] for l in info] == [["0:00:00.50", "0:00:07.00"]] * 2
+
+
+def test_split_style_uses_full_frame_when_cover_is_missing_or_background_black(tmp_path, monkeypatch):
+    import kara_align.karaoke.render as render
+
+    h = _project(tmp_path)
+    st = h.project.karaoke
+    st.layout.position = "center"
+    st.layout.center_scroll = "prompter"
+    st.layout.prompter_neighbors = False
+    st.background.mode = "split"
+    h.save()
+    text, _ = S.karaoke_ass(h)
+    lo, hi = _main_x(text)
+    assert (lo + hi) / 2 == pytest.approx(960)
+
+    h.project.sources.append(SourceSnapshot(origin="netease", platform_song_id="unavailable",
+                                            text="x", fetched_meta={"cover_url": "https://p1.music.126.net/c.jpg"}))
+    monkeypatch.setattr(S, "_cover_jpeg", lambda *args: (_ for _ in ()).throw(S.ServiceError("取图失败")))
+    text, _ = S.karaoke_ass(h)
+    assert sum(_main_x(text)) / 2 == pytest.approx(960)
+
+    seen = []
+    monkeypatch.setattr(render, "preview_png", lambda text, *args, **kwargs: seen.append(text) or b"png")
+    assert S.karaoke_preview(h, 1500) == b"png"
+    assert (_main_x(seen[-1])[0] + _main_x(seen[-1])[1]) / 2 == pytest.approx(960)
+
+    _split_background(h, tmp_path)
+    h.save()
+    S.karaoke_preview(h, 1500, background="black")
+    assert (_main_x(seen[-1])[0] + _main_x(seen[-1])[1]) / 2 == pytest.approx(960)
+
+    monkeypatch.setattr(render, "burn", lambda text, *args, **kwargs: seen.append(text))
+    S.karaoke_burn(h, background="black", audio="none")
+    assert (_main_x(seen[-1])[0] + _main_x(seen[-1])[1]) / 2 == pytest.approx(960)
 
 
 def test_style_is_saved_and_validated(tmp_path):

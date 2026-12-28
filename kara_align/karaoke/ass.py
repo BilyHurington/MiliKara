@@ -1072,7 +1072,8 @@ L_FX, L_TRANS_GLOW, L_TRANS, L_GLOW, L_GLOW_SUNG, L_MAIN, L_RUBY = 0, 1, 2, 3, 4
 
 
 def build_ass(project: Project, result: AlignmentResult, style: Optional[KaraokeStyle] = None, *,
-              time_offset_ms: float = 0.0, size: Optional[tuple[int, int]] = None) -> tuple[str, list[str]]:
+              time_offset_ms: float = 0.0, size: Optional[tuple[int, int]] = None,
+              split_panel: bool = True) -> tuple[str, list[str]]:
     """Return (ASS text, warnings).  ``size``: the frame the subtitles are drawn on (PlayRes)."""
     from .effects import FX_STYLE, Syllable, ball_room, syllable_events
     from .info import (block_height, centered_block, column_lines, info_events, info_style, legend_entries,
@@ -1152,7 +1153,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     column = center and (lay.center_scroll == "flow" or stepped)
     # a "split" background puts the cover panel on one side; the lyrics run on the other (see cover.py)
     cover_side = None
-    if center:
+    if center and split_panel:
         from .cover import split_side
 
         cover_side = split_side(project, style)
@@ -1167,7 +1168,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     avail = col_w - 2 * margin_h
     # where the song-info card goes when it travels with the lyrics (centre layout): under the cover
     # panel of a split background, or inside the scrolling column — (x centre, width, top, bottom)
-    info_place = placement_of(project, style) if center else "corner"
+    info_place = placement_of(project, style, split_panel=split_panel) if center else "corner"
     card_slot: Optional[tuple[float, float, float, float]] = None
     if center and info_place in ("column", "cover"):
         if info_place == "cover" and cover_side is not None:
@@ -1362,14 +1363,20 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
         # not just while it is the active row — the stacked-window schedule does not apply.
         if lay.center_scroll == "prompter" and not stepped:
             # a teleprompter pins one line on the reading line at a time: a line appears lead_in_ms
-            # before it is sung (never while the line before is still up) and stays hold_ms after it,
-            # so two lines are never pinned on the reading line together
+            # before it is sung and stays up to hold_ms after it.  Overlapping singing
+            # intervals can briefly share the reading line so neither loses its start.
             lead = max(0, tm.lead_in_ms)
             hold = max(0, tm.hold_ms)
             least = min_hold_ms(style)
             for i, ll in enumerate(laid):
-                ll.show_from = max(0, ll.start - lead) if i == 0 else max(ll.start - lead, laid[i - 1].show_to)
+                previous_end = laid[i - 1].show_to if i else 0
+                # A long hold must never hide the next line's first sung syllable.  When
+                # singing overlaps, both lines may briefly share the reading line.
+                ll.show_from = min(ll.start, max(0, ll.start - lead, previous_end))
+                next_start = laid[i + 1].start if i + 1 < len(laid) else None
                 ll.show_to = ll.end + max(hold, least)
+                if next_start is not None:
+                    ll.show_to = min(ll.show_to, max(ll.end, next_start))
             _prompter_card()  # the card owns the reading line before the first lyric
         else:
             below = (H - read_y) / pitch + 1.0  # rows still below the reading line (off the bottom)
@@ -1721,8 +1728,8 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
         else:
             # the larger copy is laid out again rather than scaled at run time: its sweep and its singer
             # colours are drawn from that layout, so a merely scaled copy would put them in the wrong place
-            cur_from = ll.start + time_offset_ms
-            cur_to = ll.end + time_offset_ms
+            cur_from = ll.start
+            cur_to = ll.end
             for t_from, t_to in spans:
                 a, b = max(t_from, cur_from), min(t_to, cur_to)
                 if b <= a:  # nothing of this line is being sung here
@@ -2020,7 +2027,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     # the title card: in its corner at the top, narrowed (wrapped) to keep clear of what else is drawn;
     # the same card again at the end of the song (skipped in centre mode, where it is in the column)
     events += info_events(project, style, W, H, k, family, audio_offset_ms, boxes=boxes, warnings=warnings,
-                          end_ms=song_end, repeat_at=repeat_at)
+                          end_ms=song_end, repeat_at=repeat_at, split_panel=split_panel)
     if tagger.missing:
         warnings.append(f"字幕样式里有 {len(tagger.missing)} 张图片在这台电脑上找不到（样式可能来自别处），已略过")
     # who each colour is: right after the title card (with it: in the column, or under the cover panel)

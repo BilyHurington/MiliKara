@@ -139,7 +139,7 @@ def wrap_text(text: str, width, max_w: float) -> list[str]:
     return rows or [""]
 
 
-def placement_of(project: Project, style: KaraokeStyle) -> str:
+def placement_of(project: Project, style: KaraokeStyle, *, split_panel: bool = True) -> str:
     """Where the song-info card is drawn: "corner", "column" (with the lyrics) or "cover" (under the
     cover panel of a split background).  "auto" — the default — picks what the frame offers: the panel
     when there is one, else the scrolling column in the centre layout, else a corner.  A pick that
@@ -150,7 +150,7 @@ def placement_of(project: Project, style: KaraokeStyle) -> str:
     if pick == "corner":
         return "corner"
     centre = style.layout.position == "center"
-    front = centre and split_side(project, style) is not None  # only the centre layout has the panel
+    front = centre and split_panel and split_side(project, style) is not None
     if pick == "cover":
         return "cover" if front else "corner"
     if pick == "column":
@@ -185,7 +185,7 @@ def info_events(project: Project, style: KaraokeStyle, W: int, H: int, k: float,
                 time_offset_ms: float, *,
                 boxes: Sequence[tuple[float, float, float, float, float, float]] = (),
                 warnings: Optional[list[str]] = None, end_ms: Optional[float] = None,
-                repeat_at: Sequence[tuple[float, float]] = ()) -> list[str]:
+                repeat_at: Sequence[tuple[float, float]] = (), split_panel: bool = True) -> list[str]:
     """Dialogue lines of the card (style ``KInfo``) in its corner at the top, for its whole
     duration: when a translation or lyric (``boxes``: (from, to, x0, y0, x1, y1) of what else is
     drawn) would be where the card is, the card gets narrower (its lines wrap) so it ends before it.
@@ -195,7 +195,7 @@ def info_events(project: Project, style: KaraokeStyle, W: int, H: int, k: float,
     lines = info_lines(project, style)
     if not info.enabled or not lines:
         return []
-    if placement_of(project, style) != "corner":
+    if placement_of(project, style, split_panel=split_panel) != "corner":
         return []  # drawn with the lyrics by build_ass (in the column, or under the cover panel)
     # a title / album with characters the lyric font lacks: a font with all of them (Windows: libass would
     # fill them in from a font of its own, at another size)
