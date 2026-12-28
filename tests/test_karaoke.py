@@ -661,6 +661,26 @@ def test_preview_and_burn(tmp_path):
     assert '"video"' in info.stdout and '"audio"' in info.stdout and '"width": 1920' in info.stdout
 
 
+@needs_ffmpeg
+def test_sound_preview_clip_is_bounded_and_seekable(tmp_path):
+    import json
+    import subprocess
+
+    h = _project(tmp_path)
+    clip = S.karaoke_preview_clip(h, 1500, background="black")
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(clip)
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                            "stream=codec_type,width:format=duration", "-of", "json", str(path)],
+                           check=True, capture_output=True, text=True)
+    info = json.loads(probe.stdout)
+    assert {s["codec_type"] for s in info["streams"]} == {"audio", "video"}
+    assert max(s.get("width", 0) for s in info["streams"]) <= 960
+    assert 4.8 <= float(info["format"]["duration"]) <= 5.1
+    with pytest.raises(S.ServiceError):
+        S.karaoke_preview_clip(h, float("nan"))
+
+
 def test_burn_decodes_av3a_original_audio_for_ffmpeg(tmp_path, monkeypatch):
     from kara_align.audio import io as audio_io
     from kara_align.karaoke import render

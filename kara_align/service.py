@@ -1929,6 +1929,59 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
                            background_offset_s=bg_offset, background_stretch=bg_stretch)
 
 
+def karaoke_preview_clip(h: ProjectHandle, t_ms: int, style: Optional[dict] = None,
+                         background: str = "auto", background_offset_s: Optional[float] = None,
+                         background_stretch: Optional[float] = None) -> bytes:
+    """Render at most five seconds around the requested song time, without an export."""
+    import math
+
+    if isinstance(t_ms, bool) or not isinstance(t_ms, (int, float)) or not math.isfinite(t_ms):
+        raise ServiceError("t_ms 必须是毫秒数")
+    if style is not None and not isinstance(style, dict):
+        raise ServiceError("字幕样式必须是对象")
+    if background not in ("auto", "black"):
+        raise ServiceError("background 只能是 auto 或 black")
+    bg_offset = resolve_background_offset(background_offset_s, False)
+    bg_stretch = resolve_background_stretch(background_stretch)
+    ensure_upright_video(h)
+    from .karaoke.ass import build_ass, resolution
+    from .karaoke.render import even_size, frame_size, preview_clip
+
+    result, karaoke_style = _karaoke_inputs(h, style)
+    original = h.project.asset("original")
+    if original is None:
+        raise ServiceError("请先上传原曲")
+    start_ms = max(0, min(int(t_ms) - 1500, max(0, original.duration_ms - 500)))
+    duration_ms = min(5000, original.duration_ms - start_ms)
+    if duration_ms < 100:
+        raise ServiceError("原曲太短，无法生成动态预览")
+    bg = _background_file(h) if background == "auto" else None
+    video = _video_file(h) if background == "auto" and bg is None else None
+    offset_s = h.project.video.audio_offset_s if video else 0.0
+    size = even_size(frame_size(video, resolution(h.project)) if video else resolution(h.project))
+    with tempfile.TemporaryDirectory() as td:
+        burn_bg = (bg[1], bg[0].kind, bg[0].duration_ms) if bg else None
+        if burn_bg is None and video is None and background == "auto":
+            cover = _cover_jpeg_file(h, karaoke_style.background, Path(td))
+            if cover is not None:
+                burn_bg = (cover, "image", None)
+        split = bg[0].cover == "split" if bg else bool(burn_bg and karaoke_style.background.mode == "split")
+        ass, _ = build_ass(h.project, result, karaoke_style, size=size, split_panel=split)
+        if karaoke_style.pitch.enabled:
+            from .karaoke.pitch import append_pitch_overlay
+
+            analysis = _karaoke_pitch(h)
+            ass = append_pitch_overlay(ass, analysis.times_ms, analysis.frequencies_hz, size=size,
+                                       duration_ms=original.duration_ms, source_label=analysis.source_label,
+                                       style=karaoke_style.pitch)
+        return preview_clip(ass, start_ms, duration_ms, size, asset_path(h, original), video=video,
+                            audio_offset_s=offset_s,
+                            video_duration_ms=h.project.video.duration_ms if video and h.project.video else None,
+                            background=burn_bg,
+                            background_offset_s=bg_offset if bg and bg[0].kind == "video" else 0.0,
+                            background_stretch=bg_stretch if bg and bg[0].kind == "video" else 1.0)
+
+
 def karaoke_suggest_background_offset(h: ProjectHandle) -> dict:
     """Align the background video's first audible sound with the original audio's."""
     from .audio.analysis import first_audible_ms

@@ -1678,6 +1678,20 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             raise HTTPException(400, str(e)) from e
         return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/projects/{pid}/karaoke/preview-clip")
+    def karaoke_preview_clip(pid: str, body: dict):
+        from ..karaoke.render import RenderError
+
+        try:
+            mp4 = S.karaoke_preview_clip(handle(pid), (body or {}).get("t_ms", 0),
+                                         (body or {}).get("style"),
+                                         background=(body or {}).get("background", "auto"),
+                                         background_offset_s=(body or {}).get("background_offset_s"),
+                                         background_stretch=(body or {}).get("background_stretch"))
+        except (RenderError, S.ServiceError) as e:
+            raise HTTPException(400, str(e)) from e
+        return Response(mp4, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
     @app.post("/api/projects/{pid}/karaoke/background-sync/suggest")
     def karaoke_background_sync(pid: str):
         """How the background video's tempo sits against the song (``stretch`` + ``offset_s``)."""

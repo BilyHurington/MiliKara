@@ -225,6 +225,72 @@ def preview_png(ass_text: str, t_ms: int, size: tuple[int, int], video: Optional
         return out.read_bytes()
 
 
+def preview_clip(ass_text: str, start_ms: int, duration_ms: int, size: tuple[int, int],
+                 audio: Path, *, video: Optional[Path] = None, audio_offset_s: float = 0.0,
+                 video_duration_ms: Optional[int] = None,
+                 background: Optional[tuple[Path, str, Optional[int]]] = None,
+                 background_offset_s: float = 0.0, background_stretch: float = 1.0) -> bytes:
+    """A bounded, seekable MP4 on the song timeline, using the burn's ASS and picture rules."""
+    from .background import cover_filter
+
+    start = start_ms / 1000.0
+    dur = duration_ms / 1000.0
+    w0, h0 = even_size(size)
+    factor = min(1.0, 960 / max(w0, h0))
+    w, h = even_size((round(w0 * factor), round(h0 * factor)))
+    with tempfile.TemporaryDirectory() as td:
+        Path(td, "k.ass").write_text(ass_text, encoding="utf-8")
+        out = Path(td, "preview.mp4")
+        cmd = [ffmpeg_path(), "-v", "error", "-nostdin", "-y"]
+        if background is not None and background[1] == "image":
+            cmd += ["-loop", "1", "-framerate", "24", "-i", str(background[0])]
+            vf = cover_filter(w, h)
+        elif background is not None or video is not None:
+            if background is not None:
+                path, _, bg_duration_ms = background
+                source_at = start / background_stretch + background_offset_s
+                rate = background_stretch
+                remaining = (bg_duration_ms or 0) / 1000.0
+                if remaining and source_at >= remaining:
+                    path = None
+                vf = cover_filter(w, h)
+            else:
+                path = video
+                source_at = start + audio_offset_s
+                rate = 1.0
+                vf = f"scale={w}:{h},setsar=1"
+                if video_duration_ms and source_at >= video_duration_ms / 1000.0:
+                    path = None
+            if path is not None:
+                cmd += ["-ss", f"{max(0, source_at):.6f}", "-i", str(path)]
+                # Source time zero may occur after the song window begins.
+                pad = max(0.0, -source_at * rate)
+                vf += f",setpts=(PTS-STARTPTS)*{rate:.6f},tpad=start_mode=add:start_duration={pad:.6f}:stop_mode=add:stop_duration={dur:.6f}:color=black"
+            else:
+                cmd += ["-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=24"]
+                vf = "setsar=1"
+        else:
+            cmd += ["-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=24"]
+            vf = "setsar=1"
+        # A source video or background has no authority over the soundtrack: use the
+        # project's original song so seeking and subtitle time share one clock.
+        cmd += ["-ss", f"{start:.6f}", "-i", str(audio)]
+        vf += f",fps=24,trim=duration={dur:.6f},settb=1/1000,setpts=PTS-STARTPTS+{start:.3f}/TB,{_subtitles_filter('k.ass')}"
+        cmd += ["-filter:v", vf, "-map", "0:v:0", "-map", "1:a:0", "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "25", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
+        try:
+            result = subprocess.run(cmd, cwd=td, capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace", timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise RenderError(f"动态预览渲染失败：{e}") from e
+        if result.returncode or not out.exists():
+            raise RenderError(f"动态预览渲染失败：{result.stderr.strip()[-300:]}")
+        if out.stat().st_size > 20 * 1024 * 1024:
+            raise RenderError("动态预览片段过大，请缩短时间")
+        return out.read_bytes()
+
+
 def burn(ass_text: str, out_path: Path, size: tuple[int, int], duration_ms: int, *,
          video: Optional[Path] = None, audio: Optional[Path] = None, audio_offset_s: float = 0.0,
          use_video_audio: bool = False, quality: str = "standard", cancel=None,

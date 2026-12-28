@@ -312,6 +312,12 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [timeDraft, setTimeDraft] = useState<string | null>(null);
+  const [clipUrl, setClipUrl] = useState<string | null>(null);
+  const [clipBusy, setClipBusy] = useState(false);
+  const [clipError, setClipError] = useState<string | null>(null);
+  const [clipSpeed, setClipSpeed] = useState('1');
+  const clipRef = useRef<HTMLVideoElement>(null);
+  const clipAbort = useRef<AbortController | null>(null);
 
   const line = lines[Math.min(lineIdx, Math.max(0, lines.length - 1))];
   const plan = useMemo(() => countdownPlan(lines, style.countdown), [lines, style.countdown]);
@@ -322,6 +328,39 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
   const w = pic.width;
   const h = pic.height;
   const picKey = JSON.stringify(pic);
+
+  useEffect(() => {
+    clipAbort.current?.abort();
+    setClipBusy(false);
+    setClipUrl((old) => { if (old) URL.revokeObjectURL(old); return null; });
+    setClipError(null);
+    return () => { clipAbort.current?.abort(); };
+  }, [lookKey, t, bg, refreshKey, picKey, backgroundOffsetS, backgroundStretch]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => { if (clipUrl) URL.revokeObjectURL(clipUrl); }, [clipUrl]);
+
+  const makeClip = async () => {
+    if (backgroundOffsetS === null || backgroundStretch === null) return;
+    clipAbort.current?.abort();
+    const controller = new AbortController();
+    clipAbort.current = controller;
+    setClipBusy(true);
+    setClipError(null);
+    try {
+      const res = await fetch(ppath('/karaoke/preview-clip'), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+        body: JSON.stringify({ style, t_ms: t, background: bg,
+          background_offset_s: backgroundOffsetS, background_stretch: backgroundStretch }),
+      });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? `HTTP ${res.status}`);
+      const objectUrl = URL.createObjectURL(await res.blob());
+      if (controller.signal.aborted) { URL.revokeObjectURL(objectUrl); return; }
+      setClipUrl(objectUrl);
+    } catch (e: any) {
+      if (!controller.signal.aborted) setClipError(e.message);
+    } finally {
+      if (clipAbort.current === controller) setClipBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (backgroundOffsetS === null) {
@@ -369,6 +408,7 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
   };
   const listen = () => {
     if (!line) return;
+    clipRef.current?.pause();
     revealOnWaveform(line.start, line.end);
     player.playRange(line.start, line.end, { loop: true, padMs: 400 });
   };
@@ -383,7 +423,9 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
         ) : undefined} />
       <CardBody className="space-y-4">
         <div className="relative overflow-hidden rounded-xl bg-black ring-1 ring-line" style={{ aspectRatio: `${w} / ${h}` }}>
-          {url && <img src={url} alt={`${fmtMs(t)} 的字幕预览`} className="absolute inset-0 size-full object-contain" />}
+          {clipUrl ? <video ref={clipRef} src={clipUrl} controls loop playsInline aria-label="有声动态字幕预览" onPlay={() => player.pause()}
+            className="absolute inset-0 size-full object-contain" onLoadedMetadata={(e) => { e.currentTarget.playbackRate = Number(clipSpeed); }} />
+            : url && <img src={url} alt={`${fmtMs(t)} 的字幕预览`} className="absolute inset-0 size-full object-contain" />}
           {loading && (
             <div className="absolute top-3 right-3 flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-xs text-white/80">
               <Loader2 className="size-3.5 animate-spin" />渲染中
@@ -391,6 +433,15 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
           )}
           {error && <div className="absolute inset-x-3 bottom-3 rounded-lg bg-danger/90 px-3 py-2 text-xs text-white">{error}</div>}
           <div className="absolute bottom-3 left-3 rounded-md bg-black/60 px-2 py-0.5 font-mono text-xs text-white/85">{fmtMs(t)}</div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" loading={clipBusy} disabled={backgroundOffsetS === null || backgroundStretch === null}
+            onClick={() => void makeClip()}>生成有声动态预览（原曲 · 最多 5 秒）</Button>
+          {clipUrl && <Select aria-label="动态预览速度" value={clipSpeed} onChange={(e) => {
+            setClipSpeed(e.target.value); if (clipRef.current) clipRef.current.playbackRate = Number(e.target.value);
+          }}><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option></Select>}
+          {clipError && <span role="alert" className="text-xs text-danger">{clipError}</span>}
         </div>
 
         {lines.length > 0 && (
