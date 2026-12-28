@@ -245,3 +245,34 @@ def test_keep_vocal_and_mix_at_stem_rate(tmp_path, monkeypatch, orig_sr, stem_sr
     mixed, sr = load_audio(target)
     assert sr == stem_sr and mixed.shape[1] == 4 * sr
     assert np.argmax(abs(np.fft.rfft(mixed[0, sr:2 * sr]))) == 440
+
+
+def test_shared_instrumental_is_versioned_by_original_for_playback_and_peaks(tmp_path, monkeypatch):
+    from kara_align import service as S
+    from kara_align.models import Line, LyricsDoc
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    sr = 16000
+    t = np.arange(sr * 4) / sr
+    bed = write_wav(tmp_path / "bed.wav", .1 * np.sin(2 * np.pi * 110 * t), sr)
+    versions = {}
+    for i, freq in enumerate([440, 880, 440]):
+        h = S.create_dir(tmp_path / str(i), "t", "lrc")
+        song = write_wav(tmp_path / "song.wav", .1 * np.sin(2 * np.pi * freq * t), sr)
+        S.add_audio(h, song, "original")
+        inst = S.add_audio(h, bed, "instrumental")
+        h.project.lyrics = LyricsDoc(lines=[Line(text="a", imported_start_ms=1000, imported_end_ms=3000, keep_vocal=True)])
+        h.save()
+        wave = S.peaks(h, inst, 1000)
+        version = S.project_view(h)["view"]["audio"]["instrumental"]["keep_vocal_hash"]
+        path = S.export_audio_wav(h, inst)
+        audio, _ = load_audio(path)
+        assert np.argmax(abs(np.fft.rfft(audio[0, sr:2 * sr]))) == freq
+        expected = audio[0].reshape(-1, 16).max(axis=1)
+        np.testing.assert_allclose(wave["maxs"], expected, atol=1e-4)
+        if freq in versions:
+            assert versions[freq] == (version, path)
+        versions[freq] = version, path
+        h.project.lyrics.lines[0].keep_vocal = False
+        assert S.peaks(h, inst, 1000)["maxs"] != wave["maxs"]
+    assert all(a != b for a, b in zip(versions[440], versions[880]))

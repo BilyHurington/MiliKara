@@ -355,7 +355,7 @@ def project_view(h: ProjectHandle) -> dict:
         stems_ok = stems_current(p)
         # the 不参与分离 version: changes when the marks or their line times change, so the player
         # knows to reload the instrumental (whose playback keeps those vocals)
-        keep_hash = stable_hash([KEEP_VOCAL_RENDER_VERSION, keep_vocal_ranges(h)]) if any(ln.keep_vocal for ln in p.lyrics.lines) else ""
+        keep_hash = _keep_render(h)[2]
         # a stem separated from a replaced original is listed but not usable
         # only the stem in use per role: earlier separations stay in project.audio (the
         # 注音与分离 page lists and switches them) but are never played or exported
@@ -2130,7 +2130,16 @@ def _trim_gaps_by_vocals(h: ProjectHandle, gaps: list[tuple[float, float]]) -> t
 KEEP_VOCAL_FALLBACK_MS = 4000
 # bump when the keep-vocal rendering (splicing / level matching) changes: the view's version and
 # the cached WAV both change, so the player reloads instead of serving an old mix
-KEEP_VOCAL_RENDER_VERSION = "lv3"
+KEEP_VOCAL_RENDER_VERSION = "lv4"
+
+
+def _keep_render(h: ProjectHandle) -> tuple[Optional[AudioAsset], list[tuple[float, float]], str]:
+    """Snapshot every input besides the stem itself for playback and waveform caches."""
+    with h.lock:
+        orig = h.project.asset("original")
+        ranges = keep_vocal_ranges(h)
+        version = stable_hash([KEEP_VOCAL_RENDER_VERSION, orig.sha256, ranges], n=32) if orig and ranges else ""
+        return orig, ranges, version
 
 
 def keep_vocal_ranges(h: ProjectHandle) -> list[tuple[float, float]]:
@@ -2545,18 +2554,19 @@ def playback_wav(h: ProjectHandle, asset: AudioAsset) -> Path:
 
 
 def export_audio_wav(h: ProjectHandle, asset: AudioAsset) -> Path:
-    """The WAV used for playback and the Export page download: the plain decoded stem, except the
-    instrumental, which also keeps the original sound over the lines marked 不参与分离 (cached by
-    the stem's hash and those ranges, so repeated playback does not re-splice)."""
-    if asset.role != "instrumental":
-        return playback_wav(h, asset)
-    ranges = keep_vocal_ranges(h)
-    orig = h.project.asset("original")
-    if not ranges or orig is None:
-        return playback_wav(h, asset)
+    """Return the same rendered WAV for the player and the Export page."""
+    if asset.role == "instrumental":
+        orig, ranges, version = _keep_render(h)
+        if orig and version:
+            return _render_kept_wav(h, asset, orig, ranges, version)
+    return playback_wav(h, asset)
+
+
+def _render_kept_wav(h: ProjectHandle, asset: AudioAsset, orig: AudioAsset,
+                     ranges: list[tuple[float, float]], version: str) -> Path:
     from .audio.splice import splice_instrumental
 
-    out = _cache_file("keep-vocal", asset, f"-{KEEP_VOCAL_RENDER_VERSION}-{stable_hash(ranges)}.wav")
+    out = _cache_file("keep-vocal", asset, f"-{version}.wav")
     if not out.exists():
         tmp = out.with_name(f".{out.stem}.{new_id()}.tmp.wav")
         try:
@@ -2573,7 +2583,9 @@ def peaks(h: ProjectHandle, asset: AudioAsset, per_second: int = 200) -> dict:
     from .audio.io import load_audio
 
     per_second = max(10, min(int(per_second), 2000))
-    cache = _cache_file("peaks", asset, f"-{per_second}.npz")
+    orig, ranges, version = _keep_render(h) if asset.role == "instrumental" else (None, [], "")
+    suffix = f"-{version}" if version else ""
+    cache = _cache_file("peaks", asset, f"-{per_second}{suffix}.npz")
     got = None
     if cache.exists():
         try:
@@ -2582,7 +2594,8 @@ def peaks(h: ProjectHandle, asset: AudioAsset, per_second: int = 200) -> dict:
         except Exception:  # a damaged cache file (e.g. cut off): made again below
             got = None
     if got is None:
-        data, sr = load_audio(asset_path(h, asset), mono=True)
+        path = _render_kept_wav(h, asset, orig, ranges, version) if orig and version else asset_path(h, asset)
+        data, sr = load_audio(path, mono=True)
         spp = max(1, int(round(sr / per_second)))
         mins, maxs = waveform_peaks(data[0], sr, spp)
         # written aside and moved into place: a reader never sees half a file

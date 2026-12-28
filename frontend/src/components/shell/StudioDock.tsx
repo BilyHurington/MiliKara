@@ -308,6 +308,7 @@ function WaveArea() {
   const assetId = useApp((s) => {
     return s.pv?.view.audio[waveRole]?.asset_id ?? s.pv?.view.audio.original?.asset_id ?? null;
   });
+  const waveVersion = useApp((s) => s.pv?.view.audio[waveRole]?.keep_vocal_hash);
   const lastPid = useRef<string | null>(null);
   const [getOverlays] = useState(makeOverlays);
   const [scroll, setScroll] = useState({ start: 0, size: 1 });
@@ -368,7 +369,7 @@ function WaveArea() {
     const newProject = lastPid.current !== pid;
     lastPid.current = pid;
     let cancelled = false;
-    api.get<Peaks>(`/api/projects/${pid}/audio/${assetId}/peaks?per_second=200`)
+    api.get<Peaks>(`/api/projects/${pid}/audio/${assetId}/peaks?per_second=200${waveVersion ? `&v=${waveVersion}` : ''}`)
       .then((pk) => {
         if (cancelled) return;
         if (newProject) wf.durationMs = 0;
@@ -376,7 +377,7 @@ function WaveArea() {
       })
       .catch((e) => toast('error', '加载波形失败', e.message));
     return () => { cancelled = true; };
-  }, [pid, assetId]);
+  }, [pid, assetId, waveVersion]);
 
   const zoom = useMemo(() => ({
     in: () => waveformRef.current?.zoom(1 / 1.5),
