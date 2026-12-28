@@ -310,7 +310,7 @@ def build_chunks(line: Line, times: dict[str, tuple[Optional[int], Optional[int]
             return True
         if "kanji" in targets and has_kanji(surface):
             return True
-        if "digit" in targets and any(c.isdigit() for c in surface):
+        if "digit" in targets and any(c.isdigit() or c in "%％" for c in surface):
             return True
         if "latin" in targets and has_latin(surface):
             return True
