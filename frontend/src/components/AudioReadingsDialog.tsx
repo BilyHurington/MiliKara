@@ -326,7 +326,7 @@ export function AudioReadingsDialog({
     setApplying(andReexport ? 'reexport' : 'apply');
     try {
       const lineIds = [...selected];
-      const pv = await api.post<ProjectView & { summary?: { applied?: string[] } }>(
+      const pv = await api.post<ProjectView & { summary?: { applied?: string[]; conflicts?: string[] } }>(
         `/api/projects/${projectId}/readings/audio/apply`,
         {
           report_id: output.report_id,
@@ -336,10 +336,14 @@ export function AudioReadingsDialog({
       );
       onApplied?.(pv);
       const count = pv.summary?.applied?.length ?? lineIds.length;
-      if (andReexport && taskId) {
+      const conflictCount = pv.summary?.conflicts?.length ?? 0;
+      if (conflictCount) {
+        toast('error', `${conflictCount} 行与听音预览冲突`, '这些行已被修改或跳过，未覆盖；请重新听音识别');
+      }
+      if (andReexport && taskId && count > 0) {
         await reexportTask(taskId, count);
         toast('ok', `已应用 ${count} 行读音`, '任务已重新加入队列，将自动对齐并导出视频');
-      } else {
+      } else if (!conflictCount || count > 0) {
         toast('ok', '听音读音已应用', `已更新 ${count} 行`);
       }
       onClose();

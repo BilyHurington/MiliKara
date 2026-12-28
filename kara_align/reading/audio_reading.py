@@ -455,7 +455,9 @@ def analyze_audio_readings(
         try:
             from ..align.backends import get_backend
 
-            ctc_backend = ctc_backend or get_backend(snap.config)
+            # Reading recognition scores Japanese morae even when the project's
+            # alignment backend is a multilingual model.
+            ctc_backend = ctc_backend or get_backend(snap.config.model_copy(update={"backend": "mms-ja", "model_id": None, "model_revision": None}))
             ctc_info = ctc_backend.info()
             ctc_profile = get_profile(ctc_info.profile)
             cache = EmissionCache(store.cache_dir("emissions"))
@@ -797,18 +799,24 @@ def analyze_audio_readings(
         }
 
     prog(0.95, "校验补丁")
-    snap_id = reading_ai.snapshot_id_for(h.project.lyrics, [ln["id"] for ln in patch_lines])
+    snap_id = reading_ai.snapshot_id_for(snap.lyrics, [ln["id"] for ln in patch_lines])
     patch_obj = {
         "format": FMT_READING_PATCH,
         "version": reading_ai.PATCH_VERSION,
         "snapshot": snap_id,
         "lines": patch_lines,
     }
-    report = reading_ai.validate_patch(h.project.lyrics, patch_obj, ())
+    report = reading_ai.validate_patch(snap.lyrics, patch_obj, ())
     check_cancel()
     report_id = new_id("aud")
     with h.lock:
-        h.previews[report_id] = (report, None)
+        h.previews[report_id] = (report, {
+            "audio_role": role,
+            "audio_asset_id": asset.id,
+            "original_asset_id": original.id,
+            "line_fingerprints": {ln.id: reading_ai.audio_line_fingerprint(ln) for ln in snap.lyrics.lines
+                                  if ln.id in {item["id"] for item in patch_lines}},
+        })
 
     prog(1.0, "完成")
     return {

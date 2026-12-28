@@ -1124,20 +1124,33 @@ def apply_audio_readings(
     segment_overrides: Optional[dict[str, dict[str, str]]] = None,
 ) -> dict:
     """Apply an audio-reading report (``reading_source="asr"``), with optional inline user overrides."""
-    from .reading.ai import apply_patch
+    from .reading.ai import apply_patch, audio_line_fingerprint
     from .reading.japanese import is_kana_text, keeps_katakana, split_morae, to_hiragana
     from .reading.prepare import set_segment_reading as _set_seg
 
-    item = h.previews.get(report_id)
-    if item is None:
-        raise ServiceError("听音注音报告已失效，请重新运行听音识别")
-    report, _rt_id = item
     overrides = segment_overrides or {}
     with h.lock:
+        item = h.previews.get(report_id)
+        if item is None:
+            raise ServiceError("听音注音报告已失效，请重新运行听音识别")
+        report, context = item
+        if not isinstance(context, dict) or "line_fingerprints" not in context:
+            raise ServiceError("听音注音报告缺少歌词快照，请重新运行听音识别")
+        current_asset = h.project.asset(context["audio_role"])
+        original_asset = h.project.asset("original")
+        if (current_asset is None or current_asset.id != context["audio_asset_id"]
+                or original_asset is None or original_asset.id != context["original_asset_id"]):
+            raise ServiceError("听音注音使用的音轨已切换，请重新运行听音识别")
+        lines = {ln.id: ln for ln in h.project.lyrics.lines}
+        wanted = set(line_ids) if line_ids is not None else set(context["line_fingerprints"])
+        applicable = {lr.line_id for lr in report.lines if lr.status == "ok"}
+        conflicts = sorted(lid for lid in wanted if lid not in applicable or lid not in lines
+                           or audio_line_fingerprint(lines[lid]) != context["line_fingerprints"].get(lid))
+        valid_ids = wanted - set(conflicts)
         new_doc, summary = apply_patch(
             h.project.lyrics,
             report,
-            include_line_ids=line_ids,
+            include_line_ids=list(valid_ids),
             reading_source="asr",
         )
         # Apply any inline reading edits made in the preview dialog
@@ -1145,9 +1158,8 @@ def apply_audio_readings(
             lines_by_id = {ln.id: ln for ln in new_doc.lines}
             applied_set = set(summary.get("applied", []))
             unchanged_set = set(summary.get("unchanged", []))
-            allowed = set(line_ids) if line_ids is not None else None
             for lid, seg_map in overrides.items():
-                if allowed is not None and lid not in allowed:
+                if lid not in valid_ids:
                     continue
                 ln = lines_by_id.get(lid)
                 if ln is None or not isinstance(seg_map, dict):
@@ -1160,6 +1172,8 @@ def apply_audio_readings(
                     if not (0 <= sidx < len(ln.segments)):
                         continue
                     seg = ln.segments[sidx]
+                    if seg.confirmed or seg.reading_source == "manual":
+                        continue
                     val = (raw_reading or "").strip()
                     if not val:
                         continue
@@ -1182,6 +1196,7 @@ def apply_audio_readings(
                 "unchanged": [x for x in unchanged_set if x not in applied_set],
             }
         h.project.lyrics = new_doc
+        summary["conflicts"] = conflicts
         refresh_staleness(h.project)
         h.previews.pop(report_id, None)
         h.save()

@@ -254,6 +254,79 @@ def test_apply_audio_readings_with_inline_override(tmp_path):
     assert seg_after.confirmed is True
 
 
+@pytest.mark.parametrize("change", ["text", "resegment", "manual", "confirmed", "deleted"])
+def test_audio_preview_rejects_changed_line_and_inline_override(tmp_path, change):
+    h = S.create_dir(tmp_path / "proj", "song", mode="lrc")
+    S.add_media(h, _write_wav(tmp_path / "song.wav", 3.0), "original", filename="song.wav")
+    pv = S.parse_lyrics(h, "[00:00.50]この運命を\n", mode="lrc")
+    S.apply_lyrics(h, pv["preview_id"])
+    S.calibration_op(h, "confirm-zero")
+    out = analyze_audio_readings(h, preset="kana-whisper", transcribe_fn=lambda _a: "このさだめを",
+                                 backend=ScriptedBackend([("konosadameo", 500, 1900)]))
+    ln = h.project.lyrics.sung_lines()[0]
+    lid = ln.id
+    idx = next(i for i, s in enumerate(ln.segments) if s.surface == "運命")
+    if change == "text":
+        ln.text = "この明日を"
+    elif change == "resegment":
+        ln.segments[idx].id = "new-segment"
+    elif change == "manual":
+        S.set_segment_reading(h, lid, ln.segments[idx].id, "うんめい")
+    elif change == "confirmed":
+        ln.segments[idx].confirmed = True
+    else:
+        S.delete_line(h, lid)
+    summary = S.apply_audio_readings(h, out["report_id"], [lid], {lid: {str(idx): "きょう"}})
+    assert summary["conflicts"] == [lid]
+    assert lid not in summary["applied"]
+    if change != "deleted":
+        assert h.project.lyrics.lines[0].segments[idx].reading != "きょう"
+
+
+def test_audio_preview_rejects_switched_track(tmp_path):
+    h = S.create_dir(tmp_path / "proj", "song", mode="lrc")
+    S.add_media(h, _write_wav(tmp_path / "song.wav", 3.0), "original", filename="song.wav")
+    pv = S.parse_lyrics(h, "[00:00.50]この運命を\n", mode="lrc")
+    S.apply_lyrics(h, pv["preview_id"])
+    S.calibration_op(h, "confirm-zero")
+    out = analyze_audio_readings(h, preset="kana-whisper", transcribe_fn=lambda _a: "このさだめを",
+                                 backend=ScriptedBackend([("konosadameo", 500, 1900)]))
+    S.add_media(h, _write_wav(tmp_path / "replacement.wav", 3.0), "original", filename="replacement.wav")
+    with pytest.raises(S.ServiceError, match="音轨已切换"):
+        S.apply_audio_readings(h, out["report_id"])
+
+
+def test_audio_recognition_uses_start_snapshot_and_japanese_backend(tmp_path, monkeypatch):
+    from kara_align.align import backends
+
+    h = S.create_dir(tmp_path / "proj", "song", mode="lrc")
+    S.add_media(h, _write_wav(tmp_path / "song.wav", 3.0), "original", filename="song.wav")
+    pv = S.parse_lyrics(h, "[00:00.50]この運命を\n", mode="lrc")
+    S.apply_lyrics(h, pv["preview_id"])
+    S.calibration_op(h, "confirm-zero")
+    h.project.config.backend = "mms-mixed"
+    h.project.config.model_id = "custom-alignment-model"
+    line = h.project.lyrics.sung_lines()[0]
+    original_text = line.text
+    seen = []
+
+    def fake_backend(config):
+        seen.append((config.backend, config.model_id))
+        return ScriptedBackend([("konosadameo", 500, 1900)])
+
+    def transcribe(_audio):
+        line.text = "この明日を"  # edit while recognition is running
+        return "このさだめを"
+
+    monkeypatch.setattr(backends, "get_backend", fake_backend)
+    out = analyze_audio_readings(h, preset="kana-whisper", transcribe_fn=transcribe)
+    assert seen == [("mms-ja", None)]
+    assert out["report"]["lines"][0]["status"] == "ok"
+    assert out["report"]["lines"][0]["segments"][0]["surface"] in original_text
+    summary = S.apply_audio_readings(h, out["report_id"], [line.id])
+    assert summary["conflicts"] == [line.id]
+
+
 def test_normalize_asr_and_presets():
     from kara_align.settings import SimpleSettings
 
