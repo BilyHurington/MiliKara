@@ -91,7 +91,7 @@ while True:
   (`/results/{rid}/…`, `result_id=` of an export), job, task, exported file.
 - **409**: see [Conflicts](#conflicts-409).
 - **413**: text body > 5 MB, upload > 8 GB (media), project.json > 64 MB, package > 4 GB.
-- **422**: body does not match its schema, e.g. an unknown `kind` in `PATCH …/lines/{id}` (`lyric|translation|romanization|meta|blank`)
+- **422**: body does not match its schema, e.g. an unknown `kind` in `PATCH …/lines/{id}` (`lyric|harmony|translation|romanization|meta|blank`)
   or an unknown lyrics `origin` (`paste|upload|netease|qq|project|manual`).
 
 ## General

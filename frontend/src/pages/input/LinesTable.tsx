@@ -6,6 +6,7 @@ import { api } from '@/lib/api';
 import { cn, fmtMs } from '@/lib/format';
 import { isEnter, isEscape } from '@/lib/keys';
 import type { Line, ProjectView } from '@/lib/types';
+import { isSung } from '@/lib/types';
 import { player } from '@/audio/player';
 import { ppath, run, setPV, toast, useProject, useView } from '@/store/app';
 import {
@@ -43,7 +44,7 @@ export function LinesTable() {
   }, '修改失败');
 
   const counts = useMemo(() => ({
-    sung: lines.filter((l) => l.sing && l.kind === 'lyric').length,
+    sung: lines.filter(isSung).length,
     anchors: lines.filter((l) => l.anchor).length,
     keep: lines.filter((l) => l.keep_vocal).length,
   }), [lines]);
@@ -101,7 +102,7 @@ export function LinesTable() {
             <tbody>
               {lines.map((l, i) => {
                 const eff = view.effective_starts[l.id];
-                const active = l.sing && l.kind === 'lyric';
+                const active = isSung(l);
                 return (
                   <tr key={l.id} className={cn('group', selected.has(l.id) && 'bg-accent-soft/40', !active && 'text-muted')}>
                     <Td>
@@ -134,7 +135,8 @@ export function LinesTable() {
                       )}
                     </Td>
                     <Td>
-                      <Select className="h-8 text-xs" value={l.kind} onChange={(e) => patchLine(l.id, { kind: e.target.value })} aria-label="类型">
+                      <Select className="h-8 text-xs" value={l.kind} aria-label="类型"
+                        onChange={(e) => patchLine(l.id, { kind: e.target.value, ...(e.target.value === 'harmony' ? { sing: true } : {}) })}>
                         {Object.entries(KIND_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
                       </Select>
                     </Td>

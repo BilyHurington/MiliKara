@@ -14,7 +14,7 @@ export function InputPage() {
   const project = useProject()!;
   // kept (like the lyrics drafts below) while the page is left and come back to
   const [extraTracks, setExtraTracks] = useDraft<Record<string, string>>('input.extraTracks', {});
-  const ready = project.lyrics.lines.some((l) => l.kind === 'lyric') && project.audio.some((a) => a.role === 'original');
+  const ready = project.lyrics.lines.some((l) => l.kind === 'lyric' || l.kind === 'harmony') && project.audio.some((a) => a.role === 'original');
   const markers = useApp((s) => s.pv?.view.singer_markers ?? 0);
 
   return (

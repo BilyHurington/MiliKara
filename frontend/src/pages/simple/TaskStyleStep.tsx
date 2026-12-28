@@ -55,11 +55,14 @@ export function TaskStyleStep({ value: o, onChange, settings }: {
 
   const chosen = o.source === 'saved' ? saved?.find((x) => x.id === o.saved_id)?.style ?? null : null;
   const base: KaraokeStyle | null = o.source === 'template' ? theme : o.source === 'saved' ? chosen : settings.karaoke;
+  // a template keeps the settings' readings (only colours change): until its preview arrives, read
+  // the ruby from the settings so the control never claims a script the task would not use
+  const rubyBase = o.source === 'template' && !theme ? settings.karaoke : base;
   const translation = o.translation ?? base?.translation.enabled ?? false;
   const songInfo = o.song_info ?? base?.info.enabled ?? false;
-  const ruby: RubyChoice = o.ruby === 'style' ? (base && !base.ruby.enabled ? 'off' : base?.ruby.script ?? 'hiragana') : o.ruby;
-  const rubyTarget = o.ruby_target ?? base?.ruby.target ?? 'all';
-  const rubyLatin = o.ruby_targets ? o.ruby_targets.includes('latin') : (base?.ruby.targets ? base.ruby.targets.includes('latin') : false);
+  const ruby: RubyChoice = o.ruby === 'style' ? (rubyBase && !rubyBase.ruby.enabled ? 'off' : rubyBase?.ruby.script ?? 'hiragana') : o.ruby;
+  const rubyTarget = o.ruby_target ?? rubyBase?.ruby.target ?? 'all';
+  const rubyLatin = o.ruby_targets ? o.ruby_targets.includes('latin') : (rubyBase?.ruby.targets ? rubyBase.ruby.targets.includes('latin') : false);
   const effect: EffectKind = o.effects ?? base?.effects.kind ?? 'none';
   const cdBase = base?.countdown ?? COUNTDOWN_DEFAULTS;
   const cdIntro = o.countdown_intro ?? cdBase.intro;

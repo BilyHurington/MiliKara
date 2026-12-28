@@ -487,6 +487,12 @@ export function StylePanel({ style, onChange, fonts, defaultFont, defaultSection
           {L.position !== 'center' && (
             <Row label="与画面边缘的距离"><Num name="纵向边距" value={L.margin_v} max={400} onChange={(v) => patch((s) => { s.layout.margin_v = v; })} /></Row>
           )}
+          {L.position !== 'center' && (
+          <Row label="和声" hint="标为和声的歌词单独显示在歌词区外一行并居中（靠底时在上方、靠顶时在下方）：不占用普通歌词的行，空出的行由下一句补上">
+            <Switch checked={L.harmony_center ?? true} onChange={(v) => patch((s) => { s.layout.harmony_center = v; })}
+              label="和声单独一行居中" />
+          </Row>
+          )}
           {L.lines > 1 && <Row label="行与行的间距"><Num name="行间距" value={L.line_spacing} max={200} onChange={(v) => patch((s) => { s.layout.line_spacing = v; })} /></Row>}
           <Row label="左右边距" hint="歌词最宽可以用到的范围：画面宽度 − 两侧边距">
             <Num name="左右边距" value={L.margin_h} max={600} onChange={(v) => patch((s) => { s.layout.margin_h = v; })} />

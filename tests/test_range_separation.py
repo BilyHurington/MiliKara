@@ -198,6 +198,28 @@ def test_reseparate_lines_handles_every_line_in_one_apply(range_project, monkeyp
     assert np.allclose(instrumental[:, int(5.2 * sr):int(6.0 * sr)], 0.2, atol=1e-3)
 
 
+def test_reseparate_more_than_twenty_lines_in_one_run(range_project, monkeypatch):
+    """A selection of 24 lines (checkboxes in 人工检查) is one preview / apply, not a "1–20" error."""
+    from kara_align.audio.io import write_stem
+    from kara_align.models import Line, LyricsDoc
+
+    h, sr = range_project
+    h.project.lyrics = LyricsDoc(lines=[
+        Line(text=f"l{i}", imported_start_ms=100 + i * 300, imported_end_ms=100 + i * 300 + 250)
+        for i in range(24)])
+    h.save()
+
+    def separate(input_path, out_dir, preset, **kwargs):
+        audio, sample_rate = load_audio(input_path)
+        vocals = write_stem(out_dir / "vocals", np.full((2, audio.shape[1]), 0.3, dtype=np.float32), sample_rate)
+        inst = write_stem(out_dir / "instrumental", np.full((2, audio.shape[1]), 0.4, dtype=np.float32), sample_rate)
+        return SeparationOutput(vocals, inst, {"model_filename": preset, "config": {}})
+
+    monkeypatch.setattr("kara_align.audio.separation.separate", separate)
+    out = S.reseparate_lines(h, [ln.id for ln in h.project.lyrics.lines], "instrumental", "melband-roformer")
+    assert len(out["spans"]) == 24 and out["ranges_applied"] == 24
+
+
 def test_reseparate_lines_reports_the_first_unusable_line(range_project):
     from kara_align.models import Line, LyricsDoc
 

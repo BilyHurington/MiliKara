@@ -21,6 +21,7 @@ from ..models import (
     FMT_PREPARED,
     FMT_PROJECT,
     FMT_READING_PATCH,
+    SUNG_KINDS,
     Line,
     LineSource,
     LyricsDoc,
@@ -336,7 +337,7 @@ def _fold_blank_ends(lines: list[Line]) -> tuple[list[Line], int]:
             folded += 1  # a blank line without a time marks nothing: dropped too
             continue
         out.append(ln)
-        if ln.sing and ln.kind == "lyric":
+        if ln.is_sung:
             last = ln
         elif ln.imported_start_ms is not None:
             last = None  # a timed non-sung line closes the group
@@ -427,5 +428,5 @@ def parse_lyrics_text(
     n_meta = sum(1 for ln in doc.lines if ln.kind == "meta")
     if n_meta:
         warnings.append(f"{n_meta} 行作者 / 制作信息已排除在对齐之外（可重新加入）。")
-    doc.language = detect_language([ln.text for ln in doc.lines if ln.kind == "lyric"])  # type: ignore[assignment]
+    doc.language = detect_language([ln.text for ln in doc.lines if ln.kind in SUNG_KINDS])  # type: ignore[assignment]
     return ParseResult(doc=doc, warnings=warnings, detected=detected, snapshot=snapshot)

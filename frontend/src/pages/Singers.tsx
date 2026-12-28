@@ -14,6 +14,7 @@ import {
   usage, withCombo, wordRange, wordsOf, type CaretStep, type Selection, type Word,
 } from '@/lib/singers';
 import type { KaraokeSingers, KaraokeStyle, Line } from '@/lib/types';
+import { isSung } from '@/lib/types';
 import { player, usePlayhead } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import { run, setStep, toast, useActiveResult, useApp, useProject } from '@/store/app';
@@ -74,7 +75,7 @@ export function SingersPage() {
 
   const rows: Row[] = useMemo(() => project.lyrics.lines
     .map((line, i) => ({ line, index: i + 1, words: wordsOf(line) }))
-    .filter((r) => r.line.kind === 'lyric' && r.line.sing), [project.lyrics.lines]);
+    .filter((r) => isSung(r.line)), [project.lyrics.lines]);
   const [sel, setSel] = useState<Selection>(new Map());
   const anchor = useRef<[number, number] | null>(null);
   const lineAnchor = useRef<number | null>(null);

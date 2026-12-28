@@ -10,8 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
-from ..models import Line, LyricsDoc, Segment, SegmentAlignMode, SegmentRubyScript, Unit
-from . import cantonese, english, japanese
+from ..models import SUNG_KINDS, Line, LyricsDoc, Segment, SegmentAlignMode, SegmentRubyScript, Unit
+from . import cantonese, chinese, english, japanese
 from .japanese import has_latin, is_kana_text, keeps_katakana, split_morae, to_hiragana
 
 PROTECTED_SOURCES = ("manual", "ai", "asr")
@@ -64,7 +64,7 @@ def prepare_line(line: Line, lang_hint: Optional[str] = None, *, overwrite_rule:
                  report: Optional[PrepareReport] = None) -> Line:
     """Fill ``line.segments`` in place and return the line."""
     report = report if report is not None else PrepareReport()
-    if line.kind != "lyric" or not line.sing:
+    if not line.is_sung:
         return line
     text_changed = bool(line.segments) and _surface(line) != line.text
     if line.segments and not text_changed and regroup_words(line):
@@ -383,7 +383,7 @@ def set_same_surface_readings(doc: LyricsDoc, *, surface: str, lang: str, readin
     allowed_langs = set(match_langs) if match_langs is not None else {lang}
     n = 0
     for ln in doc.lines:
-        if ln.kind != "lyric":
+        if ln.kind not in SUNG_KINDS:
             continue
         for seg in ln.segments:
             if seg.id == skip_id or seg.hidden or seg.surface != surface or seg.lang not in allowed_langs:

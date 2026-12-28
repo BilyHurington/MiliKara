@@ -70,14 +70,15 @@ def test_settings_merge_and_never_return_the_key():
 
 def test_simple_mode_default_subtitle_style_and_reset():
     k = AS.load().simple.karaoke
-    # the built-in 暖阳 (warm orange / yellow, glow, translations, title card), shown 4 s early, held 2 s
+    # the built-in 暖阳 look (warm orange / yellow, glow, translations, title card) with hiragana
+    # readings, shown 4 s early, held 2 s
     assert (k.preset, k.text.color_sung, k.glow.enabled, k.ruby.script, k.ruby.target) == \
-        ("暖阳", "#FF8A1E", True, "romaji", "all")
+        ("暖阳", "#FF8A1E", True, "hiragana", "all")
     assert (k.layout.margin_v, k.layout.line_spacing, k.layout.margin_h) == (40, 0, 240)
     assert (k.timing.lead_in_ms, k.timing.hold_ms) == (4000, 2000)
     AS.update({"simple": {"karaoke": {"timing": {"hold_ms": 800}}}})  # nested partial update keeps the rest
     k2 = AS.load().simple.karaoke
-    assert k2.timing.hold_ms == 800 and k2.timing.lead_in_ms == 4000 and k2.ruby.script == "romaji"
+    assert k2.timing.hold_ms == 800 and k2.timing.lead_in_ms == 4000 and k2.ruby.script == "hiragana"
     AS.update({"simple": {"reset_karaoke": True}})
     assert AS.load().simple.karaoke == k
 
@@ -961,6 +962,20 @@ def test_task_effect_is_chosen_on_its_own():
         style, _, _ = P.resolve_task_style(simple, glow.model_copy(update={"effects": kind}))
         assert style.effects.kind == kind
         assert style.glow.enabled == base.glow.enabled  # the rest of the template stays
+
+
+def test_the_simple_default_style_starts_with_hiragana_readings():
+    """New tasks (and the built-in 暖阳 they start from) get hiragana; romaji is a choice."""
+    from kara_align.karaoke.styles import warm_style
+
+    assert warm_style().ruby.script == "hiragana"
+    simple = AS.SimpleSettings()
+    assert simple.karaoke.ruby.script == "hiragana"
+    style, _, _ = P.resolve_task_style(simple, AS.TaskStyleOptions(source="default", ruby="style"))
+    assert style.ruby.script == "hiragana"
+    # the explicit choice still wins
+    style, _, _ = P.resolve_task_style(simple, AS.TaskStyleOptions(source="default", ruby="romaji"))
+    assert style.ruby.script == "romaji"
 
 
 def test_audio_with_lyrics_from_a_link_gets_the_cover_as_its_picture(tmp_path, monkeypatch):

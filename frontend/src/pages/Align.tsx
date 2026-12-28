@@ -7,6 +7,7 @@ import { useEffect, useState, type ComponentProps, type ReactNode } from 'react'
 import { api } from '@/lib/api';
 import { cn, fmtMs, fmtRelative, readFileText, ROLE_LABEL } from '@/lib/format';
 import type { AlignConfig, Job, ProjectView } from '@/lib/types';
+import { isSung } from '@/lib/types';
 import {
   cancelJob, isOpenProject, ppath, refreshProject, run, selectResult, setPV, setStep, toast, trackJob, useApp, useJob, useProject, useView,
   type Step,
@@ -43,7 +44,7 @@ export function AlignPage() {
 function Readiness() {
   const project = useProject()!;
   const view = useView()!;
-  const lyricLines = project.lyrics.lines.filter((l) => l.sing && l.kind === 'lyric');
+  const lyricLines = project.lyrics.lines.filter(isSung);
   const hasAudio = project.audio.some((a) => a.role === 'original');
   const audioOk = !!view.audio.original?.available;
   const uncertain = project.lyrics.lines.reduce((n, l) => n + l.segments.filter((s) => s.uncertain && !s.confirmed).length, 0);

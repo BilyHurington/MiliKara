@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '@/lib/api';
 import { cn, copyText, fmtRelative, readFileText, toKatakana } from '@/lib/format';
 import type { Job, PatchLine, ProjectView } from '@/lib/types';
+import { isSung } from '@/lib/types';
 import { cancelJob, ppath, run, setPV, toast, trackJob, useJob, useProject } from '@/store/app';
 import { useDraft } from '@/store/drafts';
 import { loadSettings, useSimple } from '@/store/simple';
@@ -40,7 +41,7 @@ const RT_STATUS: Record<string, string> = { prompted: '已生成提示词', vali
 
 export function AiRoundtripCard() {
   const project = useProject()!;
-  const sung = useMemo(() => project.lyrics.lines.filter((l) => l.sing && l.kind === 'lyric'), [project.lyrics.lines]);
+  const sung = useMemo(() => project.lyrics.lines.filter(isSung), [project.lyrics.lines]);
   const uncertainIds = useMemo(
     () => sung.filter((l) => l.segments.some((s) => s.uncertain && !s.confirmed)).map((l) => l.id),
     [sung],

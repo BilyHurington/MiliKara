@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, Literal, Optional
 
-from ..models import Line, LineSource, LyricsDoc, new_id
+from ..models import SUNG_KINDS, Line, LineSource, LyricsDoc, new_id
 from .lrc import parse_lrc
 from .parse import _is_placeholder, detect_format, normalize_text
 
@@ -57,7 +57,7 @@ def _track_lines(text: str) -> list[TrackLine]:
 def pair_track(doc: LyricsDoc, track_text: str, *, kind: TrackKind = "translation",
                tolerance_ms: int = 500) -> PairPreview:
     """Match track lines to lyric lines: exact time, then nearest time, then order."""
-    targets = [ln for ln in doc.lines if ln.kind == "lyric"]
+    targets = [ln for ln in doc.lines if ln.kind in SUNG_KINDS]
     track = _track_lines(track_text)
     preview = PairPreview(kind=kind)
     used_line: set[str] = set()

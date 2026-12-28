@@ -9,6 +9,7 @@
 import { ArrowRight, Bot, Languages, Loader2, Scissors } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { cn, fmtRelative } from '@/lib/format';
+import { isSung } from '@/lib/types';
 import { resumeJobs, setStep, useApp, useJob, useProject, useView } from '@/store/app';
 import { useSimple } from '@/store/simple';
 import { arrowNav, Button, PageHeader } from '@/components/ui';
@@ -41,7 +42,7 @@ export function EnhancePage() {
   const next = project.mode === 'lrc' ? 'calibrate' : 'align';
 
   const readings = useMemo(() => {
-    const sung = project.lyrics.lines.filter((l) => l.sing && l.kind === 'lyric');
+    const sung = project.lyrics.lines.filter(isSung);
     const segs = sung.flatMap((l) => l.segments);
     return {
       lines: sung.length,

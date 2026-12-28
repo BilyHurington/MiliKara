@@ -133,6 +133,22 @@ describe('simple mode home', () => {
     expect(await screen.findByRole('option', { name: '默认（内置）' })).toBeInTheDocument();
   });
 
+  it('step 4 shows the ruby the chosen template will use, before its preview arrives', async () => {
+    const settings = structuredClone(SETTINGS);
+    settings.simple.task_style = { ...settings.simple.task_style, source: 'template', template: 'glow', ruby: 'style' };
+    seed(settings);
+    mockApi({
+      'GET /api/tasks': () => [],
+      'GET /api/karaoke/styles': () => [builtinSaved()],
+      'POST /api/karaoke/theme': () => { throw new Error('offline'); },
+    });
+    renderUI(<SimpleHome />);
+    // a template keeps the settings' readings (romaji here): it must not claim 平假名 while the
+    // palette request is still on its way (or after it failed)
+    expect(screen.getByRole('radio', { name: '罗马音' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: '平假名' })).not.toBeChecked();
+  });
+
   it('shows the queue with progress and opens a finished task in the detailed mode', async () => {
     seed();
     const pv = fixturePV();

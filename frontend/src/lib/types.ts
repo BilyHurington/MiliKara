@@ -39,10 +39,15 @@ export interface Segment {
 
 export interface LineAnchor { abs_ms: number; hard: boolean; tolerance_ms: number; note: string }
 
+/** Kinds that are sung (aligned) and drawn as lyrics; a 和声 line can get a row of its own. */
+export function isSung(l: Pick<Line, 'kind' | 'sing'>): boolean {
+  return l.sing && (l.kind === 'lyric' || l.kind === 'harmony');
+}
+
 export interface Line {
   id: string;
   text: string;
-  kind: 'lyric' | 'translation' | 'romanization' | 'meta' | 'blank';
+  kind: 'lyric' | 'harmony' | 'translation' | 'romanization' | 'meta' | 'blank';
   sing: boolean;
   segments: Segment[];
   imported_start_ms: number | null;
@@ -282,6 +287,9 @@ export interface KaraokeStyle {
     edge_fade?: boolean;
     /** centre mode: the line being sung is drawn larger by this much (% of its normal size, 100 = off) */
     current_scale?: number;
+
+    /** 和声 lines get their own centred row outside the lyric block, so the next lyric still shows early */
+    harmony_center?: boolean;
   };
   text: {
     font: string; size: number; bold: boolean; color_unsung: string; color_sung: string; outline_color: string;

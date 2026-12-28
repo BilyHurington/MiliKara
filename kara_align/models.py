@@ -66,7 +66,10 @@ class _Base(BaseModel):
 
 Lang = Literal["ja", "zh", "yue", "en", "other"]
 ReadingSource = Literal["rule", "manual", "ai", "asr", "import", "none"]
-LineKind = Literal["lyric", "translation", "romanization", "meta", "blank"]
+LineKind = Literal["lyric", "harmony", "translation", "romanization", "meta", "blank"]
+# kinds that are sung and drawn as lyrics; a 和声 line is sung like a lyric and can be laid out on a
+# row of its own (KaraokeLayout.harmony_center) so it never takes one of the lyric rows
+SUNG_KINDS: tuple[str, ...] = ("lyric", "harmony")
 SourceOrigin = Literal["paste", "upload", "netease", "qq", "project", "manual"]
 RubyScript = Literal["mixed", "hiragana", "katakana", "romaji"]
 SegmentRubyScript = Literal["as_written", "hiragana", "katakana", "romaji"]
@@ -238,6 +241,11 @@ class Line(_Base):
             data = {**data, "singer_spans": [x for x in spans if ok(x)] if isinstance(spans, list) else []}
         return data
 
+    @property
+    def is_sung(self) -> bool:
+        """Aligned and drawn like a lyric (a 和声 line too; ``sing`` still has the last word)."""
+        return self.sing and self.kind in SUNG_KINDS
+
     def units(self) -> list[Unit]:
         return [u for s in self.segments for u in s.units]
 
@@ -270,7 +278,7 @@ class LyricsDoc(_Base):
         raise KeyError(line_id)
 
     def sung_lines(self) -> list[Line]:
-        return [ln for ln in self.lines if ln.sing and ln.kind == "lyric"]
+        return [ln for ln in self.lines if ln.is_sung]
 
     def text_revision(self) -> str:
         """Identity of the lyrics *text* (ids + texts + sing flags)."""
@@ -292,7 +300,7 @@ class LyricsDoc(_Base):
         model spelling), and in LRC mode the anchors' hardness / tolerance and the end marks
         (``imported_end_ms``, times of blank lines).  Kept apart from the two revisions so
         results made before it existed are not all marked outdated."""
-        sung = [ln for ln in self.lines if ln.sing and ln.kind == "lyric"]
+        sung = [ln for ln in self.lines if ln.is_sung]
         data: list[Any] = [
             [(ln.id, ln.voice, [(s.lang, [u.flags for u in s.units]) for s in ln.segments]) for ln in sung]]
         align_overrides = [
@@ -886,6 +894,9 @@ class KaraokeLayout(_KaraokeBase):
     current_scale: int = Field(default=100, ge=100, le=160)
     lines: int = Field(default=2, ge=1, le=3)
     arrangement: Literal["alternate", "center"] = "alternate"
+    # 和声 lines (Line.kind == "harmony") get a row of their own outside the lyric block, centred, so
+    # they never take a lyric row and the next lyric keeps showing early; off: drawn like a lyric
+    harmony_center: bool = True
     margin_v: int = Field(default=70, ge=0, le=400)  # px from the top / bottom edge
     line_spacing: int = Field(default=26, ge=0, le=200)  # px between stacked lines
     margin_h: int = Field(default=140, ge=0, le=600)  # px left and right (the widest a line may get)

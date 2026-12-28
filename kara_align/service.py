@@ -801,7 +801,7 @@ def update_line(h: ProjectHandle, line_id: str, **fields: Any) -> None:
             if v not in ("auto", "on", "off"):
                 raise ServiceError("countdown 只能是 auto / on / off")
             ln.countdown = None if v == "auto" else v == "on"
-        if text_changed or (ln.kind == "lyric" and ln.sing and not ln.units()):
+        if text_changed or (ln.is_sung and not ln.units()):
             # a line switched back to a sung lyric (or edited) is prepared now, in the project:
             # an alignment must never refer to units the project does not have
             prepare_line(ln, h.project.lyrics.language)
@@ -844,7 +844,7 @@ def delete_line(h: ProjectHandle, line_id: str) -> None:
         ln = _line(h, line_id)
         i = doc.lines.index(ln)
         prev = doc.lines[i - 1] if i > 0 else None
-        if (prev is not None and ln.imported_start_ms is not None and prev.kind == "lyric" and prev.sing
+        if (prev is not None and ln.imported_start_ms is not None and prev.is_sung
                 and prev.imported_end_ms is None
                 and (prev.imported_start_ms is None or prev.imported_start_ms < ln.imported_start_ms)):
             prev.imported_end_ms = ln.imported_start_ms
@@ -2459,7 +2459,9 @@ def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] 
 
 RANGE_PREVIEW_TTL_S = 24 * 60 * 60
 RANGE_CONTEXT_MS = 1200
-MAX_RANGE_SEPARATIONS = 20
+# ranges in one preview / apply.  Each lyric line becomes its own (short) range, so a selection of
+# 24 lines is a normal "二次分离所选" run; manual ranges use the same cap.
+MAX_RANGE_SEPARATIONS = 100
 
 
 def _range_preview_roots(h: ProjectHandle) -> tuple[Path, Path]:

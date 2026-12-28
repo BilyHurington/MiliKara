@@ -6,6 +6,7 @@ import { useMemo, useState } from 'react';
 import { api } from '@/lib/api';
 import { cn, hasLatin, isKanaText, toKatakana } from '@/lib/format';
 import type { AlignMode, Line, ProjectView, Segment, SegmentRubyScript, Unit } from '@/lib/types';
+import { isSung } from '@/lib/types';
 import { ppath, run, setPV, toast, useProject, useView } from '@/store/app';
 import { AudioReadingsDialog } from '@/components/AudioReadingsDialog';
 import { DeleteLineButton } from '@/components/DeleteLineButton';
@@ -63,7 +64,7 @@ export function ReadingsCard() {
   const [audioOpen, setAudioOpen] = useState(false);
   const hasAudio = !!view.audio.original?.available;
 
-  const lines = useMemo(() => project.lyrics.lines.filter((l) => l.sing && l.kind === 'lyric'), [project.lyrics.lines]);
+  const lines = useMemo(() => project.lyrics.lines.filter(isSung), [project.lyrics.lines]);
   const counts = useMemo(() => {
     let uncertain = 0;
     let manual = 0;
@@ -320,7 +321,7 @@ function EditReadingDialog({ line, seg, onClose }: { line: Line; seg: Segment; o
   const [busy, setBusy] = useState(false);
   // 同样的词在别处出现时（同 surface、同语言，西文词兼容 en/ja 互转），可以一并改掉
   const sameCount = useMemo(() => project.lyrics.lines
-    .filter((l) => l.kind === 'lyric')
+    .filter((l) => l.kind === 'lyric' || l.kind === 'harmony')
     .flatMap((l) => l.segments)
     .filter((s) => s.id !== seg.id && !s.hidden && s.surface === seg.surface
       && (isLatinWord ? (s.lang === 'en' || s.lang === 'ja') : s.lang === seg.lang)).length,

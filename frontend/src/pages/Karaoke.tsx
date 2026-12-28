@@ -7,7 +7,7 @@ import { api } from '@/lib/api';
 import { fmtMs, fmtRelative, parseTime } from '@/lib/format';
 import { isEnter, isEscape } from '@/lib/keys';
 import type { AudioVersion, BurnedVideo, FontFamily, Job, KaraokePitch, KaraokeStyle, PictureInfo, ProjectView, SongInfo } from '@/lib/types';
-import { PITCH_DEFAULTS } from '@/lib/types';
+import { PITCH_DEFAULTS, isSung } from '@/lib/types';
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import {
@@ -128,7 +128,7 @@ export function KaraokePage() {
     setStyle(next);
   };
 
-  const translated = useMemo(() => project.lyrics.lines.filter((l) => l.sing && l.kind === 'lyric' && l.translation?.trim()).length,
+  const translated = useMemo(() => project.lyrics.lines.filter((l) => isSung(l) && l.translation?.trim()).length,
     [project.lyrics.lines]);
   const canFetch = project.sources.some((x) => (x.origin === 'netease' || x.origin === 'qq') && x.platform_song_id);
   const fetchTranslation = () => run(async () => {
