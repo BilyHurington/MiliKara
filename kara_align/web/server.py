@@ -1774,7 +1774,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         from ..pipeline import export_url
 
         d = S.exports_dir(handle(pid))
-        files = [f for f in d.iterdir() if f.is_file() and not f.name.startswith(".")] if d.is_dir() else []
+        files = [f for f in d.iterdir() if not f.is_symlink() and f.is_file() and not f.name.startswith(".")] if d.is_dir() else []
         files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
         return [{"filename": f.name, "url": export_url(pid, f.name), "size": f.stat().st_size,
                  "modified": datetime.fromtimestamp(f.stat().st_mtime, timezone.utc).isoformat()} for f in files]
@@ -1784,7 +1784,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         h = handle(pid)
         name = Path(filename).name
         path = S.exports_dir(h) / name
-        if name in ("", ".", "..") or name != filename or not path.is_file():
+        if not name or name.startswith(".") or name != filename or path.is_symlink() or not path.is_file():
             raise HTTPException(404, "文件不存在")
         return FileResponse(path, filename=path.name)
 

@@ -99,6 +99,8 @@ def test_stems_of_a_replaced_original_cannot_be_activated(project, tmp_path):
     victim = next(a for a in h.project.audio if a.role == "vocals" and not a.active)
     with pytest.raises(S.ServiceError, match="更换前的原曲"):
         S.set_active_stem(h, victim.id)
+    with pytest.raises(S.ServiceError, match="更换前的原曲"):
+        S.offvocal_video(h)
 
 
 def test_separation_does_not_activate_results_after_original_changes(tmp_path, monkeypatch):

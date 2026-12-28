@@ -349,7 +349,7 @@ function MixCard() {
 function StemsCard() {
   const project = useProject()!;
   const view = useView()!;
-  const assets = project.audio.filter((a) => a.role !== 'mix');
+  const assets = project.audio.filter((a) => a.role !== 'mix' && view.audio[a.role]?.asset_id === a.id);
   return (
     <Card>
       <CardHeader icon={<Archive className="size-4" />} title="音轨" help={<HelpButton k="export.tracks" />} description="WAV 格式，时间起点和对齐结果一致" />

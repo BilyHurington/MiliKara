@@ -660,4 +660,8 @@ def test_exports_folder_listing(tmp_path):
     assert [x["filename"] for x in listed] == ["My Song #2-karaoke.mp4"] and listed[0]["size"] == 3
     assert "%23" in listed[0]["url"]
     assert client.get(listed[0]["url"]).content == b"123"
+    assert client.get(f"/api/projects/{pid}/exports/.My%20Song-karaoke.part.mp4").status_code == 404
+    other = client.post("/api/projects", json={"name": "y", "mode": "plain"}).json()["project"]["id"]
+    assert client.get(f"/api/projects/{other}/exports").json() == []
+    assert client.get(listed[0]["url"].replace(pid, other)).status_code == 404
     client.app.state.tasks.shutdown()

@@ -236,20 +236,6 @@ class AppSettings(_Base):
     check_updates: bool = True
     # burn videos with the graphics card's encoder where one works (karaoke/render.py)
     hardware_encoding: bool = True
-    # custom folder for exported files (videos, mixes); empty = each project's own exports folder
-    export_dir: str = Field(default="", max_length=1000)
-
-    @field_validator("export_dir")
-    @classmethod
-    def _export_dir_abs(cls, v: str) -> str:
-        v = (v or "").strip()
-        if not v:
-            return ""
-        p = Path(v).expanduser()
-        if not p.is_absolute():
-            raise ValueError("导出目录必须是绝对路径（如 D:\\Karaoke 或 C:\\Users\\…\\Video）")
-        return str(p)
-
     @model_validator(mode="before")
     @classmethod
     def _old_switch(cls, data: Any) -> Any:
@@ -356,8 +342,6 @@ def update(patch: dict) -> AppSettings:
         for key in ("check_updates", "hardware_encoding"):
             if key in patch:
                 cur[key] = bool(patch[key])
-        if "export_dir" in patch:
-            cur["export_dir"] = patch["export_dir"] if isinstance(patch["export_dir"], str) else ""
         if clear:
             cur["ai"]["api_key"] = ""
         s = AppSettings.model_validate(cur)

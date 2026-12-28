@@ -15,7 +15,7 @@ import { AiSettingsForm } from '@/components/AiSettingsForm';
 import { DiagnosticsButton } from '@/components/DiagnosticsButton';
 import { loadStorage, StorageDialog } from '@/components/StorageDialog';
 import { StylePanel } from '@/components/karaoke/StylePanel';
-import { arrowNav, Badge, Button, Callout, Card, CardBody, CardHeader, Field, Input, Progress, Segmented, Select, Spinner, Switch } from '@/components/ui';
+import { arrowNav, Badge, Button, Callout, Card, CardBody, CardHeader, Field, Progress, Segmented, Select, Spinner, Switch } from '@/components/ui';
 import { HelpButton, resetTips } from '@/components/guide/Help';
 
 type Simple = AppSettings['simple'];
@@ -237,14 +237,6 @@ export function SimpleSettings() {
                     label="使用显卡编码（更快）" />
                   <p className="mt-1 text-xs text-muted">有可用的显卡编码器（NVIDIA / Intel / AMD，Mac 上烧录进视频时）就用它，否则或失败时自动改用 CPU。对画质不满意可以关掉。详细模式导出的视频也使用这个设置。</p>
                 </div>
-                <Field label="导出目录" hint="留空 = 每个项目自己的 exports 文件夹（~/.kara_align/projects/<项目>/exports）。设置后所有项目的导出视频和混音都写进这个目录。">
-                  <Input defaultValue={settings.export_dir ?? ''} key={`e-${settings.export_dir}`}
-                    placeholder="例如 C:\Users\me\Documents\My Workspace\karaoke\Video"
-                    onBlur={(e) => {
-                      const v = e.target.value.trim();
-                      if (v !== (settings.export_dir ?? '')) void run(() => saveSettings({ export_dir: v }), '保存设置失败');
-                    }} />
-                </Field>
               </CardBody>
             </Card>
           )}

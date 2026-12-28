@@ -623,8 +623,6 @@ export interface AppSettings {
   check_updates?: boolean;
   /** burn videos with the graphics card's encoder where one works (falls back to the CPU) */
   hardware_encoding?: boolean;
-  /** custom folder for exported files; '' = each project's own exports folder */
-  export_dir?: string;
   ai: {
     /** AI readings on / off (tasks and the one-click button) */
     enabled: boolean;
@@ -684,7 +682,6 @@ export interface SettingsPatch {
   simple?: Partial<AppSettings['simple']> & { reset_karaoke?: boolean };
   check_updates?: boolean;
   hardware_encoding?: boolean;
-  export_dir?: string;
 }
 
 /** Where a CLI was found: on PATH, a desktop app's own copy, inside a WSL distribution, or a typed path */

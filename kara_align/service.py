@@ -1346,9 +1346,7 @@ def offvocal_video(h: ProjectHandle, *, cancel: Optional[CancelToken] = None,
     from .audio.io import ffmpeg_path
     from .audio.video import mux_audio
 
-    inst = h.project.asset("instrumental")
-    if inst is None:
-        raise ServiceError("请先进行人声分离")
+    _, inst = require_stems(h, "导出伴奏")
     if progress:
         progress(0.1, "读取伴奏")
     stem = _export_stem(h)
@@ -3104,13 +3102,6 @@ def mix_bus_gain(h: ProjectHandle, settings: dict) -> dict:
 
 
 def exports_dir(h: ProjectHandle) -> Path:
-    """Where exports are written and listed: the app-wide custom folder (settings export_dir) when
-    set, else the project's own exports folder."""
-    from . import settings as app_settings
-
-    d = app_settings.load().export_dir
-    if d:
-        return Path(d)
     return h.dir / "exports"
 
 
