@@ -835,18 +835,18 @@ def ruby_overhang(chunks: list[Chunk], widths: list[float], m_ruby) -> tuple[flo
     return max(0.0, left), max(0.0, right)
 
 
-def piece_segments(c: Chunk, cx: float, width: float, t0: int, m_main) -> list[tuple[int, int, float, float]]:
+def piece_segments(parts: list[Part], cx: float, width: float, t0: int, m_main) -> list[tuple[int, int, float, float]]:
     """Where and when the lyric's sweep runs over a chunk: [(start, end) ms from t0, x from, x to].
 
     The lyric's \\kf fills each piece from its left to its right edge over the piece's time
     (\\k: at once when it starts) and jumps over the space between pieces; ``width`` is the
     drawn width of the chunk's text centred at ``cx``.  The same centisecond timing as
     _karaoke()."""
-    widths = [m_main.width(p.text) for p in c.base]
+    widths = [m_main.width(p.text) for p in parts]
     norm = width / (sum(widths) or 1.0)
     x, cursor = cx - width / 2, 0
     segs: list[tuple[int, int, float, float]] = []
-    for p, pw in zip(c.base, widths):
+    for p, pw in zip(parts, widths):
         s = int(round((p.start - t0) / 10)) if p.start is not None else cursor
         e = int(round((p.end - t0) / 10)) if p.end is not None else s
         s = max(s, cursor)
@@ -1446,26 +1446,10 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
             out += f"\\t(0,{dur},\\clip({x0},{y0 + int(round(dy))},{x1},{y1 + int(round(dy))}))"
         return out
 
-    def emit_text(layer: int, t_from: float, t_to: float, name: str, pos: str, parts: list[Part], width: float,
-                  with_glow: bool, font: str, size: float, fad: str,
-                  bands: tuple[list[Band], list[Band]] = ([BASE_BAND], [BASE_BAND]),
-                  dy: float = 0.0) -> None:
-        """A karaoke text event, with its glow layers when the glow is on (singers: one copy per band,
-        each cut to its band; ``bands``: the text's and the glow's).  ``dy``: how far the line travels
-        with the scrolling column over this event."""
-        plain = escape_text("".join(p.text for p in parts))
-        fill, glows = bands
+    def emit_text(layer: int, t_from: float, t_to: float, name: str, pos: str, parts: list[Part],
+                  fad: str, fill: list[Band], dy: float = 0.0) -> None:
+        """Native karaoke tags suffice when the border and glow need no moving edge."""
         dur = int(round(t_to - t_from))
-        if glow.enabled and with_glow:
-            for b in glows:
-                _, _, g_sung, g_unsung, actor = band_look(b, name, "")
-                emit(L_GLOW, t_from, t_to, "KGlow",
-                     pos + glow_tags(g_unsung, width, font, size, txt.bold) + cut_of(b, dy, dur),
-                     plain, fad, actor)
-                # \ko: the border (the glow) appears as each syllable is sung
-                emit(L_GLOW_SUNG, t_from, t_to, "KGlow",
-                     pos + glow_tags(g_sung, width, font, size, txt.bold) + cut_of(b, dy, dur),
-                     _karaoke(parts, int(t_from), "ko"), fad, actor)
         for b in fill:
             sty, _, _, _, actor = band_look(b, name, "")
             emit(layer, t_from, t_to, sty, pos + blend_tags(b, "sung", "unsung", "outline") + cut_of(b, dy, dur),
@@ -1699,7 +1683,8 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
     main_outline_sung = other_outline(txt)
     ruby_outline_sung = other_outline(txt if rb.follow_colors else rb)
     # \kf cannot change the outline while it sweeps: another sung outline draws the lyric as two copies
-    main_follows = following or bool(main_outline_sung)
+    main_follows = following or bool(main_outline_sung) or glow.enabled
+    ruby_follows = following or bool(ruby_outline_sung) or (glow.enabled and glow.ruby)
     edge = (max(txt.outline, 0) + max(txt.shadow, 0) + (glow.size + glow.blur if glow.enabled else 0)) * k + 2
     fx_on = style.effects.kind != "none"
     syllables: list[Syllable] = []
@@ -1884,7 +1869,7 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
                             ruby_pos = f"\\an2\\pos({cx:.1f},{ruby_y:.1f}){fs}"
                         bw = m_main.width(c.base_text) * sc
                         rw = m_ruby.width(c.ruby_text) * sc if (c.ruby and m_ruby is not None) else 0.0
-                        segs = piece_segments(c, cx, bw, int(a), m_main) if (main_follows or (fx_on and fx)) else []
+                        segs = piece_segments(c.base, cx, bw, int(a), m_main) if (main_follows or (fx_on and fx)) else []
                         main_bands = bands_for(c.singers, cx, bw, main_y, main_size * sc, main_ink, run)
                         r_bands = ([BASE_BAND], [BASE_BAND])
                         if c.ruby and m_ruby is not None and ruby_bands:
@@ -1898,16 +1883,16 @@ def build_ass(project: Project, result: AlignmentResult, style: Optional[Karaoke
                                            family, main_size, glow.size * k, True, segs, hi, fad, main_bands,
                                            outline_sung=main_outline_sung, dy=dy)
                         else:
-                            emit_text(L_MAIN, a, b, "KMain", main_pos, c.base, glow.size * k, True, family,
-                                      main_size, fad, main_bands, dy=dy)
-                        if c.ruby and following:
-                            hi = max(cx + bw / 2, cx + rw / 2) + edge
+                            emit_text(L_MAIN, a, b, "KMain", main_pos, c.base, fad, main_bands[0], dy=dy)
+                        if c.ruby and ruby_follows:
+                            # Independent readings sweep each mora on its own clock.
+                            ruby_segs = segs if following else piece_segments(c.ruby, cx, rw, int(a), m_ruby)
+                            hi = cx + (max(bw, rw) if following else rw) / 2 + edge
                             emit_following(L_RUBY, "KRuby", a, b, ruby_pos, c.ruby_text, ruby_unsung, ruby_family,
-                                           ruby_size, glow.size * k * 0.55, glow.ruby, segs, hi, fad, r_bands,
+                                           ruby_size, glow.size * k * 0.55, glow.ruby, ruby_segs, hi, fad, r_bands,
                                            outline_sung=ruby_outline_sung, dy=dy)
                         elif c.ruby:
-                            emit_text(L_RUBY, a, b, "KRuby", ruby_pos, c.ruby, glow.size * k * 0.55, glow.ruby,
-                                      ruby_family, ruby_size, fad, r_bands, dy=dy)
+                            emit_text(L_RUBY, a, b, "KRuby", ruby_pos, c.ruby, fad, r_bands[0], dy=dy)
                         if fx_on and fx:
                             group = f"{ll.line.id}@{a}"
                             color = fx_color(c.singers)

@@ -287,7 +287,7 @@ def test_split_parts_glow_blended(tmp_path):
     ni = _events(text, "}に")
     fills = [e for e in ni if ",KMain_" in e]
     glows = [e for e in ni if ",KGlow," in e]
-    assert len(fills) == 2  # the text: one band each
+    assert len(fills) == 4  # the text: sung + unsung in each band
     assert len(glows) > 4  # its glow: thin strips blending the two (no seam beside the glyphs)
     assert len({re.search(r"\\3c(&H\w+&)", e).group(1) for e in glows}) > 4
     # side by side: 「に舞う」 (both) split once from left to right: に is in singer 1's half, う in singer 2's

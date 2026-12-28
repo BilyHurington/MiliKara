@@ -1050,10 +1050,10 @@ def test_fades_glow_layers_and_syllable_effects(tmp_path):
     glows = [l for l in lines if ",KGlow," in l]
     main = [l for l in lines if ",KMain," in l]
     ruby = [l for l in lines if ",KRuby," in l]
-    assert len(glows) == 2 * (len(main) + len(ruby))  # unsung + sung glow for every text event
+    assert len(glows) == len(main) + len(ruby)  # matching sung and unsung layers
     assert all(l.startswith(("Dialogue: 3,", "Dialogue: 4,")) for l in glows)
     sung = [l for l in glows if l.startswith("Dialogue: 4,")]
-    assert all("\\ko" in l and "\\3c&HB3F2FF&" in l for l in sung)  # glow turns #FFF2B3 as it is sung
+    assert all("\\clip" in l and "\\ko" not in l and "\\3c&HB3F2FF&" in l for l in sung)  # glow turns #FFF2B3 as it is sung
     assert all(l.startswith("Dialogue: 5,") for l in main) and all(l.startswith("Dialogue: 6,") for l in ruby)
     fx = [l for l in lines if ",KFx," in l]
     # stars around the sung syllables, in the sung glow colour, drawn behind every subtitle by default
@@ -1442,3 +1442,34 @@ def test_another_outline_once_sung(tmp_path):
     assert not any("\\3c&H0000FF&" in l for l in mains if "\\iclip" in l)
     st["text"]["outline_color_sung"] = st["text"]["outline_color"]  # the same colour: as before
     assert S.karaoke_ass(h, st)[0] == plain
+
+
+@needs_ffmpeg
+def test_glow_travels_with_the_fill_instead_of_flashing_at_onset(tmp_path):
+    h = _project(tmp_path)
+    st = h.project.karaoke
+    st.glow.enabled = True
+    st.glow.color_sung, st.glow.color_unsung = "#FF0000", "#00FF00"
+    st.glow.strength, st.glow.blur, st.glow.size = 100, 0, 15
+    st.ruby.enabled = False
+    st.timing.advance_ms = 0
+
+    def sung_edge(ms):
+        img = Image.open(io.BytesIO(S.karaoke_preview(h, ms))).convert("RGB")
+        red, green, blue = np.asarray(img).transpose(2, 0, 1)
+        xs = np.where((red > 170) & (green < 80) & (blue < 80))[1]
+        return xs.max() if xs.size else -1
+
+    assert sung_edge(920) == -1
+    assert 0 < sung_edge(1100) < sung_edge(1200) < sung_edge(1300)
+
+
+def test_independent_ruby_outline_uses_its_own_mora_times(tmp_path):
+    h = _project(tmp_path)
+    st = h.project.karaoke
+    st.ruby.follow_colors = False
+    st.ruby.outline_color_sung = "#FF0000"
+    text, _ = S.karaoke_ass(h)
+    sung = next(l for l in text.splitlines() if ",KRuby," in l and l.endswith("まど") and "\\clip" in l)
+    assert "\\3c&H0000FF&" in sung
+    assert [int(b) - int(a) for a, b in re.findall(r"\\t\((\d+),(\d+),\\clip", sung)] == [1, 200, 200, 1]
