@@ -88,6 +88,12 @@ export function AiSettingsForm({ compact }: { compact?: boolean }) {
           详细模式：在“读音”页用“复制提示词 → 粘贴回复”。
         </p>
       )}
+      <Field label="语言・方言提示（可选）"
+        hint="写进 AI 注音的提示词，优先于内置规则。例如：这首歌是琉球语（うちなーぐち），汉字请按琉球语读法注音（愛す＝ちゅらさぬ 等）">
+        <Input defaultValue={ai.lang_hint} key={`h-${ai.lang_hint}`} aria-label="语言・方言提示"
+          placeholder="例：歌词为琉球语，请按琉球语发音注音"
+          onBlur={(e) => e.target.value !== ai.lang_hint && save({ lang_hint: e.target.value.trim() })} />
+      </Field>
       {ai.provider !== 'manual' && (
         <div className="space-y-3">
           {ai.provider === 'openai' ? (

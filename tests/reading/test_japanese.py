@@ -103,3 +103,32 @@ def test_middle_dot_is_punctuation_not_kana():
     assert "・" not in "".join(units)
     dots = [s for s in segs if "・" in s.surface]
     assert dots and all(not s.units for s in dots)
+
+
+def test_bracket_reading_folds_onto_kanji_word():
+    # 歌词本自带的注音（当て字 / 方言 / 琉球语）：读音移到前面的词上，括号隐藏不唱
+    segs = rule_segments("宿敵(ライバル)との戦い")
+    joined = "".join(s.surface for s in segs)
+    assert joined == "宿敵(ライバル)との戦い"
+    word = next(s for s in segs if "宿敵" in s.surface)
+    assert word.reading == "らいばる"
+    assert word.reading_source == "import"
+    assert word.katakana  # 歌词本用片假名写的，字幕照写
+    assert not word.uncertain
+    bracket = next(s for s in segs if "(ライバル)" in s.surface)
+    assert bracket.hidden and not bracket.units
+
+
+def test_bracket_reading_hiragana_and_fullwidth():
+    segs = rule_segments("島（しま）へ帰る")
+    word = next(s for s in segs if "島" in s.surface)
+    assert word.reading == "しま" and word.reading_source == "import" and not word.katakana
+    assert any(s.hidden and "（しま）" in s.surface for s in segs)
+
+
+def test_bracket_without_kanji_or_kana_stays_sung():
+    # 和声括号（英文）不隐藏；括号不在汉字词后面也不动
+    segs = rule_segments("走れ (yeah) 走れ")
+    assert not any(s.hidden for s in segs)
+    segs2 = rule_segments("いつも（いつも）")
+    assert not any(s.hidden for s in segs2)

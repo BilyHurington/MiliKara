@@ -341,9 +341,40 @@ def rule_segments(text: str) -> list[Segment]:
     Surfaces of the returned segments concatenate exactly to ``text``.
     """
     words = word_spans(text)
-    if words is not None:
-        return _word_segments(text, words)
-    return _class_segments(text)
+    segs = _word_segments(text, words) if words is not None else _class_segments(text)
+    return fold_bracket_readings(segs)
+
+
+# a bracketed all-kana note right after a kanji word: the lyric book's own reading
+# for that word (当て字, 琉球语, dialects) — not sung text
+def fold_bracket_readings(segs: list[Segment]) -> list[Segment]:
+    """``宿敵（ライバル）`` → 宿敵 reads ライバル (source ``import``), the bracket stays as a
+    hidden, unsung segment.  Only brackets that are all kana and follow a kanji word;
+    backing vocals in brackets (English etc.) and brackets after plain kana stay untouched.
+    """
+    out: list[Segment] = []
+    i = 0
+    while i < len(segs):
+        if (i + 2 < len(segs)
+                and segs[i].surface in ("（", "(") and segs[i + 2].surface in ("）", ")")
+                and is_kana_text(segs[i + 1].surface) and len(segs[i + 1].surface) <= 12
+                and out and any(is_kanji(c) for c in out[-1].surface) and not out[-1].hidden):
+            prev, mid = out[-1], segs[i + 1]
+            reading = to_hiragana(mid.surface)
+            prev.reading = reading
+            prev.units = reading_units(reading)
+            prev.katakana = keeps_katakana(prev.surface, mid.surface)
+            prev.reading_source = "import"
+            prev.uncertain = False
+            prev.candidates = []
+            bracket = Segment(surface=segs[i].surface + mid.surface + segs[i + 2].surface,
+                              reading=None, lang="ja", units=[], reading_source="none", hidden=True)
+            out.append(bracket)
+            i += 3
+        else:
+            out.append(segs[i])
+            i += 1
+    return out
 
 
 def _class_segments(text: str) -> list[Segment]:

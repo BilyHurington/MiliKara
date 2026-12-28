@@ -279,3 +279,12 @@ def test_malformed_hidden_brackets_are_rejected(bad):
         patch["snapshot"], patch["lines"][0]["text"] = b.snapshot_id, "宿敵()だ"
     patch["lines"][0]["segments"][1] = bad
     assert validate_patch(doc, patch, [b.roundtrip]).lines[0].status == "invalid"
+
+
+def test_prompt_lang_hint_and_dialect_bracket_rule():
+    doc = make_doc()
+    b = build_prompt(doc, lang_hint="这首歌是琉球语（うちなーぐち），请按琉球语发音注音")
+    assert "用户补充说明（优先遵守）：这首歌是琉球语（うちなーぐち），请按琉球语发音注音" in b.prompt
+    assert "不要改成标准日语发音" in b.prompt
+    # 无提示时不出现
+    assert "用户补充说明" not in build_prompt(doc).prompt

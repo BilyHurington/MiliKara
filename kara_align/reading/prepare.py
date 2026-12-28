@@ -319,6 +319,24 @@ def set_segment_reading(line: Line, segment_id: str, reading: str, units: Option
     return seg
 
 
+def set_same_surface_readings(doc: LyricsDoc, *, surface: str, lang: str, reading: str,
+                              units: Optional[Sequence[str]] = None, confirm: bool = True,
+                              ruby: Optional[str] = None, skip_id: Optional[str] = None) -> int:
+    """Apply a manual reading to every other segment with the same surface and language —
+    one fix for 君 fixes them all.  Hidden segments (brackets set aside) stay untouched.
+    Returns how many were updated."""
+    n = 0
+    for ln in doc.lines:
+        if ln.kind != "lyric":
+            continue
+        for seg in ln.segments:
+            if seg.id == skip_id or seg.hidden or seg.surface != surface or seg.lang != lang:
+                continue
+            set_segment_reading(ln, seg.id, reading, units, source="manual", confirm=confirm, ruby=ruby)
+            n += 1
+    return n
+
+
 def resegment_line(line: Line, segments_spec: Sequence[dict]) -> Line:
     """Replace a line's segmentation.
 

@@ -73,7 +73,8 @@ def _line_payload(line: Line) -> dict[str, Any]:
     return {"id": line.id, "text": line.text, "current_segments": segs}
 
 
-def build_prompt(doc: LyricsDoc, line_ids: Optional[Sequence[str]] = None, lang: str = "ja") -> PromptBundle:
+def build_prompt(doc: LyricsDoc, line_ids: Optional[Sequence[str]] = None, lang: str = "ja",
+                 lang_hint: str = "") -> PromptBundle:
     if line_ids is None:
         lines = doc.sung_lines()
     else:
@@ -102,6 +103,8 @@ def build_prompt(doc: LyricsDoc, line_ids: Optional[Sequence[str]] = None, lang:
                "每个汉字一个 unit；粤语的口语字（唔、係、嘅、咗、喺…）按粤语读音注音，不要按普通话读。",
         "en": "Lyrics are English. reading is the lowercase word, one unit per word.",
     }.get(lang, "")
+    if lang_hint.strip():
+        lang_note += f"\n用户补充说明（优先遵守）：{lang_hint.strip()}"
     rules = [
         "原样保留每行的 id、text 和行的顺序；不得增删、合并、拆分或改写任何歌词行。",
         "每行所有 segments 的 surface 按顺序拼接后必须与该行 text 完全一致（包括标点和空格）。",
@@ -116,7 +119,9 @@ def build_prompt(doc: LyricsDoc, line_ids: Optional[Sequence[str]] = None, lang:
         "reading 和 units 写成片假名，字幕上会照样用片假名显示；其他读音一律写平假名。",
         "紧跟在词后面的括号（如「宿敵(ライバル)」）：先判断括号里是不是前面那个词的读音。是读音时，读音写在前面那个词上"
         "（歌词本用片假名的照写片假名），括号连同里面的文字单独作为一个 segment，设 \"hidden\": true，不写 reading 和 units"
-        "（字幕里不显示，也不算演唱）；括号里是和声、另一句歌词或补充说明时照常注音，不要设 hidden。",
+        "（字幕里不显示，也不算演唱）；括号里是和声、另一句歌词或补充说明时照常注音，不要设 hidden。"
+        "括号里的读音即使是方言、琉球语（うちなーぐち）或其他非标准读法（如 くゎっちー、ちゅら），也必须原样采用，"
+        "不要改成标准日语发音，不要因读法少见而标 uncertain。",
         "用阿拉伯数字写的数字也要注音，按歌里实际的唱法写成假名（24＝にじゅうよん 或 にじゅうよ，3＝さん，"
         "英语唱法 1＝わん），units 按拍切分；current_segments 里数字的读音只是常见读法，不一定是歌里的唱法。",
         "卡拉OK字幕里一行放不下时需要折成两行：歌词行较长（约 18 个字以上）时，在最适合换行的位置（意思和节奏的停顿处），"
