@@ -159,15 +159,20 @@ def _loudness(x: np.ndarray, sr: int) -> float:
 
 def splice_instrumental(original_path: Path | str, instrumental_path: Path | str,
                         out_path: Path | str, gaps: Sequence[tuple[float, float]],
-                        *, fade: float = FADE_S, match_level: bool = False, cancel=None) -> dict:
+                        *, fade: float = FADE_S, match_level: bool = False,
+                        preserve_full_range: bool = False, final_pcm: bool = False, cancel=None) -> dict:
     """Original sound in ``gaps``, the separated instrumental elsewhere → WAV.
+
+    Fades stay inside safe gaps. Explicit keep-vocal marks can request the full
+    original across the line, with fades outside it. Intermediate WAVs preserve
+    float headroom for the mix bus. Only the final playback/download uses PCM.
 
     With ``match_level`` each replaced stretch is scaled so its loudness matches the surrounding
     instrumental (the separation model's output usually sits at a different level than the
     original), so the switch to the original does not jump; the gain follows through the
     crossfade, and the local level comes from up to 8 s on either side of the stretch."""
-    od, sr = load_audio(original_path, cancel=cancel)
-    idata, _ = load_audio(instrumental_path, target_sr=sr, cancel=cancel)
+    idata, sr = load_audio(instrumental_path, cancel=cancel)
+    od, _ = load_audio(original_path, target_sr=sr, cancel=cancel)
     if od.shape[0] > 2 or idata.shape[0] > 2:
         od, idata = to_stereo(od), to_stereo(idata)
     if od.shape[0] != idata.shape[0]:  # mono ↔ stereo
@@ -177,28 +182,39 @@ def splice_instrumental(original_path: Path | str, instrumental_path: Path | str
             idata = np.repeat(idata, od.shape[0], axis=0)
         else:
             idata = idata[: od.shape[0]]
-    n = min(od.shape[1], idata.shape[1])
-    od, idata = od[:, :n], idata[:, :n]
-    g = np.zeros(n, dtype=np.float32)
-    ramp_n = max(1, int(fade * sr))
-    ramp = np.sin(np.linspace(0.0, np.pi / 2, ramp_n)).astype(np.float32)  # 0→1, equal-power with the complement
-    og = np.ones(n, dtype=np.float32)  # gain of the original inside each replaced stretch
-    for a, b in gaps:
-        ia, ib = int(a * sr), min(int(b * sr), n)
+    n = idata.shape[1]
+    shared = min(n, od.shape[1])
+    gaps = normalize_ranges(gaps, shared / sr)
+    g = np.zeros(shared, dtype=np.float32)
+    og = np.ones(shared, dtype=np.float32)
+    ramp_n = max(0, round(fade * sr))
+    spans = [(int(np.ceil(a * sr - 1e-7)), min(shared, round(b * sr))) for a, b in gaps]
+
+    def ramp(count: int) -> np.ndarray:
+        return np.sin(np.linspace(0.0, np.pi / 2, count, dtype=np.float32))
+
+    for ia, ib in spans:
         if ib <= ia:
             continue
         g[ia:ib] = 1.0
-        if ia >= ramp_n:
-            g[ia - ramp_n:ia] = ramp          # instrumental → original
-        if ib + ramp_n <= n:
-            g[ib:ib + ramp_n] = ramp[::-1]    # original → instrumental
+        if preserve_full_range:
+            left = min(ia, ramp_n)
+            right = min(shared - ib, ramp_n)
+            g[ia - left:ia] = ramp(left)
+            g[ib:ib + right] = ramp(right)[::-1]
+        else:
+            # Never allow the original into a rejected frame, even for a short gap.
+            width = min(ramp_n, (ib - ia) // 2)
+            if width and ia > 0:
+                g[ia:ia + width] = ramp(width)
+            if width and ib < n:
+                g[ib - width:ib] = ramp(width)[::-1]
     if match_level and gaps:
         im = idata.astype(np.float64).mean(axis=0)
         om = od.astype(np.float64).mean(axis=0)
         global_target = _loudness(idata, sr)
         look = int(8 * sr)
-        for a, b in gaps:
-            ia, ib = int(a * sr), min(int(b * sr), n)
+        for ia, ib in spans:
             if ib <= ia:
                 continue
             seg = om[ia:ib]
@@ -213,11 +229,16 @@ def splice_instrumental(original_path: Path | str, instrumental_path: Path | str
             if target > 1e-6:
                 target *= 10.0 ** (LEVEL_MATCH_TRIM_DB / 20.0)
                 gain = min(4.0, max(0.2, target / seg_rms))
-                oa, ob = max(0, ia - ramp_n), min(n, ib + ramp_n)
-                og[oa:ob] = gain
+                pad = ramp_n if preserve_full_range else 0
+                og[max(0, ia - pad):ib + pad] = gain
     # equal-power crossfade (g² + (1-g²) = 1): no level dip halfway between the two mixes
-    out = od * og * g + idata * np.sqrt(np.clip(1.0 - g * g, 0.0, 1.0))
-    write_wav(out_path, out, sr, subtype="PCM_16")
+    out = idata
+    out[:, :shared] = od[:, :shared] * og * g + idata[:, :shared] * np.sqrt(np.clip(1.0 - g * g, 0.0, 1.0))
+    if final_pcm:
+        peak = float(np.max(np.abs(out), initial=0))
+        if peak > 1.0:
+            out *= 10 ** (-0.3 / 20) / peak
+    write_wav(out_path, out, sr, subtype="PCM_16" if final_pcm else "FLOAT")
     return {"path": str(out_path), "gaps": [(round(a, 3), round(b, 3)) for a, b in gaps],
             "sample_rate": sr, "num_samples": int(n),
             "level_matched": bool(match_level)}

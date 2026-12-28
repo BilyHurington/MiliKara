@@ -83,11 +83,13 @@ def test_splice_crossfade_fades_the_right_way(tmp_path):
     write_wav(ip, inst, sr)
     splice_instrumental(op, ip, out, [(0.4, 0.8)], fade=0.1)
     got, _ = load_audio(out)
-    # deep into the fade-in (0.398 s) the original already dominates; before the fade (0.29 s) it does not
+    # Auto-splice fades are fully inside the safe gap, including at its last sample.
     def closer_to_orig(ts: float) -> bool:
         i = int(ts * sr)
         return abs(got[0, i] - orig[0, i]) < abs(got[0, i] - inst[0, i])
-    assert closer_to_orig(0.398) and closer_to_orig(0.802)
+    assert closer_to_orig(0.498) and closer_to_orig(0.702)
+    np.testing.assert_array_equal(got[:, :3200], load_audio(ip)[0][:, :3200])
+    np.testing.assert_array_equal(got[:, 6400:], load_audio(ip)[0][:, 6400:])
     assert not closer_to_orig(0.295) and not closer_to_orig(0.905)
     # no click at the boundaries: per-sample steps stay in the material's own range (440 Hz at 8 kHz ≤ ~0.24)
     for edge in (0.4, 0.8):
@@ -190,3 +192,56 @@ def test_trim_audible_gaps_quiet_gap_passes_and_silent_vocals_disable():
     assert kept == [(40.0, 60.0)] and rejected == []
     kept, rejected = trim_audible_gaps([(40.0, 60.0)], np.zeros(60 * sr, dtype=np.float32), sr)
     assert kept == [(40.0, 60.0)] and rejected == []
+
+
+def test_safe_fades_keep_rejected_singing_silent(tmp_path):
+    from kara_align.audio.splice import trim_audible_gaps
+
+    sr = 8000
+    vocals = np.zeros(60 * sr, dtype=np.float32)
+    vocals[:40 * sr] = vocals[45 * sr:47 * sr] = vocals[58 * sr:] = 0.5
+    kept, rejected = trim_audible_gaps([(40, 60)], vocals, sr)
+    assert rejected == [(45, 47), (58, 60)]
+    orig = write_wav(tmp_path / "orig.wav", vocals + 0.1, sr)
+    inst = write_wav(tmp_path / "inst.wav", np.zeros_like(vocals), sr)
+    out = tmp_path / "mixed.wav"
+    splice_instrumental(orig, inst, out, kept)
+    data, _ = load_audio(out)
+    assert not data[:, vocals > 0].any()
+    assert data[0, 43 * sr] == pytest.approx(0.1, abs=1e-4)
+
+
+def test_splice_keeps_headroom_until_output(tmp_path):
+    import soundfile as sf
+    from kara_align.audio.mix import export_mix_wav
+
+    sr = 48000
+    t = np.arange(4 * sr) / sr
+    orig = write_wav(tmp_path / "orig.wav", 0.9 * np.sin(2 * np.pi * 440 * t), sr)
+    silence = write_wav(tmp_path / "silent.wav", t * 0, sr)
+    out = tmp_path / "spliced.wav"
+    splice_instrumental(orig, orig, out, [(1, 3)])
+    assert sf.info(out).subtype == "FLOAT"
+    mix = export_mix_wav(silence, out, tmp_path / "final.wav", p=0)
+    assert mix.peak_before > 1.25 and mix.peak_after < 1 and mix.clipped_samples == 0
+    splice_instrumental(orig, orig, out, [(1, 3)], final_pcm=True)
+    assert sf.info(out).subtype == "PCM_16"
+    assert 0.96 < np.max(np.abs(load_audio(out)[0])) < 0.98
+
+
+@pytest.mark.parametrize("orig_sr,stem_sr", [(48000, 44100), (44100, 48000)])
+def test_keep_vocal_and_mix_at_stem_rate(tmp_path, monkeypatch, orig_sr, stem_sr):
+    from kara_align import service as S
+    from kara_align.models import Line, LyricsDoc
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = S.create_dir(tmp_path / "song", "t", "lrc")
+    for role, sr, freq in [("original", orig_sr, 440), ("vocals", stem_sr, 330), ("instrumental", stem_sr, 110)]:
+        wave = 0.1 * np.sin(2 * np.pi * freq * np.arange(sr * 4) / sr)
+        S.add_audio(h, write_wav(tmp_path / f"{role}.wav", wave, sr), role)
+    h.project.lyrics = LyricsDoc(lines=[Line(text="a", imported_start_ms=1000, imported_end_ms=3000, keep_vocal=True)])
+    target = tmp_path / "mix.wav"
+    S.export_mix(h, {"vocal_keep_pct": 0}, target, save=False)
+    mixed, sr = load_audio(target)
+    assert sr == stem_sr and mixed.shape[1] == 4 * sr
+    assert np.argmax(abs(np.fft.rfft(mixed[0, sr:2 * sr]))) == 440

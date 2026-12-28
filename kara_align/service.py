@@ -2216,7 +2216,8 @@ def _instrumental_with_keep(h: ProjectHandle, tmpdir: Path, inst: AudioAsset,
     from .audio.splice import splice_instrumental
 
     out = Path(tmpdir) / "instrumental-keep-vocal.wav"
-    splice_instrumental(asset_path(h, orig), path, out, ranges, match_level=True, cancel=cancel)
+    splice_instrumental(asset_path(h, orig), path, out, ranges, match_level=True,
+                        preserve_full_range=True, cancel=cancel)
     return out
 
 
@@ -2559,7 +2560,8 @@ def export_audio_wav(h: ProjectHandle, asset: AudioAsset) -> Path:
     if not out.exists():
         tmp = out.with_name(f".{out.stem}.{new_id()}.tmp.wav")
         try:
-            splice_instrumental(asset_path(h, orig), asset_path(h, asset), tmp, ranges, match_level=True)
+            splice_instrumental(asset_path(h, orig), asset_path(h, asset), tmp, ranges, match_level=True,
+                                preserve_full_range=True, final_pcm=True)
             os.replace(tmp, out)
         finally:
             tmp.unlink(missing_ok=True)
