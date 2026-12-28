@@ -51,6 +51,9 @@ describe('manual edits with undo/redo', () => {
     const lineId = r.units[0].line_id;
     const units = r.units.filter((u) => u.line_id === lineId);
     const startMs = units[0].start_ms! + 100;
+    // Legacy results could have a dormant manual time different from the displayed one.
+    units[1].manual = { start_ms: 500, end_ms: 800, locked: false, at: '', note: '' };
+    const other = r.units.find((u) => u.line_id !== lineId)!;
     const aligned = units.map((u) => ({
       ...structuredClone(u),
       start_ms: u.start_ms! + 100,
@@ -65,11 +68,12 @@ describe('manual edits with undo/redo', () => {
     const api = mockApi({
       [`POST /api/projects/${useApp.getState().pid}/results/${r.id}/lines/${lineId}/align-sequence`]: () => ({
         units: aligned,
+        low_confidence_unit_ids: [other.unit_id],
         lines: [line, { ...r.lines[1], flags: ['line_overlap'] }, ...r.lines.slice(2)],
         issues: [{ code: 'line_overlap', line_id: r.lines[1].line_id }],
       }),
       [`POST /api/projects/${useApp.getState().pid}/results/${r.id}/lines/${lineId}/restore`]: () => ({
-        units, lines: r.lines, issues: r.issues,
+        units, lines: r.lines, issues: r.issues, low_confidence_unit_ids: [],
       }),
     });
 
@@ -84,9 +88,14 @@ describe('manual edits with undo/redo', () => {
       items: aligned.map((u) => expect.objectContaining({ uid: u.unit_id, after: u.manual })),
     });
     expect(currentResult()!.lines[1].flags).toContain('line_overlap');
+    const flags = () => currentResult()!.units.find((u) => u.unit_id === other.unit_id)!.flags;
+    expect(flags()).toContain('low_confidence');
     await undo();
+    expect(flags()).not.toContain('low_confidence');
     expect(api.find('POST', '/restore')).toHaveLength(1);
-    expect(api.find('POST', '/restore')[0].body.manuals).toEqual(Object.fromEntries(units.map((u) => [u.unit_id, u.manual])));
+    const manuals = api.find('POST', '/restore')[0].body.manuals;
+    expect(manuals[units[1].unit_id]).toBeNull();
+    expect(manuals[units[0].unit_id]).toEqual(units[0].manual);
     expect(currentResult()!.issues).toEqual(r.issues);
     expect(currentResult()!.lines).toEqual(r.lines);
     await redo();

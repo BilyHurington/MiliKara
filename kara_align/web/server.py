@@ -2017,6 +2017,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             result = S.get_result(h, rid)
             return {
                 "units": [u.model_dump(mode="json") for u in units],
+                "low_confidence_unit_ids": [u.unit_id for u in result.units if "low_confidence" in u.flags],
                 "line": next(lt.model_dump(mode="json") for lt in result.lines if lt.line_id == lid),
                 "lines": [lt.model_dump(mode="json") for lt in result.lines],
                 "issues": [i.model_dump(mode="json") for i in result.issues],

@@ -11,7 +11,13 @@ import { api } from '@/lib/api';
 import type { AlignmentResult, Issue, LineTiming, ManualEdit, ProjectView, UnitTiming } from '@/lib/types';
 import { currentResult, patchResult, resultFrom, run, setPV, toast, useApp, type UndoEntry } from './app';
 
-type SequenceResult = { units: UnitTiming[]; lines: LineTiming[]; issues: Issue[] };
+type SequenceResult = { units: UnitTiming[]; lines: LineTiming[]; issues: Issue[]; low_confidence_unit_ids: string[] };
+
+// Legacy reruns could retain an inactive, unlocked manual edit alongside fresh model times.
+function activeManual(u: UnitTiming) {
+  const m = u.manual;
+  return m && (m.locked || (m.start_ms === u.start_ms && m.end_ms === u.end_ms)) ? m : null;
+}
 
 function applyUnits(pid: string, rid: string, updated: UnitTiming[], sequence?: SequenceResult) {
   const pv = useApp.getState().pv;
@@ -19,7 +25,13 @@ function applyUnits(pid: string, rid: string, updated: UnitTiming[], sequence?: 
   const r = pv.project.results.find((x) => x.id === rid);
   if (!r) return;
   const updatedById = new Map(updated.map((u) => [u.unit_id, u]));
-  const units = r.units.map((u) => updatedById.get(u.unit_id) ?? u);
+  const low = sequence && new Set(sequence.low_confidence_unit_ids);
+  const units = r.units.map((u) => {
+    const changed = updatedById.get(u.unit_id);
+    if (changed) return changed;
+    if (!low || low.has(u.unit_id) === u.flags.includes('low_confidence')) return u;
+    return { ...u, flags: low.has(u.unit_id) ? [...u.flags, 'low_confidence'] : u.flags.filter((f) => f !== 'low_confidence') };
+  });
   const changedLines = new Set(updated.map((u) => u.line_id));
   const lines = sequence?.lines ?? r.lines.map((l) => {
     if (!changedLines.has(l.line_id)) return l;
@@ -108,7 +120,7 @@ export function alignLineSequence(lineId: string, startMs: number, rid = current
   return serial(() => run(async () => {
     const r = useApp.getState().pv?.project.results.find((x) => x.id === rid);
     const lineUnits = (r?.units ?? []).filter((u) => u.line_id === lineId);
-    const before = new Map(lineUnits.map((u) => [u.unit_id, u.manual ?? null]));
+    const before = new Map(lineUnits.map((u) => [u.unit_id, activeManual(u)]));
     const response = await api.post<SequenceResult>(
       `/api/projects/${pid}/results/${rid}/lines/${lineId}/align-sequence`,
       { start_ms: startMs },

@@ -619,26 +619,26 @@ def _carry_manual(units: list[UnitTiming], prev: Optional[AlignmentResult], same
             continue
         placed.add(p.unit_id)
         u.manual_history = [m.model_copy() for m in p.manual_history]
+        if p.manual is not None and p.manual not in u.manual_history:
+            u.manual_history.append(p.manual.model_copy())
         if not same_timeline:
             if p.manual is not None:
-                if not any(m == p.manual for m in u.manual_history):
-                    u.manual_history.append(p.manual.model_copy())
                 not_applied.append(u)
             continue
-        if u.line_id in force_realign:
-            u.manual = None
+        # An unlocked edit is history only after rerunning. Treating it as active
+        # makes undo of a later line edit restore a time the user never saw.
+        if u.line_id in force_realign or p.manual is None or not p.manual.locked:
             continue
-        u.manual = p.manual.model_copy() if p.manual else None
-        if p.reading != u.reading and u.manual is not None:
+        u.manual = p.manual.model_copy()
+        if p.reading != u.reading:
             issues.append(Issue(code="manual_reading_changed", severity="warning", line_id=u.line_id,
                                 unit_id=u.unit_id,
                                 message=f"读音已从「{p.reading}」改为「{u.reading}」，人工时间仍保留"))
-        if u.manual is not None and u.manual.locked:
-            u.start_ms, u.end_ms = u.manual.start_ms, u.manual.end_ms
-            if "manual" not in u.flags:
-                u.flags.append("manual")
-            if u.status in ("failed",) and u.start_ms is not None:
-                u.flags.append("model_failed")
+        u.start_ms, u.end_ms = u.manual.start_ms, u.manual.end_ms
+        if "manual" not in u.flags:
+            u.flags.append("manual")
+        if u.status == "failed" and u.start_ms is not None:
+            u.flags.append("model_failed")
     if not_applied:
         issues.append(Issue(code="manual_audio_changed", severity="warning",
                             message=f"原曲已更换：上一结果中 {len(not_applied)} 个单元的人工时间属于旧音频，"

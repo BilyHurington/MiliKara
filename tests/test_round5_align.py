@@ -684,3 +684,43 @@ def test_ai_reply_can_suggest_where_a_long_line_wraps():
     new.lines[1].segments[2].wrap_before = False
     assert new.reading_revision() == new.model_copy(deep=True).reading_revision()
     assert [s.reading for s in new.lines[1].segments] == ["そらを", None, "みてた"]
+
+
+def test_sequence_undo_does_not_resurrect_unlocked_times_after_rerun(tmp_path):
+    h = _project(tmp_path, "きみと")
+    first = S.run_align(h)
+    uid = first.units[0].unit_id
+    edits.set_manual(first, uid, 500, 800)
+    edits.set_lock(first, uid, False)
+    result = S.run_align(h)
+    lid = result.lines[0].line_id
+    assert result.units[0].manual is None
+    before = {u.unit_id: u.manual for u in result.units}
+    S.align_line_sequence(h, result.id, lid, 1000)
+    S.restore_line(h, result.id, lid, before)
+    saved = S.open_dir(h.dir).project.result().units[0]
+    assert (saved.start_ms, saved.end_ms, saved.manual) == (1000, 1200, None)
+    assert any((e.start_ms, e.end_ms, e.locked) == (500, 800, False) for e in saved.manual_history)
+
+
+@pytest.mark.parametrize("edit_index", [6, 0])
+def test_sequence_undo_recomputes_song_wide_confidence(tmp_path, edit_index):
+    ScriptedBackend.default_script = [
+        ("kimito" if i != 6 else "aaaaaa", 100 + i * 400, 400 + i * 400) for i in range(14)
+    ]
+    h = _project(tmp_path, "きみと\n" * 14)
+    result = S.run_align(h)
+
+    def confidence(r):
+        return ([i.line_id for i in r.issues if i.code == "low_confidence"],
+                [u.line_id for u in r.units if "low_confidence" in u.flags])
+
+    original = confidence(result)
+    assert original == (["L0007"], ["L0007"] * 3)
+    line = result.lines[edit_index]
+    before = {u.unit_id: None for u in result.units if u.line_id == line.line_id}
+    S.align_line_sequence(h, result.id, line.line_id, line.start_ms)
+    # Hand-editing a whole line leaves only 39 score samples, below the required 40.
+    assert confidence(result) == ([], [])
+    S.restore_line(h, result.id, line.line_id, before)
+    assert confidence(S.open_dir(h.dir).project.result()) == original

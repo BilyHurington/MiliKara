@@ -3738,6 +3738,8 @@ def _recheck_adopted(p: Project, target: AlignmentResult, line_ids: list[str], s
             pending.add(voice)
     keep = []
     for i in target.issues:
+        if i.code == "low_confidence":
+            continue
         if i.line_id in ids and (i.code in chk.CHECK_CODES or i.code in ("unstable_boundary", "decode_failed",
                                                                          "boundary_conflict", "tail_unresolved",
                                                                          "mode_disagree")):
@@ -3772,6 +3774,12 @@ def _recheck_adopted(p: Project, target: AlignmentResult, line_ids: list[str], s
     cov_issues, _ = chk.check_coverage(units, [lines_by_id[x] for x in line_ids if x in lines_by_id], cfg)
     new = (chk.check_units(units, cfg) + chk.check_line_gaps(units, cfg) + cov_issues
            + chk.check_unit_order(units, voices))
+    # Confidence uses the song-wide score distribution and excludes manual units.
+    # Even an edit to another line can change the sample count or threshold.
+    for u in target.units:
+        if "low_confidence" in u.flags:
+            u.flags.remove("low_confidence")
+    new += chk.check_confidence(target.units)
     # line checks look at neighbours too: run them on copies, take over what concerns these lines
     copies = [lt.model_copy(deep=True) for lt in target.lines]
     for c in copies:

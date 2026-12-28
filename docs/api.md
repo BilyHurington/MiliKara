@@ -267,7 +267,7 @@ Every `url` returned for an exported file (mix, video, burn, task video, this li
 | POST | `/api/projects/{pid}/results/{rid}/units/{uid}/lock` | `{locked}` | `UnitTiming`; 400 when the unit has no times to lock |
 | POST | `/api/projects/{pid}/results/{rid}/units/{uid}/restore` | `{manual: ManualEdit\|null}` | `UnitTiming` (undo/redo support) |
 | POST | `/api/projects/{pid}/results/{rid}/lines/{lid}/retime` | `{start_ms?, end_ms?}` | `{units: [UnitTiming]}`: the line's timed units shifted so the first starts at `start_ms`, or with `end_ms` too mapped onto `[start_ms, end_ms)` (proportions kept; `end_ms` alone moves only the end); each becomes a locked manual edit. 400 when the line has no timed units or the times are out of order / past the audio. Stale results return 409. |
-| POST | `/api/projects/{pid}/results/{rid}/lines/{lid}/align-sequence` | `{start_ms}` | `{units, line, lines, issues}` with updated units and complete line diagnostics. Aligns the first unit to `start_ms`, preserves durations and pauses, and closes overlaps. |
+| POST | `/api/projects/{pid}/results/{rid}/lines/{lid}/align-sequence` | `{start_ms}` | `{units, line, lines, issues, low_confidence_unit_ids}` with updated units, complete line diagnostics and song-wide low-confidence flags. Aligns the first unit to `start_ms`, preserves durations and pauses, and closes overlaps. |
 | POST | `/api/projects/{pid}/results/{rid}/lines/{lid}/restore` | `{manuals: {unit_id: ManualEdit or null}}` | Restores every unit of the line atomically and returns the same response as `align-sequence`. |
 | POST | `/api/projects/{pid}/results/{rid}/units/retime` | `{unit_ids, start_ms?, end_ms?}` | `{units: [UnitTiming]}`: the same for any set of timed units (may span lines), taken together by their outer edges. Stale results return 409. Selections spanning multiple voices return 400. |
 | POST | `/api/projects/{pid}/results/{rid}/adopt` | `{from_result_id?, candidate_id?, line_ids: [str], override_locked?: bool}` | `AlignmentResult` (copies unit times of the lines from a local rerun or candidate; locked units are untouched unless `override_locked` is true for lines marked as bounded re-alignments). Invalid, incomplete, or outdated replacements fail the whole request. Rerun older bounded results lacking a parent timing revision before replacing locked units. |
@@ -291,9 +291,10 @@ outro): lyrics the text lacks (a backing vocal, an ad-lib, a repeat written once
 that put a line over it drops it. Both warnings count among the simple-mode task's "建议检查".
 
 `AlignmentResult.stats` includes `algorithm` (currently `"kara-align-decoder/4"`), `original_sha256` (the original recording the
-times refer to) and `detail_revision`. Manual edits of the previous result are applied before the checks run; they are not
-carried to a different original (issue `manual_audio_changed`, the edits stay in the unit's `manual_history`), follow a reading
-change by position inside the segment (`manual_reading_changed`) or are reported as dropped (`manual_dropped`). A segment with
+times refer to) and `detail_revision`. On rerun, unlocked edits remain in history only. Locked edits carry over before
+checks run. A different original leaves those edits in `manual_history` and raises `manual_audio_changed`. When readings
+change, edits follow the unit's position within the segment (`manual_reading_changed`) or are reported as dropped
+(`manual_dropped`). A segment with
 letters / digits but no reading gives `segment_no_reading`; lines whose LRC time is after the end of the audio are left out
 (`lines_after_audio`).
 
