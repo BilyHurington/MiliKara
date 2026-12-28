@@ -3689,17 +3689,19 @@ def adopt_lines(h: ProjectHandle, result_id: str, line_ids: list[str], *, from_r
         for i, u in enumerate(target.units):
             if u.unit_id in by_id and (override_locked or not u.locked):
                 newu = by_id[u.unit_id].model_copy(deep=True)
+                # Adopting new times retires the target's unlocked override. Keep
+                # the target history, never the rerun's manual state or flags.
                 newu.manual_history = list(u.manual_history)
+                if u.manual is not None and u.manual not in newu.manual_history:
+                    newu.manual_history.append(u.manual.model_copy())
                 if override_locked:
                     from .models import ManualEdit
 
                     newu.manual_history.append(ManualEdit(start_ms=u.start_ms, end_ms=u.end_ms, locked=u.locked,
                                                         note="按边界重排替换前"))
-                    newu.manual = None
-                    newu.flags = [f for f in newu.flags if f != "manual" and not f.startswith("manual-resolved:")]
-                else:
-                    newu.manual = u.manual
-                newu.flags = [f for f in newu.flags if f != "adopted"] + ["adopted"]
+                newu.manual = None
+                newu.flags = [f for f in newu.flags if f not in ("manual", "adopted")
+                              and not f.startswith("manual-resolved:")] + ["adopted"]
                 target.units[i] = newu
                 adopted += 1
         for i, lt in enumerate(target.lines):

@@ -68,14 +68,15 @@ def set_manual(result: AlignmentResult, unit_id: str, start_ms: Optional[int], e
 
 def set_lock(result: AlignmentResult, unit_id: str, locked: bool) -> UnitTiming:
     ut = _unit(result, unit_id)
-    if ut.manual is None:
-        if not locked:
-            return ut
-        if ut.start_ms is None or ut.end_ms is None:
-            # nothing to confirm: a failed / unaligned unit needs times first
-            raise EditError("该单元没有时间，无法锁定；请先设置开始和结束时间")
-        # lock the current (model) times as a manual confirmation
-        return set_manual(result, unit_id, ut.start_ms, ut.end_ms, locked=True, note="锁定当前时间")
+    if ut.manual is None and not locked:
+        return ut
+    if locked and (ut.start_ms is None or ut.end_ms is None):
+        raise EditError("该单元没有时间，无法锁定；请先设置开始和结束时间")
+    if ut.manual is None or (ut.manual.start_ms, ut.manual.end_ms) != (ut.start_ms, ut.end_ms):
+        # Older adopted results may still have the previous, inactive manual time.
+        # A lock always confirms what is currently shown on the waveform.
+        return set_manual(result, unit_id, ut.start_ms, ut.end_ms, locked=locked,
+                          note="锁定当前时间" if locked else "解锁当前时间")
     edit = ut.manual.model_copy(update={"locked": locked})
     ut.manual = edit
     ut.manual_history.append(edit)

@@ -13,10 +13,13 @@ import { currentResult, patchResult, resultFrom, run, setPV, toast, useApp, type
 
 type SequenceResult = { units: UnitTiming[]; lines: LineTiming[]; issues: Issue[]; low_confidence_unit_ids: string[] };
 
-// Legacy reruns could retain an inactive, unlocked manual edit alongside fresh model times.
-function activeManual(u: UnitTiming) {
+// Legacy reruns and adoptions could retain a dormant edit, sometimes even locked.
+// Undo restores the visible range and lock state without reviving that old time.
+function activeManual(u?: UnitTiming): ManualEdit | null {
+  if (!u?.manual) return null;
   const m = u.manual;
-  return m && (m.locked || (m.start_ms === u.start_ms && m.end_ms === u.end_ms)) ? m : null;
+  if (m.start_ms === u.start_ms && m.end_ms === u.end_ms) return m;
+  return m.locked ? { ...m, start_ms: u.start_ms, end_ms: u.end_ms } : null;
 }
 
 function applyUnits(pid: string, rid: string, updated: UnitTiming[], sequence?: SequenceResult) {
@@ -71,7 +74,7 @@ async function edit(rid: string | undefined, uid: string, label: (ut: UnitTiming
   const pid = useApp.getState().pid;
   if (!rid || !pid) return;
   await serial(() => run(async () => {
-    const before = unitOf(rid, uid)?.manual ?? null;
+    const before = activeManual(unitOf(rid, uid));
     const ut = await call(pid, rid);
     applyUnit(pid, rid, ut);
     if (useApp.getState().pid === pid) push({ rid, uid, before, after: ut.manual, label: label(ut) });
@@ -103,7 +106,7 @@ function retime(rid: string | undefined, unitIds: string[], url: (pid: string, r
   return serial(() => run(async () => {
     const r = useApp.getState().pv?.project.results.find((x) => x.id === rid);
     const ids = new Set(unitIds);
-    const before = new Map((r?.units ?? []).filter((u) => ids.has(u.unit_id)).map((u) => [u.unit_id, u.manual ?? null]));
+    const before = new Map((r?.units ?? []).filter((u) => ids.has(u.unit_id)).map((u) => [u.unit_id, activeManual(u)]));
     const res = await api.post<{ units: UnitTiming[] }>(url(pid, rid), body);
     applyUnits(pid, rid, res.units);
     if (useApp.getState().pid !== pid || !res.units.length) return;

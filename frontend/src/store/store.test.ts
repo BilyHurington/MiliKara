@@ -53,6 +53,7 @@ describe('manual edits with undo/redo', () => {
     const startMs = units[0].start_ms! + 100;
     // Legacy results could have a dormant manual time different from the displayed one.
     units[1].manual = { start_ms: 500, end_ms: 800, locked: false, at: '', note: '' };
+    units[2].manual = { ...units[1].manual, locked: true };
     const other = r.units.find((u) => u.line_id !== lineId)!;
     const aligned = units.map((u) => ({
       ...structuredClone(u),
@@ -95,6 +96,9 @@ describe('manual edits with undo/redo', () => {
     expect(api.find('POST', '/restore')).toHaveLength(1);
     const manuals = api.find('POST', '/restore')[0].body.manuals;
     expect(manuals[units[1].unit_id]).toBeNull();
+    expect(manuals[units[2].unit_id]).toMatchObject({
+      start_ms: units[2].start_ms, end_ms: units[2].end_ms, locked: true,
+    });
     expect(manuals[units[0].unit_id]).toEqual(units[0].manual);
     expect(currentResult()!.issues).toEqual(r.issues);
     expect(currentResult()!.lines).toEqual(r.lines);

@@ -755,3 +755,42 @@ def test_adoption_validates_result_after_preserving_locks(tmp_path):
     with pytest.raises(S.ServiceError, match="锁定时间冲突"):
         S.adopt_lines(h, target.id, [last.line_id], candidate_id=candidate.id)
     assert S.open_dir(h.dir).project.result().model_dump() == before
+
+
+@pytest.mark.parametrize("legacy", ["none", "unlocked", "locked"])
+def test_lock_and_sequence_undo_preserve_adopted_time_after_unlock(tmp_path, legacy):
+    from kara_align.project import edits
+
+    h = _project(tmp_path, "plain")
+    target = S.run_align(h)
+    lid, uid = target.lines[0].line_id, target.units[0].unit_id
+    edits.set_manual(target, uid, 500, 800)
+    unlocked = edits.set_lock(target, uid, False).manual
+    history = list(target.units[0].manual_history)
+    part = S.run_align(h, line_ids=[lid])
+    S.adopt_lines(h, target.id, [lid], from_result_id=part.id)
+    unit = target.units[0]
+    assert unit.manual is None and "manual" not in unit.flags
+    assert unit.manual_history == history
+    assert (unit.start_ms, unit.end_ms) == (1000, 1200)
+    if legacy != "none":
+        unit.manual = unlocked.model_copy(update={"locked": legacy == "locked"})
+    h.save()
+    h = S.open_dir(h.dir)
+    if legacy == "locked":
+        # No additional lock click is necessary for an already confirmed time.
+        target = S.run_align(h)
+        locked = target.units[0]
+    else:
+        target = h.project.result()
+        locked = edits.set_lock(target, uid, True)
+    assert locked.locked and (locked.manual.start_ms, locked.manual.end_ms) == (1000, 1200)
+    assert locked.manual_history[:len(history)] == history
+    before = {u.unit_id: u.manual.model_dump() if u.manual else None for u in target.units if u.line_id == lid}
+    S.align_line_sequence(h, target.id, lid, 1300)
+    S.restore_line(h, target.id, lid, before)
+    h = S.open_dir(h.dir)
+    saved = h.project.result().units[0]
+    assert (saved.start_ms, saved.end_ms, saved.locked) == (1000, 1200, True)
+    rerun = S.run_align(h).units[0]
+    assert (rerun.start_ms, rerun.end_ms, rerun.locked) == (1000, 1200, True)

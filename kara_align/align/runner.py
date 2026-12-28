@@ -630,6 +630,12 @@ def _carry_manual(units: list[UnitTiming], prev: Optional[AlignmentResult], same
         if u.line_id in force_realign or p.manual is None or not p.manual.locked:
             continue
         u.manual = p.manual.model_copy()
+        # Older versions could mark the pre-adoption time locked without ever
+        # displaying it. Carry the adopted interval the user actually confirmed.
+        if ("adopted" in p.flags and p.start_ms is not None and p.end_ms is not None
+                and (p.start_ms, p.end_ms) != (p.manual.start_ms, p.manual.end_ms)):
+            u.manual.start_ms, u.manual.end_ms = p.start_ms, p.end_ms
+            u.manual_history.append(u.manual.model_copy())
         if p.reading != u.reading:
             issues.append(Issue(code="manual_reading_changed", severity="warning", line_id=u.line_id,
                                 unit_id=u.unit_id,
