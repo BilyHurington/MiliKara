@@ -4,13 +4,20 @@
 import { Eye, EyeOff, GitCompareArrows, Play, Sparkles } from 'lucide-react';
 import { api } from '@/lib/api';
 import { fmtMs, fmtRelative } from '@/lib/format';
-import type { AlignmentResult, Candidate } from '@/lib/types';
+import type { AlignmentResult, Candidate, UnitTiming } from '@/lib/types';
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import { ppath, refreshProject, run, toast, useApp, useResultById } from '@/store/app';
 import { forgetEdits } from '@/store/edits';
 import { Badge, Button, EmptyState, IconButton, Tip } from '@/components/ui';
 import { unitsRange } from './helpers';
+
+function validTimings(parent: AlignmentResult, lineId: string, units: UnitTiming[]) {
+  const target = parent.units.filter((u) => u.line_id === lineId);
+  return units.length > 0 && units.length === target.length && units.every((u, i) =>
+    u.line_id === lineId && u.unit_id === target[i].unit_id && u.status === 'ok'
+    && u.start_ms !== null && u.end_ms !== null && u.start_ms >= (units[i - 1]?.end_ms ?? 0) && u.end_ms > u.start_ms);
+}
 
 function listen(units: { start_ms: number | null; end_ms: number | null }[]) {
   const r = unitsRange(units);
@@ -64,7 +71,7 @@ function CandidateRow({ c, result, shown }: { c: Candidate; result: AlignmentRes
         onClick={() => useApp.setState({ candidateId: shown ? null : c.id, compareWithId: null })}>
         {shown ? '隐藏对比' : '在波形上对比'}
       </Button>
-      <Button size="xs" variant="outline" disabled={result.stale}
+      <Button size="xs" variant="outline" disabled={result.stale || !validTimings(result, c.line_id, c.units)}
         onClick={() => void adopt(result.id, { candidate_id: c.id, line_ids: [c.line_id] }, `候选「${c.label}」`)}>
         采用
       </Button>
@@ -90,7 +97,7 @@ export function RerunsPanel({ result, lineId }: { result: AlignmentResult; lineI
   }
   return (
     <div className="space-y-2">
-      <p className="text-xs text-muted">采用时只复制未锁定单元的时间；人工锁定的单元永远不会被覆盖。</p>
+      <p className="text-xs text-muted">普通重跑保留人工锁定时间。采用按边界重排的结果会替换本行全部时间，保留修改历史。</p>
       {reruns.map((r) => (
         <RerunRow key={r.id} rid={r.id} parent={result} lineId={lineId} comparing={compareWithId === r.id} created={r.created} stale={r.stale} />
       ))}
@@ -106,6 +113,9 @@ function RerunRow({ rid, parent, lineId, comparing, created, stale }: {
   const lines = r.coverage.line_ids.length ? r.coverage.line_ids : [...new Set(r.units.map((u) => u.line_id))];
   const hasLine = !!lineId && lines.includes(lineId);
   const lineUnits = hasLine ? r.units.filter((u) => u.line_id === lineId) : [];
+  const timing = r.lines.find((l) => l.line_id === lineId);
+  const valid = !!lineId && timing?.status === 'ok' && validTimings(parent, lineId, lineUnits)
+    && timing.start_ms === lineUnits[0].start_ms && timing.end_ms === lineUnits.at(-1)?.end_ms;
   const failed = r.units.filter((u) => u.status !== 'ok').length;
   const reassignsLine = !!lineId && (r.stats.force_realign_line_ids as string[] | undefined)?.includes(lineId) === true;
   return (
@@ -131,11 +141,12 @@ function RerunRow({ rid, parent, lineId, comparing, created, stale }: {
             {(() => { const x = unitsRange(lineUnits); return x ? `${fmtMs(x[0])} – ${fmtMs(x[1])}` : '无时间'; })()}
           </span>
           <IconButton size="xs" label="循环试听重跑结果" onClick={() => listen(lineUnits)}><Play className="size-3 fill-current" /></IconButton>
-          <Tip content={parent.stale ? '当前结果已过期，不能采用'
+          <Tip content={parent.stale || stale ? '结果已过期，不能采用'
+            : !valid ? timing?.reason || '重跑失败或时间不完整，不能采用'
             : reassignsLine ? '用重跑结果替换本行所有单元的时间（含原人工锁定）'
               : '把本行未锁定单元的时间替换为重跑结果'}>
             <span className="ml-auto">
-              <Button size="xs" variant="outline" disabled={parent.stale || stale}
+              <Button size="xs" variant="outline" disabled={parent.stale || stale || !valid}
                 onClick={() => void adopt(parent.id, {
                   from_result_id: rid, line_ids: [lineId], ...(reassignsLine ? { override_locked: true } : {}),
                 }, reassignsLine ? '按边界重排结果' : '重跑结果')}>

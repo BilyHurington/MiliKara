@@ -3292,6 +3292,13 @@ def _load_for_backend(h: ProjectHandle, asset: AudioAsset, sr: int) -> np.ndarra
     return data[0]
 
 
+def _timing_revision(result: AlignmentResult, lid: str) -> str:
+    """Only the selected line's edits invalidate a local rerun, including edits since undone."""
+    return stable_hash([u.model_dump(mode="json", include={"unit_id", "start_ms", "end_ms", "manual",
+                                                          "manual_history"})
+                        for u in result.units if u.line_id == lid])
+
+
 def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_role: Optional[str] = None,
               line_bounds: Optional[dict[str, tuple[int, int]]] = None,
               force_line_ids: Optional[list[str]] = None,
@@ -3466,6 +3473,8 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
         cancel.check()
     if line_ids:
         result.parent_result_id = previous.id if previous else None
+        if previous:
+            result.stats["parent_timing_revisions"] = {lid: _timing_revision(previous, lid) for lid in line_ids}
     with h.lock:
         h.project.results.append(result)
         if not line_ids:
@@ -3512,14 +3521,22 @@ def adopt_lines(h: ProjectHandle, result_id: str, line_ids: list[str], *, from_r
     """Copy unit times of ``line_ids`` from a rerun / candidate into ``result_id``."""
     with h.lock:
         target = get_result(h, result_id)
+        if target.stale:
+            raise ServiceError("当前结果已过期，请重新对齐")
+        if candidate_id and from_result_id:
+            raise ServiceError("只能指定一个采用来源")
+        src_lines = {}
+        src_issues: list[Issue] = []
         if candidate_id:
             if override_locked:
                 raise ServiceError("候选结果不能覆盖人工锁定单元")
-            cand = next((c for r in h.project.results for c in r.candidates if c.id == candidate_id), None)
+            cand = next((c for c in target.candidates if c.id == candidate_id), None)
             if cand is None:
                 raise ServiceError("没有该候选")
             source_units = cand.units
             line_ids = line_ids or [cand.line_id]
+            if line_ids != [cand.line_id]:
+                raise ServiceError("候选不属于所选行")
             label = f"candidate:{cand.label}"
             from .align.runner import PLAIN_CHECK_LABEL
 
@@ -3529,33 +3546,62 @@ def adopt_lines(h: ProjectHandle, result_id: str, line_ids: list[str], *, from_r
             src = get_result(h, from_result_id)
             if override_locked and not set(line_ids).issubset(set(src.stats.get("force_realign_line_ids", []))):
                 raise ServiceError("该重跑结果未按行首/行尾重排，不能覆盖人工锁定单元")
+            if src.stale or src.parent_result_id != target.id or src.id == target.id:
+                raise ServiceError("重跑结果已过期或不属于当前结果，请重新运行")
+            revisions = src.stats.get("parent_timing_revisions", {})
+            src_lines = {lt.line_id: lt for lt in src.lines}
+            for lid in line_ids:
+                lt = src_lines.get(lid)
+                if lt is None or lt.status != "ok" or lt.start_ms is None or lt.end_ms is None:
+                    raise ServiceError(f"行 {lid} 重跑失败或时间不完整，无法采用")
+                if (override_locked or lid in revisions) and revisions.get(lid) != _timing_revision(target, lid):
+                    raise ServiceError(f"行 {lid} 的时间已修改或候选来自旧版本，请重新运行")
+            src_issues = [i for i in src.issues if i.line_id in line_ids]
             source_units = src.units
             label = f"result:{from_result_id}"
             no_anchor = False
         else:
             raise ServiceError("需要 from_result_id 或 candidate_id")
-        by_id = {u.unit_id: u for u in source_units if u.line_id in set(line_ids)}
-        target_ids = {u.unit_id for u in target.units if u.line_id in set(line_ids)}
-        if set(by_id) != target_ids:
-            raise ServiceError("单元不一致（读音分组已变化），无法直接采用；请完整重跑")
+        # Validate the entire request before replacing even one timing.
+        if not line_ids or len(set(line_ids)) != len(line_ids):
+            raise ServiceError("请选择要采用的行，不能重复选择")
+        original = h.project.asset("original")
+        target_lines = {lt.line_id for lt in target.lines}
+        by_id: dict[str, UnitTiming] = {}
+        for lid in line_ids:
+            old = [u for u in target.units if u.line_id == lid]
+            new = [u for u in source_units if u.line_id == lid]
+            if lid not in target_lines or not old or len(old) != len(new):
+                raise ServiceError(f"行 {lid} 单元不完整，无法采用")
+            prev_end = 0
+            for u, incoming in zip(old, new):
+                if u.unit_id != incoming.unit_id or u.segment_id != incoming.segment_id or u.unit_id in by_id:
+                    raise ServiceError("单元不一致（读音分组已变化），无法直接采用；请完整重跑")
+                if (incoming.status != "ok" or incoming.start_ms is None or incoming.end_ms is None
+                        or not prev_end <= incoming.start_ms < incoming.end_ms
+                        or (original and incoming.end_ms > original.duration_ms)):
+                    raise ServiceError(f"行 {lid} 候选失败、时间不完整或无效，无法采用")
+                prev_end = incoming.end_ms
+                by_id[u.unit_id] = incoming
+            if lid in src_lines and (src_lines[lid].start_ms, src_lines[lid].end_ms) != (new[0].start_ms, prev_end):
+                raise ServiceError(f"行 {lid} 重跑时间与单元不一致，无法采用")
         adopted = 0
         for i, u in enumerate(target.units):
             if u.unit_id in by_id and (override_locked or not u.locked):
                 newu = by_id[u.unit_id].model_copy(deep=True)
+                newu.manual_history = list(u.manual_history)
                 if override_locked:
+                    from .models import ManualEdit
+
+                    newu.manual_history.append(ManualEdit(start_ms=u.start_ms, end_ms=u.end_ms, locked=u.locked,
+                                                        note="按边界重排替换前"))
                     newu.manual = None
                     newu.flags = [f for f in newu.flags if f != "manual" and not f.startswith("manual-resolved:")]
                 else:
-                    newu.manual, newu.manual_history = u.manual, u.manual_history
+                    newu.manual = u.manual
                 newu.flags = [f for f in newu.flags if f != "adopted"] + ["adopted"]
                 target.units[i] = newu
                 adopted += 1
-        src_lines = {}
-        src_issues: list[Issue] = []
-        if from_result_id:
-            src = get_result(h, from_result_id)
-            src_lines = {lt.line_id: lt for lt in src.lines}
-            src_issues = [i for i in src.issues if i.line_id in set(line_ids)]
         for i, lt in enumerate(target.lines):
             if lt.line_id in line_ids:
                 if lt.line_id in src_lines:

@@ -545,3 +545,57 @@ def test_bounded_rerun_preserves_hard_anchor(tmp_path):
     S.adopt_lines(h, full.id, [line.id], from_result_id=part.id, override_locked=True)
     saved = S.open_dir(h.dir).project.result().lines[1]
     assert saved.anchor_kind == "hard" and saved.anchor_ms == 3000 and saved.start_ms == 3080
+
+
+@pytest.mark.parametrize("bad", ["failed", "missing", "invalid", "duplicate", "other-parent"])
+def test_rejects_entire_invalid_adoption(tmp_path, bad):
+    from kara_align.project import edits
+
+    h = _project(tmp_path, "plain")
+    target = S.run_align(h)
+    ids = [line.line_id for line in target.lines]
+    edits.set_manual(target, target.units[0].unit_id, 910, 1210)
+    part = S.run_align(h, line_ids=ids, line_bounds=dict(zip(ids, [(900, 1900), (2950, 3950)])),
+                       force_line_ids=ids)
+    if bad == "failed":
+        part.units[-1].status = "failed"
+    elif bad == "missing":
+        part.units.pop()
+    elif bad == "invalid":
+        part.units[-1].end_ms = part.units[-1].start_ms
+    elif bad == "duplicate":
+        part.units.append(part.units[-1])
+    else:
+        part.parent_result_id = "another"
+    h.save()
+    before = target.model_dump()
+    with pytest.raises(S.ServiceError):
+        S.adopt_lines(h, target.id, ids, from_result_id=part.id, override_locked=True)
+    assert target.model_dump() == before == S.open_dir(h.dir).project.result().model_dump()
+
+
+def test_adoption_rejects_changed_parent_and_preserves_history_after_rerun(tmp_path):
+    from kara_align.project import edits
+
+    h = _project(tmp_path, "plain")
+    target = S.run_align(h)
+    lid = target.lines[1].line_id
+    uid = target.units[3].unit_id
+
+    def rerun():
+        return S.run_align(h, line_ids=[lid], line_bounds={lid: (2950, 3950)}, force_line_ids=[lid])
+
+    old = rerun()
+    edits.set_manual(target, uid, 2910, 3170, note="修改")
+    h.save()
+    with pytest.raises(S.ServiceError, match="已修改"):
+        S.adopt_lines(h, target.id, [lid], from_result_id=old.id, override_locked=True)
+    part = rerun()
+    h = S.open_dir(h.dir)
+    S.adopt_lines(h, target.id, [lid], from_result_id=part.id, override_locked=True)
+    saved = S.open_dir(h.dir).project.result()
+    unit = saved.units[3]
+    assert unit.manual is None
+    assert [m.note for m in unit.manual_history] == ["修改", "按边界重排替换前"]
+    edits.restore_manual(saved, uid, unit.manual_history[-1].model_dump())
+    assert (unit.start_ms, unit.end_ms, unit.locked) == (2910, 3170, True)

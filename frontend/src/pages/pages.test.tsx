@@ -429,7 +429,7 @@ describe('interactions', () => {
     expect(new Set(body.line_ids).size).toBe(2);
   });
 
-  it('review: adopting a bounded rerun requests replacement of locked units', async () => {
+  it.each([true, false])('review: a bounded rerun can replace locked units only when complete (%s)', async (complete) => {
     const pv = fixturePV();
     const parent = pv.project.results.find((r) => r.id === pv.project.active_result_id)!;
     const lineId = parent.lines[0].line_id;
@@ -439,6 +439,7 @@ describe('interactions', () => {
     rerun.coverage = { ...rerun.coverage, full: false, line_ids: [lineId] };
     rerun.lines = rerun.lines.filter((line) => line.line_id === lineId);
     rerun.units = rerun.units.filter((unit) => unit.line_id === lineId);
+    if (!complete) rerun.units.at(-1)!.status = 'failed';
     rerun.stats = { ...rerun.stats, force_realign_line_ids: [lineId] };
     pv.project.results.push(rerun);
     const summary = pv.view.results.find((r) => r.id === parent.id)!;
@@ -450,7 +451,12 @@ describe('interactions', () => {
       [`GET /api/projects/${PID}`]: () => pv,
     });
     renderUI(<RerunsPanel result={parent} lineId={lineId} />);
-    await userEvent.click(await screen.findByRole('button', { name: '采用并替换人工时间' }));
+    const adopt = await screen.findByRole('button', { name: '采用并替换人工时间' });
+    if (!complete) {
+      expect(adopt).toBeDisabled();
+      return;
+    }
+    await userEvent.click(adopt);
     await waitFor(() => expect(api.find('POST', `/results/${parent.id}/adopt`)).toHaveLength(1));
     expect(api.find('POST', `/results/${parent.id}/adopt`)[0].body).toMatchObject({
       from_result_id: rerun.id,
