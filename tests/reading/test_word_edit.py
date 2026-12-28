@@ -32,3 +32,28 @@ def test_conflict_and_bad_surface_leave_line_unchanged():
     line.segments[0].confirmed = True
     with pytest.raises(ValueError, match="其他操作"):
         apply_word_edit(line, before, [{"surface": "君へ", "reading": "きみへ"}])
+
+
+def test_http_per_character_save_conflict_and_undo(tmp_path):
+    from fastapi.testclient import TestClient
+    from kara_align.web.server import create_app
+
+    with TestClient(create_app(tmp_path)) as client:
+        pid = client.post("/api/projects", json={"name": "words", "mode": "plain"}).json()["project"]["id"]
+        preview = client.post(f"/api/projects/{pid}/lyrics/parse", json={"text": "今日"}).json()
+        project = client.post(f"/api/projects/{pid}/lyrics/apply", json={"preview_id": preview["preview_id"]}).json()["project"]
+        line = project["lyrics"]["lines"][0]
+        before = line["segments"]
+        url = f"/api/projects/{pid}/lines/{line['id']}/words"
+        body = {"expected": before, "words": [
+            {"surface": "今", "reading": "いま", "units": ["い", "ま"]},
+            {"surface": "日", "reading": "ひ", "units": ["ひ"]},
+        ]}
+        response = client.put(url, json=body)
+        assert response.status_code == 200, response.text
+        after = response.json()["project"]["lyrics"]["lines"][0]["segments"]
+        assert [(s["surface"], s["reading"]) for s in after] == [("今", "いま"), ("日", "ひ")]
+        assert client.put(url, json=body).status_code == 409
+        restored = client.put(url + "/restore", json={"expected": after, "restore": before})
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["project"]["lyrics"]["lines"][0]["segments"] == before

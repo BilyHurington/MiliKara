@@ -5,6 +5,7 @@ import { ppath, run, setPV, toast } from '@/store/app';
 import { Button, Dialog, Input } from '@/components/ui';
 
 type Word = { surface: string; reading: string; units: string[] | null; lang: string };
+const kanji = /[\p{Script=Han}]/u;
 const fromSegments = (segments: Segment[]): Word[] => segments.map((s) => ({
   surface: s.surface, reading: s.units.map((u) => u.ruby || u.reading).join('') || s.reading || '',
   units: s.units.length ? s.units.map((u) => u.ruby || u.reading) : null, lang: s.lang,
@@ -31,6 +32,11 @@ export function WordGroupsDialog({ line, onClose }: { line: Line; onClose: () =>
       ...left, surface: left.surface + right.surface, reading: left.reading + right.reading,
       units: left.units && right.units ? [...left.units, ...right.units] : null,
     }, ...words.slice(index + 1)]);
+  };
+  const splitKanji = (index: number) => {
+    const w = words[index], chars = Array.from(w.surface);
+    if (chars.length < 2) return;
+    change([...words.slice(0, index), ...chars.map((surface) => ({ ...w, surface, reading: '', units: null })), ...words.slice(index + 1)]);
   };
   let oldOffset = 0;
   const unchangedBlank = new Set<string>();
@@ -82,6 +88,8 @@ export function WordGroupsDialog({ line, onClose }: { line: Line; onClose: () =>
               className="mx-0.5 rounded px-1 text-accent hover:bg-accent-soft" onClick={() => split(index, at)}>│</button>}
             <span className="text-lg font-medium">{char}</span>
           </span>)}
+          {Array.from(word.surface).every((c) => kanji.test(c)) && Array.from(word.surface).length > 1 &&
+            <Button size="xs" variant="soft" onClick={() => splitKanji(index)}>汉字逐字拆分</Button>}
         </div>
         <label className="block text-xs text-muted">「{word.surface}」的读音
           <Input className="mt-1" value={word.reading} onChange={(e) => update(index, { reading: e.target.value, units: null })} aria-label={`「${word.surface}」的读音`} />
